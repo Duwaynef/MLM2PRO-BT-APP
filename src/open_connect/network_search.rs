@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{mpsc, Semaphore};
 
 /// One connect attempt per host:port. Refused or silent hosts cost this much.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -36,8 +36,24 @@ const NAME_BUDGET: Duration = Duration::from_secs(1);
 const USB_NETWORK: Ipv4Addr = Ipv4Addr::new(192, 168, 36, 0);
 /// Names that are never a real adapter on the home network.
 const VIRTUAL_NAMES: [&str; 18] = [
-    "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "utun", "ppp", "vmnet",
-    "vboxnet", "tailscale", "zerotier", "awdl", "llw", "bridge", "loopback", "zt",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "tun",
+    "tap",
+    "wg",
+    "utun",
+    "ppp",
+    "vmnet",
+    "vboxnet",
+    "tailscale",
+    "zerotier",
+    "awdl",
+    "llw",
+    "bridge",
+    "loopback",
+    "zt",
 ];
 
 /// One adapter's own private slice: a /24 at most, never wider.
@@ -136,7 +152,10 @@ pub fn real_adapters() -> Vec<Adapter> {
         out.push(Adapter {
             name: interface.name.clone(),
             // At most the adapter's own /24, whatever its mask is.
-            slices: vec![Slice { network: slice_of(v4), len: 24 }],
+            slices: vec![Slice {
+                network: slice_of(v4),
+                len: 24,
+            }],
         });
     }
     out
@@ -145,7 +164,11 @@ pub fn real_adapters() -> Vec<Adapter> {
 /// Starts the search on its own task; `on_event` receives progress, answers
 /// and the finish, in order. The returned handle cancels on drop.
 pub fn start(on_event: impl Fn(Event) + Send + 'static) -> Search {
-    start_with(real_adapters(), crate::settings::SIMULATOR_PORTS.to_vec(), on_event)
+    start_with(
+        real_adapters(),
+        crate::settings::SIMULATOR_PORTS.to_vec(),
+        on_event,
+    )
 }
 
 /// The injectable entry point: tests and anything else pass their own
@@ -215,12 +238,12 @@ async fn run(
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                let next = queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .next();
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                 let Some((addr, port)) = next else { return };
-                let _permit = permit.acquire().await.expect("the semaphore is never closed");
+                let _permit = permit
+                    .acquire()
+                    .await
+                    .expect("the semaphore is never closed");
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
@@ -289,9 +312,7 @@ fn hosts_of(slice: Slice) -> Vec<Ipv4Addr> {
 /// Private IPv4 space only: 10/8, 172.16/12, 192.168/16.
 pub fn private(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
 fn in_usb_network(v4: Ipv4Addr) -> bool {
@@ -327,16 +348,13 @@ async fn name_them(found: &mut [Found], started: Instant) {
     let mut tasks = Vec::new();
     for answer in found.iter() {
         let addr = answer.addr;
-        tasks.push(tokio::time::timeout_at(
-            deadline,
-            async move {
-                let (mdns, resolver, netbios) =
-                    tokio::join!(mdns_ptr(addr), resolver_name(addr), netbios_name(addr));
-                clean_name(mdns.as_deref())
-                    .or_else(|| clean_name(resolver.as_deref()))
-                    .or_else(|| clean_name(netbios.as_deref()))
-            },
-        ));
+        tasks.push(tokio::time::timeout_at(deadline, async move {
+            let (mdns, resolver, netbios) =
+                tokio::join!(mdns_ptr(addr), resolver_name(addr), netbios_name(addr));
+            clean_name(mdns.as_deref())
+                .or_else(|| clean_name(resolver.as_deref()))
+                .or_else(|| clean_name(netbios.as_deref()))
+        }));
     }
     for (answer, join) in found.iter_mut().zip(tasks) {
         if let Ok(Some(name)) = join.await {
@@ -661,7 +679,10 @@ mod tests {
         assert!(!private(Ipv4Addr::new(127, 0, 0, 1)));
         assert!(in_usb_network(Ipv4Addr::new(192, 168, 36, 11)));
         assert!(!in_usb_network(Ipv4Addr::new(192, 168, 37, 1)));
-        assert_eq!(slice_of(Ipv4Addr::new(192, 168, 4, 93)), Ipv4Addr::new(192, 168, 4, 0));
+        assert_eq!(
+            slice_of(Ipv4Addr::new(192, 168, 4, 93)),
+            Ipv4Addr::new(192, 168, 4, 0)
+        );
     }
 
     #[test]
@@ -681,18 +702,27 @@ mod tests {
     #[test]
     fn names_are_cleaned_and_capped() {
         assert_eq!(clean_name(Some(" iPad\u{7}\n ")).as_deref(), Some("iPad"));
-        assert_eq!(clean_name(Some(&"x".repeat(200))).map(|s| s.len()), Some(64));
+        assert_eq!(
+            clean_name(Some(&"x".repeat(200))).map(|s| s.len()),
+            Some(64)
+        );
         assert_eq!(clean_name(Some("   ")), None);
         assert_eq!(clean_name(None), None);
     }
 
     #[test]
     fn hosts_of_slice_shapes() {
-        let hosts = hosts_of(Slice { network: Ipv4Addr::new(10, 0, 0, 0), len: 24 });
+        let hosts = hosts_of(Slice {
+            network: Ipv4Addr::new(10, 0, 0, 0),
+            len: 24,
+        });
         assert_eq!(hosts.len(), 254);
         assert_eq!(hosts[0], Ipv4Addr::new(10, 0, 0, 1));
         assert_eq!(hosts[253], Ipv4Addr::new(10, 0, 0, 254));
-        let single = hosts_of(Slice { network: Ipv4Addr::new(127, 0, 0, 1), len: 32 });
+        let single = hosts_of(Slice {
+            network: Ipv4Addr::new(127, 0, 0, 1),
+            len: 32,
+        });
         assert_eq!(single, vec![Ipv4Addr::new(127, 0, 0, 1)]);
     }
 
@@ -701,12 +731,18 @@ mod tests {
     #[test]
     fn hosts_of_clamps_odd_lengths() {
         for len in [0u8, 8, 16, 23] {
-            let hosts = hosts_of(Slice { network: Ipv4Addr::new(10, 0, 0, 0), len });
+            let hosts = hosts_of(Slice {
+                network: Ipv4Addr::new(10, 0, 0, 0),
+                len,
+            });
             assert_eq!(hosts.len(), 254, "len {len} clamps to /24");
             assert_eq!(hosts[0], Ipv4Addr::new(10, 0, 0, 1));
         }
         // Above 32: the host itself, like a /32.
-        let over = hosts_of(Slice { network: Ipv4Addr::new(10, 0, 0, 7), len: 40 });
+        let over = hosts_of(Slice {
+            network: Ipv4Addr::new(10, 0, 0, 7),
+            len: 40,
+        });
         assert_eq!(over, vec![Ipv4Addr::new(10, 0, 0, 7)]);
     }
 
@@ -717,8 +753,10 @@ mod tests {
         // A hand-built answer: one question, one PTR for 4.1.168.192.
         let mut answer = vec![0, 0, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
         // 4.1.168.192.in-addr.arpa as labels.
-        answer.extend_from_slice(&[1, 52, 1, 49, 3, 49, 54, 56, 3, 49, 57, 50,
-                                   7, 105, 110, 45, 97, 100, 100, 114, 4, 97, 114, 112, 97, 0]);
+        answer.extend_from_slice(&[
+            1, 52, 1, 49, 3, 49, 54, 56, 3, 49, 57, 50, 7, 105, 110, 45, 97, 100, 100, 114, 4, 97,
+            114, 112, 97, 0,
+        ]);
         // The question's type and class, then one PTR answer: compression
         // pointer to the question, type 12, class 1, ttl, rdlen, "myipad".
         answer.extend_from_slice(&[0, 12, 0, 1]);
@@ -838,7 +876,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let adapter = Adapter {
             name: "test".into(),
-            slices: vec![Slice { network: Ipv4Addr::new(127, 0, 0, 1), len: 32 }],
+            slices: vec![Slice {
+                network: Ipv4Addr::new(127, 0, 0, 1),
+                len: 32,
+            }],
         };
         let (tx, mut rx) = mpsc::channel(16);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -869,11 +910,17 @@ mod tests {
         let adapters = vec![
             Adapter {
                 name: "one".into(),
-                slices: vec![Slice { network: Ipv4Addr::new(127, 0, 0, 1), len: 32 }],
+                slices: vec![Slice {
+                    network: Ipv4Addr::new(127, 0, 0, 1),
+                    len: 32,
+                }],
             },
             Adapter {
                 name: "two".into(),
-                slices: vec![Slice { network: Ipv4Addr::new(127, 0, 0, 1), len: 32 }],
+                slices: vec![Slice {
+                    network: Ipv4Addr::new(127, 0, 0, 1),
+                    len: 32,
+                }],
             },
         ];
         let (tx, mut rx) = mpsc::channel(16);
@@ -895,7 +942,10 @@ mod tests {
     async fn cancel_keeps_nothing_open() {
         let adapter = Adapter {
             name: "test".into(),
-            slices: vec![Slice { network: Ipv4Addr::new(10, 99, 0, 0), len: 24 }],
+            slices: vec![Slice {
+                network: Ipv4Addr::new(10, 99, 0, 0),
+                len: 24,
+            }],
         };
         let (tx, mut rx) = mpsc::channel(1024);
         let cancel = Arc::new(AtomicBool::new(false));

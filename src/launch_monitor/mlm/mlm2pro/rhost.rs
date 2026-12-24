@@ -1,7 +1,7 @@
-use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType};
 use crate::launch_monitor::mlm2pro::native_format::{
-    native_unscramble_rhost_data, native_scramble_rhost_data,
+    native_scramble_rhost_data, native_unscramble_rhost_data,
 };
+use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType};
 use crate::launch_monitor::mlm2pro::Mlm2ProContext;
 use crate::logger::LogLevel;
 use crate::measurement::{
@@ -320,16 +320,12 @@ pub fn build_open_connect_shot(
         },
         // The club summary carries plain numbers: 0.0 means no value.
         attack_angle: match club.map(|c| c.attack_angle) {
-            Some(angle) if angle != 0.0 && club_source != ClubSource::Held => {
-                Provenance::Measured
-            }
+            Some(angle) if angle != 0.0 && club_source != ClubSource::Held => Provenance::Measured,
             Some(angle) if angle != 0.0 => Provenance::Estimated,
             _ => Provenance::Missing,
         },
         club_path: match club.map(|c| c.club_path) {
-            Some(path) if path != 0.0 && club_source != ClubSource::Held => {
-                Provenance::Measured
-            }
+            Some(path) if path != 0.0 && club_source != ClubSource::Held => Provenance::Measured,
             Some(path) if path != 0.0 => Provenance::Estimated,
             _ => Provenance::Missing,
         },
@@ -1065,7 +1061,12 @@ impl RHostClient {
             self.emit_open_connect_shot(&ready_shot, club.as_ref(), source, at);
         }
         if immediate {
-            let number = self.emit_open_connect_shot(&shot, None, super::rdc_zmq::shots::ClubSource::Shot, event_at);
+            let number = self.emit_open_connect_shot(
+                &shot,
+                None,
+                super::rdc_zmq::shots::ClubSource::Shot,
+                event_at,
+            );
             if let Ok(mut guard) = self.pending_shot.lock() {
                 guard.last_sent = Some((number, Instant::now()));
             }
@@ -1091,7 +1092,12 @@ impl RHostClient {
                     }
                 };
                 if let Some((shot, at)) = flush_shot {
-                    client.emit_open_connect_shot(&shot, None, super::rdc_zmq::shots::ClubSource::Shot, at);
+                    client.emit_open_connect_shot(
+                        &shot,
+                        None,
+                        super::rdc_zmq::shots::ClubSource::Shot,
+                        at,
+                    );
                 }
             });
         }
@@ -1115,7 +1121,12 @@ impl RHostClient {
         };
         if let Some(shot) = ready_shot {
             // A club event that arrives for its own shot.
-            self.emit_open_connect_shot(&shot, Some(&club), super::rdc_zmq::shots::ClubSource::Event, Instant::now());
+            self.emit_open_connect_shot(
+                &shot,
+                Some(&club),
+                super::rdc_zmq::shots::ClubSource::Event,
+                Instant::now(),
+            );
         } else if late {
             // The shot went out at once; this is its club data. Update the
             // stored shot — the simulator hears nothing more.
@@ -1515,11 +1526,18 @@ mod tests {
         // attack angle and the club path are what the club data adds.
         let sent_club = shot.club_data.as_ref().expect("club speed from the shot");
         assert_eq!(sent_club.speed, round1(40.0 * MS_TO_MPH));
-        assert!(sent_club.angle_of_attack.is_none(), "the attack angle comes later");
+        assert!(
+            sent_club.angle_of_attack.is_none(),
+            "the attack angle comes later"
+        );
         assert!(sent_club.path.is_none(), "the club path comes later");
 
         // Stored the way the backend stores it, so the attach finds it.
-        let record = crate::open_connect::shot_record_from_msg(&shot, &ctx, crate::open_connect::RESULT_SUCCESS);
+        let record = crate::open_connect::shot_record_from_msg(
+            &shot,
+            &ctx,
+            crate::open_connect::RESULT_SUCCESS,
+        );
         ctx.record_shot(record);
 
         client.on_club_data_summary(ClubDataSummary {
@@ -1543,12 +1561,7 @@ mod tests {
         assert_eq!(stored.shot.club_path, Some(round1(2.0)));
         assert_eq!(stored.shot.club_speed, round1(46.0 * MS_TO_MPH));
         assert!(
-            client
-                .pending_shot
-                .lock()
-                .unwrap()
-                .recent_club
-                .is_none(),
+            client.pending_shot.lock().unwrap().recent_club.is_none(),
             "consumed: not held for the next shot as well"
         );
     }
@@ -1575,7 +1588,12 @@ mod tests {
         // The RPT ball: spin measured; back and side computed here are
         // derived.
         let msg = build_open_connect_shot(
-            1, false, &shot, None, BallType::ChromeSoftX, ClubSource::Shot,
+            1,
+            false,
+            &shot,
+            None,
+            BallType::ChromeSoftX,
+            ClubSource::Shot,
         );
         let p = msg.provenance;
         assert_eq!(p.ball_speed, Provenance::Measured);
@@ -1590,9 +1608,8 @@ mod tests {
         assert_eq!(p.loft, Provenance::Missing);
 
         // Without the RPT ball, the spin is an estimate.
-        let msg = build_open_connect_shot(
-            1, false, &shot, None, BallType::Premium, ClubSource::Shot,
-        );
+        let msg =
+            build_open_connect_shot(1, false, &shot, None, BallType::Premium, ClubSource::Shot);
         assert_eq!(msg.provenance.total_spin, Provenance::Estimated);
 
         // A zero total spin is missing.
@@ -1601,7 +1618,12 @@ mod tests {
             ..Default::default()
         };
         let msg = build_open_connect_shot(
-            1, false, &zero, None, BallType::ChromeSoftX, ClubSource::Shot,
+            1,
+            false,
+            &zero,
+            None,
+            BallType::ChromeSoftX,
+            ClubSource::Shot,
         );
         assert_eq!(msg.provenance.total_spin, Provenance::Missing);
         assert_eq!(msg.provenance.back_spin, Provenance::Missing);
@@ -1615,12 +1637,22 @@ mod tests {
             created_at: String::new(),
         };
         let msg = build_open_connect_shot(
-            1, false, &shot, Some(&club), BallType::ChromeSoftX, ClubSource::Event,
+            1,
+            false,
+            &shot,
+            Some(&club),
+            BallType::ChromeSoftX,
+            ClubSource::Event,
         );
         assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
         assert_eq!(msg.provenance.club_path, Provenance::Measured);
         let msg = build_open_connect_shot(
-            1, false, &shot, Some(&club), BallType::ChromeSoftX, ClubSource::Held,
+            1,
+            false,
+            &shot,
+            Some(&club),
+            BallType::ChromeSoftX,
+            ClubSource::Held,
         );
         assert_eq!(msg.provenance.attack_angle, Provenance::Estimated);
         let zero_aoa = ClubDataSummary {
@@ -1628,7 +1660,12 @@ mod tests {
             ..Default::default()
         };
         let msg = build_open_connect_shot(
-            1, false, &shot, Some(&zero_aoa), BallType::ChromeSoftX, ClubSource::Event,
+            1,
+            false,
+            &shot,
+            Some(&zero_aoa),
+            BallType::ChromeSoftX,
+            ClubSource::Event,
         );
         assert_eq!(msg.provenance.attack_angle, Provenance::Missing);
     }

@@ -135,8 +135,8 @@ pub fn extract_riff_zip(zip: &Path, out_dir: &Path) -> Result<usize, String> {
     for (index, entry) in frames.iter().enumerate() {
         let name = format!("{index:02}.png");
         let payload = read_entry_data(&data, entry)?;
-        let mut file = File::create(out_dir.join(&name))
-            .map_err(|e| format!("cannot write {name}: {e}"))?;
+        let mut file =
+            File::create(out_dir.join(&name)).map_err(|e| format!("cannot write {name}: {e}"))?;
         file.write_all(&payload)
             .map_err(|e| format!("cannot write {name}: {e}"))?;
     }
@@ -178,9 +178,7 @@ fn read_central_directory(data: &[u8]) -> Result<Vec<Entry>, String> {
         if pos + 46 > cd.len() {
             return Err("truncated central directory".to_string());
         }
-        let u16_at = |at: usize| {
-            u16::from_le_bytes([cd[at], cd[at + 1]])
-        };
+        let u16_at = |at: usize| u16::from_le_bytes([cd[at], cd[at + 1]]);
         let sig = u32::from_le_bytes([cd[pos], cd[pos + 1], cd[pos + 2], cd[pos + 3]]);
         if sig != CENTRAL_DIRECTORY_SIG {
             return Err(format!(
@@ -375,13 +373,11 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
                 continue;
             };
             let Some(num) = frame_of(dr) else { continue };
-            let Some(index) = video_index(num) else { continue };
+            let Some(index) = video_index(num) else {
+                continue;
+            };
             let [u, v] = logical_to_video(x, y);
-            frame_at(&mut by_index, index as u32).ball = Some(BallDot {
-                u,
-                v,
-                r: r as f32,
-            });
+            frame_at(&mut by_index, index as u32).ball = Some(BallDot { u, v, r: r as f32 });
         }
     }
 
@@ -398,7 +394,9 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
                 continue;
             };
             let Some(num) = frame_of(dr) else { continue };
-            let Some(index) = video_index(num) else { continue };
+            let Some(index) = video_index(num) else {
+                continue;
+            };
             let keypoint = |x_name: &str, y_name: &str| -> Option<[f32; 2]> {
                 let x = dr.get(x_name)?.as_f64()?;
                 let y = dr.get(y_name)?.as_f64()?;
@@ -426,7 +424,11 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
                 contour,
             };
             // An empty pose carries nothing: drop it rather than store it.
-            if club.head.is_some() || club.toe.is_some() || club.joint.is_some() || !club.contour.is_empty() {
+            if club.head.is_some()
+                || club.toe.is_some()
+                || club.joint.is_some()
+                || !club.contour.is_empty()
+            {
                 frame_at(&mut by_index, index as u32).club = Some(club);
             }
         }
@@ -482,11 +484,12 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
             .map(|f| f as f32)
     };
     let i_of = |v: &serde_json::Value| -> Option<i64> {
-        v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)).or_else(|| v.as_f64().map(|f| f as i64))
+        v.as_i64()
+            .or_else(|| v.as_u64().map(|u| u as i64))
+            .or_else(|| v.as_f64().map(|f| f as i64))
     };
-    let u_of = |v: &serde_json::Value| -> Option<u32> {
-        i_of(v).and_then(|i| u32::try_from(i).ok())
-    };
+    let u_of =
+        |v: &serde_json::Value| -> Option<u32> { i_of(v).and_then(|i| u32::try_from(i).ok()) };
     let b_of = |v: &serde_json::Value| -> Option<bool> { v.as_bool() };
 
     let mut out = ShotDetails::default();
@@ -551,14 +554,7 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
         ball.roll_start_xz_end_xz = get_ci(s, "rollStartXZEndXZ")
             .and_then(|v| v.as_array())
             .filter(|a| a.len() == 4)
-            .and_then(|a| {
-                Some([
-                    f_of(&a[0])?,
-                    f_of(&a[1])?,
-                    f_of(&a[2])?,
-                    f_of(&a[3])?,
-                ])
-            });
+            .and_then(|a| Some([f_of(&a[0])?, f_of(&a[1])?, f_of(&a[2])?, f_of(&a[3])?]));
         ball.zero_launch_direction_angle = get_ci(s, "zeroLaunchDirectionAngle").and_then(f_of);
 
         timing.gs_fps = get_ci(s, "gsFrameRate").and_then(f_of);
@@ -568,7 +564,9 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
         timing.ball_lost_frame = get_ci(s, "ballLostFrame").and_then(i_of).map(|i| i as i32);
         // The ball-loss instant, on the burst's clock.
         if let (Some(ts), Some(frame0)) = (
-            get_ci(s, "ballLostTimeStamp").and_then(i_of).filter(|t| *t > 0),
+            get_ci(s, "ballLostTimeStamp")
+                .and_then(i_of)
+                .filter(|t| *t > 0),
             frame0_ns,
         ) {
             timing.ball_lost_ts_us = Some((ts - frame0) / 1000);
@@ -588,7 +586,9 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
                 ) else {
                     continue;
                 };
-                quality.gs_detections.push(DetailsBallDetection { frame, x, y, r });
+                quality
+                    .gs_detections
+                    .push(DetailsBallDetection { frame, x, y, r });
             }
         }
     }
@@ -629,7 +629,9 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
     if let Some(td) = json_of("triggerData.json") {
         if let Some(frame0) = frame0_ns {
             let off = |key: &str| -> Option<i64> {
-                get_ci(&td, key).and_then(i_of).map(|ts| (ts - frame0) / 1000)
+                get_ci(&td, key)
+                    .and_then(i_of)
+                    .map(|ts| (ts - frame0) / 1000)
             };
             pipeline.start_gs_cam = off("StartGSCamTime");
             pipeline.before_capture = off("BeforeCaptureTs");
@@ -712,11 +714,9 @@ fn impact_video_args(encoder: &str, out: &Path) -> Vec<std::ffi::OsString> {
 /// given up at once so the next run does not retry it.
 pub fn generate_impact_video(frames: &Path, out: &Path) -> Result<(), String> {
     let exe = crate::video::find_ffmpeg_for_host().ok_or("ffmpeg not found")?;
-    let hardware =
-        crate::video::hardware::encode_front(crate::video::hardware::Job::ImpactEncode);
-    let candidates = crate::video::hardware::encode_candidates(
-        crate::video::hardware::Job::ImpactEncode,
-    );
+    let hardware = crate::video::hardware::encode_front(crate::video::hardware::Job::ImpactEncode);
+    let candidates =
+        crate::video::hardware::encode_candidates(crate::video::hardware::Job::ImpactEncode);
     let mut errors = Vec::new();
     for encoder in candidates {
         let mut cmd = std::process::Command::new(&exe);
@@ -735,9 +735,7 @@ pub fn generate_impact_video(frames: &Path, out: &Path) -> Result<(), String> {
             return Ok(());
         }
         if hardware == Some(encoder) {
-            crate::video::hardware::note_runtime_failure(
-                crate::video::hardware::Job::ImpactEncode,
-            );
+            crate::video::hardware::note_runtime_failure(crate::video::hardware::Job::ImpactEncode);
         }
         errors.push(format!(
             "{encoder} ({}): {}",
@@ -774,8 +772,7 @@ mod tests {
             let stored: Vec<u8> = match *method {
                 METHOD_STORED => payload.to_vec(),
                 METHOD_DEFLATE => {
-                    let mut encoder =
-                        DeflateEncoder::new(Vec::new(), Compression::default());
+                    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
                     encoder.write_all(payload).unwrap();
                     encoder.finish().unwrap()
                 }
@@ -859,7 +856,12 @@ mod tests {
         let root = "RIFF_14_4_2025_16_17_34";
         let mut names: Vec<(String, String)> = [13, 0, 6, 10, 3, 21, 1, 2]
             .iter()
-            .map(|n| (format!("{root}/gscamOuts/frame_{n}_exp_8_gain_1.png"), n.to_string()))
+            .map(|n| {
+                (
+                    format!("{root}/gscamOuts/frame_{n}_exp_8_gain_1.png"),
+                    n.to_string(),
+                )
+            })
             .collect();
         names.push((format!("{root}/gscamOuts/"), String::new()));
         names.push((format!("{root}/algoResult.json"), "{}".into()));
@@ -870,7 +872,10 @@ mod tests {
             .collect();
         let out = dir.join("frames");
         assert_eq!(extract_riff_zip(&build_zip(&dir, &entries), &out), Ok(8));
-        for (index, frame) in ["0", "1", "2", "3", "6", "10", "13", "21"].iter().enumerate() {
+        for (index, frame) in ["0", "1", "2", "3", "6", "10", "13", "21"]
+            .iter()
+            .enumerate()
+        {
             let file = out.join(format!("{index:02}.png"));
             assert_eq!(&std::fs::read_to_string(file).unwrap(), frame);
         }
@@ -924,7 +929,10 @@ mod tests {
         let (_guard, dir) = temp_dir("truncated");
         let zip = build_zip(
             &dir,
-            &[("00.png", b"payload", METHOD_DEFLATE), ("a.json", b"{}", METHOD_STORED)],
+            &[
+                ("00.png", b"payload", METHOD_DEFLATE),
+                ("a.json", b"{}", METHOD_STORED),
+            ],
         );
         let raw = std::fs::read(&zip).unwrap();
         for len in 0..raw.len() {
@@ -1007,7 +1015,11 @@ mod tests {
         let zip = build_zip(
             &dir,
             &[
-                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                (
+                    "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                    b"png",
+                    METHOD_STORED,
+                ),
                 ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_DEFLATE),
             ],
         );
@@ -1042,11 +1054,27 @@ mod tests {
         }"#;
         // The frames out of archive order, as the device writes them.
         let payloads: Vec<(&str, &[u8], u16)> = vec![
-            ("RIFF_test/gscamOuts/frame_11_exp_8_gain_1.png", b"p11", METHOD_STORED),
+            (
+                "RIFF_test/gscamOuts/frame_11_exp_8_gain_1.png",
+                b"p11",
+                METHOD_STORED,
+            ),
             ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"p0", METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png", b"p2", METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png", b"p1", METHOD_STORED),
+            (
+                "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                b"p0",
+                METHOD_STORED,
+            ),
+            (
+                "RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png",
+                b"p2",
+                METHOD_STORED,
+            ),
+            (
+                "RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png",
+                b"p1",
+                METHOD_STORED,
+            ),
         ];
         let zip = build_zip(&dir, &payloads);
         let overlay = parse_riff_overlay(&zip).expect("parse");
@@ -1055,13 +1083,22 @@ mod tests {
         assert_eq!(overlay.frames.len(), 3);
         assert_eq!(overlay.frames[0].frame, 0);
         let b = overlay.frames[0].ball.expect("ball at frame 0");
-        assert!((b.u - 242.5).abs() < 0.01 && (b.v - 494.5).abs() < 0.01 && (b.r - 25.0).abs() < 0.01, "{b:?}");
+        assert!(
+            (b.u - 242.5).abs() < 0.01 && (b.v - 494.5).abs() < 0.01 && (b.r - 25.0).abs() < 0.01,
+            "{b:?}"
+        );
         assert_eq!(overlay.frames[1].frame, 2);
         let b = overlay.frames[1].ball.expect("ball at frame 2");
-        assert!((b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01, "{b:?}");
+        assert!(
+            (b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01,
+            "{b:?}"
+        );
         assert_eq!(overlay.frames[2].frame, 3);
         let b = overlay.frames[2].ball.expect("ball at frame 11");
-        assert!((b.u - 240.0).abs() < 0.01 && (b.v - 435.0).abs() < 0.01, "{b:?}");
+        assert!(
+            (b.u - 240.0).abs() < 0.01 && (b.v - 435.0).abs() < 0.01,
+            "{b:?}"
+        );
     }
 
     /// The clubhead poses map onto the video the same way: the keypoints
@@ -1099,9 +1136,21 @@ mod tests {
         }"#;
         let payloads: Vec<(&str, &[u8], u16)> = vec![
             ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"p0", METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png", b"p1", METHOD_STORED),
-            ("RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png", b"p2", METHOD_STORED),
+            (
+                "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                b"p0",
+                METHOD_STORED,
+            ),
+            (
+                "RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png",
+                b"p1",
+                METHOD_STORED,
+            ),
+            (
+                "RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png",
+                b"p2",
+                METHOD_STORED,
+            ),
         ];
         let zip = build_zip(&dir, &payloads);
         let overlay = parse_riff_overlay(&zip).expect("parse");
@@ -1110,20 +1159,32 @@ mod tests {
         assert_eq!(frame.frame, 2);
         // The ball and the club of frame 2 share the one video frame.
         let b = frame.ball.expect("ball");
-        assert!((b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01, "{b:?}");
+        assert!(
+            (b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01,
+            "{b:?}"
+        );
         let club = frame.club.as_ref().expect("club");
         // Head: logical (224.4, 319.2) -> video (159.8, 224.4).
         let h = club.head.expect("head");
-        assert!((h[0] - 159.8).abs() < 0.01 && (h[1] - 224.4).abs() < 0.01, "{h:?}");
+        assert!(
+            (h[0] - 159.8).abs() < 0.01 && (h[1] - 224.4).abs() < 0.01,
+            "{h:?}"
+        );
         // A toe at -1 is the detector's "not seen".
         assert_eq!(club.toe, None);
         // Joint: logical (241.0, 380.0) -> video (99.0, 241.0).
         let j = club.joint.expect("joint");
-        assert!((j[0] - 99.0).abs() < 0.01 && (j[1] - 241.0).abs() < 0.01, "{j:?}");
+        assert!(
+            (j[0] - 99.0).abs() < 0.01 && (j[1] - 241.0).abs() < 0.01,
+            "{j:?}"
+        );
         // Contour: image (407.0, 370.0) -> video (109.0, 232.0).
         assert_eq!(club.contour.len(), 3);
         let c0 = club.contour[0];
-        assert!((c0[0] - 109.0).abs() < 0.01 && (c0[1] - 232.0).abs() < 0.01, "{c0:?}");
+        assert!(
+            (c0[0] - 109.0).abs() < 0.01 && (c0[1] - 232.0).abs() < 0.01,
+            "{c0:?}"
+        );
     }
 
     /// A zip whose `algoResult.json` is missing, damaged or carries no flags
@@ -1134,7 +1195,11 @@ mod tests {
         // No algoResult.json at all.
         let zip = build_zip(
             &dir,
-            &[("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED)],
+            &[(
+                "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                b"png",
+                METHOD_STORED,
+            )],
         );
         assert!(parse_riff_overlay(&zip).is_err());
         // algoResult.json that does not parse.
@@ -1173,10 +1238,7 @@ mod tests {
         };
         let overlay = parse_riff_overlay(Path::new(&zip)).expect("a real zip parses");
         assert_eq!(overlay.version, crate::impact_overlay::VERSION);
-        assert!(
-            !overlay.frames.is_empty(),
-            "a real shot carries detections"
-        );
+        assert!(!overlay.frames.is_empty(), "a real shot carries detections");
         let mut last: Option<u32> = None;
         let mut with_ball = 0;
         let mut with_club = 0;
@@ -1223,7 +1285,10 @@ mod tests {
                 }
             }
         }
-        assert!(with_ball > 0 || with_club > 0, "the shot carries detections");
+        assert!(
+            with_ball > 0 || with_club > 0,
+            "the shot carries detections"
+        );
         if let Ok(out) = std::env::var("MLM2PRO_REAL_RIFF_OUT") {
             let json = serde_json::to_vec_pretty(&overlay).expect("serialize");
             std::fs::write(&out, json).expect("write the side car for the GUI check");
@@ -1292,10 +1357,22 @@ mod tests {
         let zip = build_zip(
             &dir,
             &[
-                ("RIFF_test/gscamOuts/frame_0_exp_15_gain_2.png", b"png", METHOD_STORED),
+                (
+                    "RIFF_test/gscamOuts/frame_0_exp_15_gain_2.png",
+                    b"png",
+                    METHOD_STORED,
+                ),
                 ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_DEFLATE),
-                ("RIFF_test/imageProperties.json", image_props.as_bytes(), METHOD_STORED),
-                ("RIFF_test/triggerData.json", trigger.as_bytes(), METHOD_STORED),
+                (
+                    "RIFF_test/imageProperties.json",
+                    image_props.as_bytes(),
+                    METHOD_STORED,
+                ),
+                (
+                    "RIFF_test/triggerData.json",
+                    trigger.as_bytes(),
+                    METHOD_STORED,
+                ),
             ],
         );
         let d = parse_riff_details(&zip).expect("parse");
@@ -1305,11 +1382,17 @@ mod tests {
         assert!((ball.vz.unwrap() - 21.557).abs() < 1e-2);
         assert_eq!(ball.is_chip_shot, Some(false));
         assert!((ball.golf_init_dist.unwrap() - 2.3696).abs() < 1e-3);
-        assert_eq!((ball.init_ball_x.unwrap(), ball.init_ball_y.unwrap()), (494.5, 236.5));
+        assert_eq!(
+            (ball.init_ball_x.unwrap(), ball.init_ball_y.unwrap()),
+            (494.5, 236.5)
+        );
         assert_eq!(ball.roll_start_xz_end_xz.map(|r| r.len()), Some(4));
         let timing = d.timing.as_ref().expect("timing");
         assert!((timing.gs_impact_frame.unwrap() - 9.5245).abs() < 1e-3);
-        assert_eq!((timing.gs_fps.unwrap(), timing.rs_fps.unwrap()), (240.0, 40.0));
+        assert_eq!(
+            (timing.gs_fps.unwrap(), timing.rs_fps.unwrap()),
+            (240.0, 40.0)
+        );
         assert_eq!(timing.trace_starting_frame, Some(120));
         assert_eq!(timing.trace_last_index, Some(65));
         assert_eq!(timing.ball_lost_frame, Some(30));
@@ -1335,7 +1418,10 @@ mod tests {
         assert!(club.toe_x.is_none() && club.toe_y.is_none());
         assert!((club.joint_x.unwrap() - 240.98).abs() < 0.01);
         let exp = quality.exposure.as_ref().expect("exposure");
-        assert_eq!((exp.gs_exposure_manual.unwrap(), exp.gs_gain_manual.unwrap()), (15, 2));
+        assert_eq!(
+            (exp.gs_exposure_manual.unwrap(), exp.gs_gain_manual.unwrap()),
+            (15, 2)
+        );
         assert!((exp.rs_exposure_s.unwrap() - 0.0015).abs() < 1e-6);
         assert!((quality.club_data_num_gs_obs.unwrap() - 10.0).abs() < 1e-6);
         assert!((quality.club_data_proj_error.unwrap() - 4.026).abs() < 1e-2);
@@ -1357,7 +1443,11 @@ mod tests {
         let zip = build_zip(
             &dir,
             &[
-                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                (
+                    "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                    b"png",
+                    METHOD_STORED,
+                ),
                 ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
             ],
         );
@@ -1394,7 +1484,11 @@ mod tests {
         let zip = build_zip(
             &dir,
             &[
-                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                (
+                    "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                    b"png",
+                    METHOD_STORED,
+                ),
                 ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
             ],
         );
@@ -1408,9 +1502,13 @@ mod tests {
         let zip = build_zip(
             &dir,
             &[
-                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                (
+                    "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                    b"png",
+                    METHOD_STORED,
+                ),
                 ("RIFF_test/algoResult.json", b"{not json", METHOD_STORED),
-                ("RIFF_test/triggerData.json", b"[[[" , METHOD_STORED),
+                ("RIFF_test/triggerData.json", b"[[[", METHOD_STORED),
             ],
         );
         let d = parse_riff_details(&zip).expect("a damaged zip is never an error");
@@ -1419,7 +1517,11 @@ mod tests {
         // No JSON files at all: empty, not an error.
         let zip = build_zip(
             &dir,
-            &[("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED)],
+            &[(
+                "RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png",
+                b"png",
+                METHOD_STORED,
+            )],
         );
         assert!(parse_riff_details(&zip).expect("parse").is_empty());
     }
@@ -1479,12 +1581,20 @@ mod tests {
             let (_guard, dir) = temp_dir(&format!("fixture-{name}"));
             let zip = dir.join(name);
             std::fs::write(&zip, bytes).expect("write the fixture");
-            let d = parse_riff_details(&zip)
-                .unwrap_or_else(|e| panic!("{name} parses: {e}"));
+            let d = parse_riff_details(&zip).unwrap_or_else(|e| panic!("{name} parses: {e}"));
             assert!(!d.is_empty(), "{name} carries details");
-            let ball = d.ball.as_ref().unwrap_or_else(|| panic!("{name} has a ball"));
-            assert!(ball.vx.is_some() && ball.vy.is_some() && ball.vz.is_some(), "{name}: {ball:?}");
-            let timing = d.timing.as_ref().unwrap_or_else(|| panic!("{name} has timing"));
+            let ball = d
+                .ball
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has a ball"));
+            assert!(
+                ball.vx.is_some() && ball.vy.is_some() && ball.vz.is_some(),
+                "{name}: {ball:?}"
+            );
+            let timing = d
+                .timing
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has timing"));
             let gs = timing
                 .gs_impact_frame
                 .unwrap_or_else(|| panic!("{name} has an impact frame"));
@@ -1527,7 +1637,10 @@ mod tests {
             std::fs::write(&zip, bytes).expect("write the fixture");
             let d = parse_riff_details(&zip).expect("parses");
             let json = serde_json::to_string(&d).unwrap().to_lowercase();
-            assert!(!json.contains("deviceid") && !json.contains("deviceserial"), "{name}");
+            assert!(
+                !json.contains("deviceid") && !json.contains("deviceserial"),
+                "{name}"
+            );
         }
     }
 
@@ -1568,8 +1681,7 @@ mod tests {
         let (_guard, dir) = temp_dir("gui-shot");
         // The frames, as the app extracts them.
         let frames = dir.join("frames");
-        let n = extract_riff_zip(std::path::Path::new(&zip), &frames)
-            .expect("the zip extracts");
+        let n = extract_riff_zip(std::path::Path::new(&zip), &frames).expect("the zip extracts");
         assert!(n > 0, "the zip carries frames");
         // The clip, with the app's own command, into the shot's directory.
         let id = riff_stem(&zip);

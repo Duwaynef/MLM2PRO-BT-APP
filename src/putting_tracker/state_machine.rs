@@ -507,7 +507,8 @@ impl PuttTrackerState {
                 // Only a ball still at rest tells its size: the frame it starts
                 // to move in is a short streak whose fitted radius is half the
                 // streak, not the ball, and the speed scales with this radius.
-                let at_rest = (x - self.rest_pos.0).hypot(y - self.rest_pos.1) < REST_RADIUS_MOVE_PX;
+                let at_rest =
+                    (x - self.rest_pos.0).hypot(y - self.rest_pos.1) < REST_RADIUS_MOVE_PX;
                 if !ball.blurred && at_rest {
                     self.radius_sum += ball.radius_px;
                     self.radius_count += 1;
@@ -716,9 +717,8 @@ mod tests {
     fn too_few_samples_or_an_implausible_fit_keep_the_plain_average() {
         let ppm = 900.0;
         let few = path(600.0, 400.0, 30.0, 4, &[]);
-        let plain = |s: &[ShotSample]| -> f32 {
-            s.windows(2).map(|w| (w[1].x - w[0].x).abs()).sum()
-        };
+        let plain =
+            |s: &[ShotSample]| -> f32 { s.windows(2).map(|w| (w[1].x - w[0].x).abs()).sum() };
         assert_eq!(launch_distance_px(&few, ppm), plain(&few));
         // Slowing harder than any mat (10 m/s²): noise, not a putt.
         let hard = path(1200.0, 10.0 * ppm, 60.0, 20, &[]);
@@ -1056,9 +1056,7 @@ mod tests {
             arm_ball(&mut machine, 500.0, 240.0, 10.0, &cfg);
             // A synthetic 33 ms frame, as the two-sample test above uses.
             let mut now = Instant::now();
-            assert!(machine
-                .update_at(now, ball_at(350.0), w, h, &cfg)
-                .is_none());
+            assert!(machine.update_at(now, ball_at(350.0), w, h, &cfg).is_none());
             now += Duration::from_millis(33);
             machine
                 .update_at(now, ball_at(20.0), w, h, &cfg)

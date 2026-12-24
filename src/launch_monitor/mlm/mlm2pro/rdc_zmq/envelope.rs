@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::launch_monitor::mlm2pro::bootstrap::LinkProfile;
 use crate::launch_monitor::mlm2pro::native_format::{
-    base64_decode, base64_encode, native_unscramble_bytes, native_scramble_bytes,
+    base64_decode, base64_encode, native_scramble_bytes, native_unscramble_bytes,
 };
 
 use super::protocol::non_empty;
@@ -74,7 +74,10 @@ pub(crate) fn scramble_rdc_payload(
 
 /// `EncDec::Decrypt`: Base64-decode `scrambled_b64`, unscramble
 /// under `comm_seed_b64` + [`rdc_offset`], and return UTF-8 plain.
-pub(crate) fn unscramble_rdc_payload(comm_seed_b64: &str, scrambled_b64: &str) -> Result<String, String> {
+pub(crate) fn unscramble_rdc_payload(
+    comm_seed_b64: &str,
+    scrambled_b64: &str,
+) -> Result<String, String> {
     let seed = comm_seed_from_b64(comm_seed_b64)?;
 
     let scrambled_bytes = base64_decode(scrambled_b64.trim()).map_err(|e| format!("RDC: {e}"))?;

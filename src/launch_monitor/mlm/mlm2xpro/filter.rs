@@ -92,7 +92,10 @@ mod tests {
             Some(MatchStrength::VendorName)
         );
         // The shared service UUID matches on its own, even a nameless unit.
-        assert_eq!(auto.classify(&advert(""), "id"), Some(MatchStrength::ServiceUuid));
+        assert_eq!(
+            auto.classify(&advert(""), "id"),
+            Some(MatchStrength::ServiceUuid)
+        );
         // A non-MLM advertisement does not.
         let square = PeripheralProperties {
             local_name: Some("SquareGolf(AB12)".to_string()),

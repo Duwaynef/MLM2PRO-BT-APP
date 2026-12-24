@@ -46,8 +46,7 @@ impl MonitorUiPanel for SgoPanel {
     }
 
     fn home_pills(&self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
-        let (text, color) =
-            ball_view::indicator(connected(cx), &theme::Palette::of(ui.ctx()));
+        let (text, color) = ball_view::indicator(connected(cx), &theme::Palette::of(ui.ctx()));
         theme::pill(ui, text, color);
     }
 
@@ -76,7 +75,11 @@ impl MonitorUiPanel for SgoPanel {
         let (_, slot) = setting_row(ui, "Spin:", |ui| {
             combo(ui, "sgo_spin", &spin_label, form::MENU_WIDTH, |ui| {
                 for source in SpinSource::ALL {
-                    ui.selectable_value(&mut draft.monitors.sgo.spin_source, source, source.label());
+                    ui.selectable_value(
+                        &mut draft.monitors.sgo.spin_source,
+                        source,
+                        source.label(),
+                    );
                 }
             })
             .on_hover_text(

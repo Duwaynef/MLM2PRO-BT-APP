@@ -75,8 +75,16 @@ mod tests {
 
     #[test]
     fn a_null_or_unknown_mode_falls_back_to_bluetooth() {
-        for raw in ["null", "\"nonsense\"", "42", "\"\"", "\"USB\"", "\"usb\"", "\"Wifi\"", "\"WI-FI\""]
-        {
+        for raw in [
+            "null",
+            "\"nonsense\"",
+            "42",
+            "\"\"",
+            "\"USB\"",
+            "\"usb\"",
+            "\"Wifi\"",
+            "\"WI-FI\"",
+        ] {
             let parsed: ConnectionMode = serde_json::from_str(raw).unwrap();
             let expected = if raw.to_ascii_lowercase().contains("usb") {
                 ConnectionMode::Usb

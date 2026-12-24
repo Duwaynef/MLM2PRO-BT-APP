@@ -109,7 +109,8 @@ fn start_helper(helper: &Path) -> Result<(), String> {
 /// A new directory only this user can write to: the script in it asks for the
 /// administrator password.
 fn tempfile_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("mlm2pro-usb-bridge-{:016x}", rand::random::<u64>()));
+    let dir =
+        std::env::temp_dir().join(format!("mlm2pro-usb-bridge-{:016x}", rand::random::<u64>()));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -188,26 +189,32 @@ impl UsbBridgePrompt {
 
         // Live link status: the app connects as soon as any bridge provides
         // a 192.168.36.x address, whichever option is chosen.
-        ui.horizontal(|ui| {
-            match usb::detect_usb_device_ip() {
-                Some(ip) => {
-                    theme::pill(ui, "USB link ready", theme::good(ui.ctx()));
-                    ui.label(egui::RichText::new(format!("Device at {ip}")).weak().size(13.0));
-                }
-                None => {
-                    theme::pill(ui, "No USB link yet", theme::MUTED);
-                    ui.label(
-                        egui::RichText::new("Start your bridge below, then reconnect.")
-                            .weak()
-                            .size(13.0),
-                    );
-                }
+        ui.horizontal(|ui| match usb::detect_usb_device_ip() {
+            Some(ip) => {
+                theme::pill(ui, "USB link ready", theme::good(ui.ctx()));
+                ui.label(
+                    egui::RichText::new(format!("Device at {ip}"))
+                        .weak()
+                        .size(13.0),
+                );
+            }
+            None => {
+                theme::pill(ui, "No USB link yet", theme::MUTED);
+                ui.label(
+                    egui::RichText::new("Start your bridge below, then reconnect.")
+                        .weak()
+                        .size(13.0),
+                );
             }
         });
         ui.separator();
 
         for bridge in UsbBridge::ALL {
-            ui.radio_value(&mut selected, bridge, egui::RichText::new(bridge.label()).strong());
+            ui.radio_value(
+                &mut selected,
+                bridge,
+                egui::RichText::new(bridge.label()).strong(),
+            );
             ui.label(egui::RichText::new(bridge.hint()).weak().size(13.0));
             if selected == bridge {
                 self.details(ui, bridge, cx.ctx);
@@ -242,11 +249,7 @@ impl UsbBridgePrompt {
         match bridge {
             UsbBridge::TetherKit => {
                 ui.add_space(2.0);
-                copyable_field(
-                    ui,
-                    "Install",
-                    "brew install XiaoMiku01/tap/tetherkit-cli",
-                );
+                copyable_field(ui, "Install", "brew install XiaoMiku01/tap/tetherkit-cli");
                 copyable_field(ui, "Run", "sudo tetherkit-cli --vid 2207 --pid 0019");
                 copyable_field(ui, "Then", "sudo ipconfig set feth0 DHCP");
                 ui.label(
@@ -316,8 +319,14 @@ mod tests {
     #[test]
     fn the_prompt_only_opens_for_an_edit_to_usb_on_macos() {
         assert!(should_open_prompt(true, ConnectionMode::Usb, true));
-        assert!(!should_open_prompt(false, ConnectionMode::Usb, true), "not an edit");
-        assert!(!should_open_prompt(true, ConnectionMode::Usb, false), "not macOS");
+        assert!(
+            !should_open_prompt(false, ConnectionMode::Usb, true),
+            "not an edit"
+        );
+        assert!(
+            !should_open_prompt(true, ConnectionMode::Usb, false),
+            "not macOS"
+        );
         assert!(
             !should_open_prompt(true, ConnectionMode::NativeWifi, true),
             "other modes need no bridge"
@@ -344,10 +353,15 @@ mod tests {
         assert_eq!(sudo_command(helper), command);
         let script = start_script(helper);
         assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(script.contains(&format!("\nuntil {command}; do\n")), "{script}");
+        assert!(
+            script.contains(&format!("\nuntil {command}; do\n")),
+            "{script}"
+        );
         #[cfg(unix)]
         {
-            let check = std::process::Command::new("sh").args(["-n", "-c", &script]).status();
+            let check = std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .status();
             assert!(check.unwrap().success(), "{script}");
         }
     }

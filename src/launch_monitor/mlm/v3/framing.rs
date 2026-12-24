@@ -222,22 +222,37 @@ mod tests {
         let both = CharPropFlags::WRITE | CharPropFlags::WRITE_WITHOUT_RESPONSE;
         assert_eq!(
             write_plan(false, both),
-            WritePlan { frame_size: FRAME_SIZE, without_response: true }
+            WritePlan {
+                frame_size: FRAME_SIZE,
+                without_response: true
+            }
         );
         assert_eq!(
             write_plan(true, both),
-            WritePlan { frame_size: SAFE_FRAME_SIZE, without_response: false }
+            WritePlan {
+                frame_size: SAFE_FRAME_SIZE,
+                without_response: false
+            }
         );
         assert_eq!(
             write_plan(true, CharPropFlags::WRITE_WITHOUT_RESPONSE),
-            WritePlan { frame_size: SAFE_FRAME_SIZE, without_response: true }
+            WritePlan {
+                frame_size: SAFE_FRAME_SIZE,
+                without_response: true
+            }
         );
         assert_eq!(
             write_plan(true, CharPropFlags::WRITE),
-            WritePlan { frame_size: SAFE_FRAME_SIZE, without_response: false }
+            WritePlan {
+                frame_size: SAFE_FRAME_SIZE,
+                without_response: false
+            }
         );
         // No write property listed: the packets stay small either way.
-        assert_eq!(write_plan(true, CharPropFlags::empty()).frame_size, SAFE_FRAME_SIZE);
+        assert_eq!(
+            write_plan(true, CharPropFlags::empty()).frame_size,
+            SAFE_FRAME_SIZE
+        );
         const { assert!(SAFE_FRAME_SIZE + 3 <= 23, "fits the default ATT MTU") };
         // A typical SetDeviceTime / ConnectNetwork sized message survives
         // the small packets intact, every packet within the limit.
@@ -248,7 +263,11 @@ mod tests {
         // The plan for this build matches its platform.
         assert_eq!(
             platform_write_plan(both).frame_size,
-            if cfg!(target_os = "windows") { SAFE_FRAME_SIZE } else { FRAME_SIZE }
+            if cfg!(target_os = "windows") {
+                SAFE_FRAME_SIZE
+            } else {
+                FRAME_SIZE
+            }
         );
     }
 

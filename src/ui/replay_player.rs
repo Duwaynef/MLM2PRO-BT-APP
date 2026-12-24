@@ -39,7 +39,7 @@ use crate::ui::quality_badge;
 use crate::ui::theme;
 use crate::ui::video_tiles::{
     combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, upload_texture,
-    DUAL_TILE_MIN_H, DUAL_VIEW_GAP, PackMode,
+    PackMode, DUAL_TILE_MIN_H, DUAL_VIEW_GAP,
 };
 use crate::video::memtrace::Job;
 use crate::video::{
@@ -85,11 +85,19 @@ impl ReplayAngle {
 
     /// Whether this slot's clip exists: on disk when a directory is given,
     /// by the record alone otherwise.
-    pub(crate) fn slot_present(shot: &StoredShot, shots: Option<&std::path::Path>, slot: u8) -> bool {
+    pub(crate) fn slot_present(
+        shot: &StoredShot,
+        shots: Option<&std::path::Path>,
+        slot: u8,
+    ) -> bool {
         match shots {
             Some(dir) => shot.clip_available(dir, slot),
             None => {
-                let name = if slot == 1 { &shot.angle1 } else { &shot.angle2 };
+                let name = if slot == 1 {
+                    &shot.angle1
+                } else {
+                    &shot.angle2
+                };
                 name.is_some()
             }
         }
@@ -199,8 +207,7 @@ const PENDING_JOIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Test hook: the pending-join wait a test shortened.
 #[cfg(test)]
-static PENDING_JOIN_WAIT_OVERRIDE: std::sync::Mutex<Option<Duration>> =
-    std::sync::Mutex::new(None);
+static PENDING_JOIN_WAIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 
 /// The pending-join wait: [`PENDING_JOIN_WAIT`], or what a test shortened it
 /// to.
@@ -529,9 +536,7 @@ impl ReplayPlayer {
     /// Test hook: the tile rectangles and the painted "No video" label
     /// rectangles (each with its tile's index) of the last draw.
     #[cfg(test)]
-    pub(crate) fn tiles_and_labels_for_tests(
-        &self,
-    ) -> (Vec<egui::Rect>, Vec<(usize, egui::Rect)>) {
+    pub(crate) fn tiles_and_labels_for_tests(&self) -> (Vec<egui::Rect>, Vec<(usize, egui::Rect)>) {
         (
             self.tile_rects_for_tests.clone(),
             self.no_video_labels_for_tests.clone(),
@@ -582,7 +587,11 @@ impl ReplayPlayer {
         let secs = match &self.compare {
             Some(_) => {
                 let t_a = self.timeline.position + self.compare_zero();
-                if idx == 0 { t_a } else { self.compare_b_time(t_a) }
+                if idx == 0 {
+                    t_a
+                } else {
+                    self.compare_b_time(t_a)
+                }
             }
             None => self.timeline.position,
         };
@@ -783,7 +792,10 @@ impl ReplayPlayer {
     /// estimates for the side that has neither. `None` while a clip is not
     /// probed yet.
     fn compare_impacts(&self, slot: u8) -> (Option<f64>, Option<f64>) {
-        let frame_b = self.compare.as_ref().and_then(|c| c.shot.swing_impact_frame);
+        let frame_b = self
+            .compare
+            .as_ref()
+            .and_then(|c| c.shot.swing_impact_frame);
         let gs_b = self
             .compare
             .as_ref()
@@ -867,9 +879,8 @@ impl ReplayPlayer {
             return [(Some(slot), path(shot)), (Some(slot), path(&c.shot))];
         }
         let slots = self.slots_for_angle();
-        let paths = slots.map(|slot| {
-            slot.and_then(|slot| shot_store::shot_video_path(shots_dir, shot, slot))
-        });
+        let paths = slots
+            .map(|slot| slot.and_then(|slot| shot_store::shot_video_path(shots_dir, shot, slot)));
         let [path_a, path_b] = paths;
         [(slots[0], path_a), (slots[1], path_b)]
     }
@@ -951,10 +962,8 @@ impl ReplayPlayer {
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
         ];
-        for (index, (tile, pump, rect, id)) in tiles
-            .into_iter()
-            .take(if both { 2 } else { 1 })
-            .enumerate()
+        for (index, (tile, pump, rect, id)) in
+            tiles.into_iter().take(if both { 2 } else { 1 }).enumerate()
         {
             tile.next_picture(ui.ctx(), id, pump, playing);
             // The picture fills the pane's whole space: no label band above
@@ -1204,13 +1213,12 @@ impl ReplayPlayer {
         // out while the record can still deliver the missing clip — a clip
         // that arrives late joins its own pane instead of moving the layout
         // — and only fall back to what is there once nothing more is coming.
-        let angle = if self.preferred == ReplayAngle::SideBySide
-            && shot.video != VideoFlag::Expected
-        {
-            self.preferred.or_available(shot, Some(shots_dir))
-        } else {
-            self.preferred
-        };
+        let angle =
+            if self.preferred == ReplayAngle::SideBySide && shot.video != VideoFlag::Expected {
+                self.preferred.or_available(shot, Some(shots_dir))
+            } else {
+                self.preferred
+            };
         if self.angle != angle {
             self.angle = angle;
             if !self.playing {
@@ -1236,7 +1244,9 @@ impl ReplayPlayer {
         // the one to play, from the start.
         if self.angle != ReplayAngle::SideBySide && !self.pump_a.is_running() {
             let shown = self.slots_for_angle()[0];
-            if shown.is_some_and(|slot| clips[usize::from(slot) - 1] && !before[usize::from(slot) - 1]) {
+            if shown
+                .is_some_and(|slot| clips[usize::from(slot) - 1] && !before[usize::from(slot) - 1])
+            {
                 crate::crash::log_info(
                     "Shot replay: the shown clip arrived while playing without a decoder; starting it",
                 );
@@ -1350,9 +1360,7 @@ impl ReplayPlayer {
                 !present
                     || (matches!(
                         pump.status(),
-                        PumpStatus::Finished
-                            | PumpStatus::Failed(_)
-                            | PumpStatus::FfmpegMissing
+                        PumpStatus::Finished | PumpStatus::Failed(_) | PumpStatus::FfmpegMissing
                     ) && pump.buffered().0 == 0)
             })
     }
@@ -1369,8 +1377,7 @@ impl ReplayPlayer {
             .zip(pumps)
             .all(|((_slot, path), pump)| {
                 !path.is_some()
-                    || (matches!(pump.status(), PumpStatus::Finished)
-                        && pump.buffered().0 == 0)
+                    || (matches!(pump.status(), PumpStatus::Finished) && pump.buffered().0 == 0)
             })
     }
 
@@ -1397,7 +1404,13 @@ impl ReplayPlayer {
         let slots: [Option<u8>; 2] =
             std::array::from_fn(|i| targets[i].0.filter(|_| targets[i].1.is_some()));
         let compare_id = self.compare.as_ref().map(|c| c.shot.id.clone());
-        let wanted = (shot.id.clone(), compare_id, slots, self.preload, self.lossless);
+        let wanted = (
+            shot.id.clone(),
+            compare_id,
+            slots,
+            self.preload,
+            self.lossless,
+        );
         if self.clips_of.as_ref() == Some(&wanted) {
             return;
         }
@@ -1540,7 +1553,9 @@ impl ReplayPlayer {
         ] {
             let Some(clip) = clip else { continue };
             // The two clips have different frame rates: 40 and 3 fps.
-            let fps = clip.info().map_or(self.timeline.fps, |info| info.fps as f64);
+            let fps = clip
+                .info()
+                .map_or(self.timeline.fps, |info| info.fps as f64);
             match clip.frame(frame_at(seconds, fps)) {
                 Some(frame) => {
                     upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
@@ -1570,7 +1585,9 @@ impl ReplayPlayer {
         ] {
             let Some(clip) = clip else { continue };
             // The two clips have their own frame rates, as in the single view.
-            let fps = clip.info().map_or(self.timeline.fps, |info| info.fps as f64);
+            let fps = clip
+                .info()
+                .map_or(self.timeline.fps, |info| info.fps as f64);
             match clip.frame(frame_at(secs, fps)) {
                 Some(frame) => {
                     upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
@@ -1707,12 +1724,7 @@ impl ReplayPlayer {
     /// Comparing starts the two shots' pumps at their own times there — the
     /// two lined up at their impacts, plus the nudge — so both run in step
     /// from the first frame.
-    pub(crate) fn start_pumps(
-        &mut self,
-        shot: &StoredShot,
-        shots_dir: &Path,
-        job: Job,
-    ) {
+    pub(crate) fn start_pumps(&mut self, shot: &StoredShot, shots_dir: &Path, job: Job) {
         self.open_clips(shot, shots_dir, None);
         let infos =
             [&self.clip_a, &self.clip_b].map(|c| c.as_ref().and_then(ClipFrames::wait_info));
@@ -1798,16 +1810,20 @@ impl ReplayPlayer {
     /// rate. Comparing puts shot A's clip in `clip_a` and shot B's in
     /// `clip_b`, whichever slot both show.
     fn pump_geometry(&self, shot: &StoredShot, index: usize) -> (u32, u32, u32) {
-        (if index == 0 { &self.clip_a } else { &self.clip_b })
-            .as_ref()
-            .and_then(ClipFrames::info)
-            .map_or(
-                (DEFAULT_WIDTH, DEFAULT_HEIGHT, shot.clip_fps.max(1)),
-                |info| {
-                    let (width, height) = self.decode_size(info);
-                    (width, height, info.fps)
-                },
-            )
+        (if index == 0 {
+            &self.clip_a
+        } else {
+            &self.clip_b
+        })
+        .as_ref()
+        .and_then(ClipFrames::info)
+        .map_or(
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT, shot.clip_fps.max(1)),
+            |info| {
+                let (width, height) = self.decode_size(info);
+                (width, height, info.fps)
+            },
+        )
     }
 
     fn start_join_pump(&mut self, shot: &StoredShot, shots_dir: &Path, slot: u8) {
@@ -1831,7 +1847,14 @@ impl ReplayPlayer {
             &mut self.pump_b
         };
         if pump
-            .start_file(&path.to_string_lossy(), 0.0, width, height, fps, Job::Playback)
+            .start_file(
+                &path.to_string_lossy(),
+                0.0,
+                width,
+                height,
+                fps,
+                Job::Playback,
+            )
             .is_err()
         {
             return;
@@ -1907,9 +1930,7 @@ impl ReplayPlayer {
         let targets = self.clip_targets(shot, shots_dir);
         let need_a = targets[0].1.is_some();
         let need_b = targets[1].1.is_some() && self.pending_join.is_none();
-        if (need_a && !self.pump_a.is_running())
-            || (need_b && !self.pump_b.is_running())
-        {
+        if (need_a && !self.pump_a.is_running()) || (need_b && !self.pump_b.is_running()) {
             self.start_pumps(shot, shots_dir, Job::Playback);
         } else {
             self.pump_a.set_paused(false);
@@ -1928,12 +1949,9 @@ impl ReplayPlayer {
         // or the stills show it. A re-seek while playing restarts the pumps
         // at the new position, so the picture never runs ahead of the bar.
         if self.compare.is_some() && self.compare_start_pending {
-            let a_measured = self
-                .clip_a
-                .as_ref()
-                .is_some_and(ClipFrames::is_probed);
-            let b_resolved = self.clip_b.is_none()
-                || self.clip_b.as_ref().is_some_and(ClipFrames::is_probed);
+            let a_measured = self.clip_a.as_ref().is_some_and(ClipFrames::is_probed);
+            let b_resolved =
+                self.clip_b.is_none() || self.clip_b.as_ref().is_some_and(ClipFrames::is_probed);
             if a_measured && b_resolved {
                 self.compare_start_pending = false;
                 let start = self.compare_playback_start();
@@ -1967,7 +1985,11 @@ impl ReplayPlayer {
             }
         }
         if let Some(slot) = self.pending_join {
-            let clip = if slot == 1 { &self.clip_a } else { &self.clip_b };
+            let clip = if slot == 1 {
+                &self.clip_a
+            } else {
+                &self.clip_b
+            };
             if clip.as_ref().is_some_and(ClipFrames::is_probed) {
                 self.pending_join = None;
                 self.pending_join_since = None;
@@ -2019,7 +2041,11 @@ impl ReplayPlayer {
                         let t = self.timeline.position;
                         if comparing {
                             let t = t + self.compare_zero();
-                            if i == 0 { t } else { self.compare_b_time(t) }
+                            if i == 0 {
+                                t
+                            } else {
+                                self.compare_b_time(t)
+                            }
                         } else {
                             t
                         }
@@ -2029,7 +2055,14 @@ impl ReplayPlayer {
                     } else {
                         &mut self.pump_b
                     };
-                    let _ = pump.start_file(&path.to_string_lossy(), position.max(0.0), width, height, fps, Job::Playback);
+                    let _ = pump.start_file(
+                        &path.to_string_lossy(),
+                        position.max(0.0),
+                        width,
+                        height,
+                        fps,
+                        Job::Playback,
+                    );
                     pump.set_speed(speed);
                     pump.set_paused(false);
                     crate::crash::log_info(&format!(
@@ -2120,103 +2153,103 @@ impl ReplayPlayer {
         let comparing = self.compare.is_some();
         ui.horizontal(|ui| {
             ui.horizontal_wrapped(|ui| {
-            let mut picked = None;
-            segmented_pill(ui, &palette, |ui| {
-                for angle in [
-                    ReplayAngle::Angle1,
-                    ReplayAngle::Angle2,
-                    ReplayAngle::SideBySide,
-                ] {
-                    // Both is off while comparing: the two shots show one
-                    // angle side by side, not one shot's two angles.
-                    let available = angle.available(shot, Some(shots_dir))
-                        && !(comparing && angle == ReplayAngle::SideBySide);
-                    let selected = self.angle == angle;
-                    let resp = ui
-                        .add_enabled_ui(available, |ui| {
-                            segment_button(ui, &palette, angle.label(), selected, 28.0)
-                        })
-                        .inner;
-                    let clicked = resp.clicked();
-                    if !available {
-                        resp.on_disabled_hover_text(if comparing
-                            && angle == ReplayAngle::SideBySide
-                        {
-                            "Both is off while comparing".to_string()
-                        } else {
-                            format!("This shot has no clip for {}", angle.label())
-                        });
+                let mut picked = None;
+                segmented_pill(ui, &palette, |ui| {
+                    for angle in [
+                        ReplayAngle::Angle1,
+                        ReplayAngle::Angle2,
+                        ReplayAngle::SideBySide,
+                    ] {
+                        // Both is off while comparing: the two shots show one
+                        // angle side by side, not one shot's two angles.
+                        let available = angle.available(shot, Some(shots_dir))
+                            && !(comparing && angle == ReplayAngle::SideBySide);
+                        let selected = self.angle == angle;
+                        let resp = ui
+                            .add_enabled_ui(available, |ui| {
+                                segment_button(ui, &palette, angle.label(), selected, 28.0)
+                            })
+                            .inner;
+                        let clicked = resp.clicked();
+                        if !available {
+                            resp.on_disabled_hover_text(
+                                if comparing && angle == ReplayAngle::SideBySide {
+                                    "Both is off while comparing".to_string()
+                                } else {
+                                    format!("This shot has no clip for {}", angle.label())
+                                },
+                            );
+                        }
+                        if clicked && !selected {
+                            picked = Some(angle);
+                        }
                     }
-                    if clicked && !selected {
-                        picked = Some(angle);
+                });
+                if let Some(angle) = picked {
+                    self.angle = angle;
+                    self.preferred = angle;
+                    self.picked = Some(angle);
+                    if self.compare.is_some() {
+                        // The user's own angle choice while comparing: it is
+                        // kept when the comparing ends.
+                        if let Some(c) = &mut self.compare {
+                            c.angle_changed = true;
+                        }
                     }
+                    self.tile_a.clear_texture();
+                    self.tile_b.clear_texture();
+                    self.start_pumps(shot, shots_dir, Job::Playback);
                 }
-            });
-            if let Some(angle) = picked {
-                self.angle = angle;
-                self.preferred = angle;
-                self.picked = Some(angle);
+                // Which side is which shot, beside the controls and never above
+                // the pictures: the compare band's cards mark their values A and
+                // B in the same order, and the nudge buttons name B.
+                if let Some(c) = self.compare.as_ref() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "A {} · B {}",
+                            shot_short(shot),
+                            shot_short(&c.shot)
+                        ))
+                        .weak(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} clip(s) stored · {} fps",
+                            shot.video_count(),
+                            self.timeline.fps
+                        ))
+                        .weak(),
+                    );
+                }
+                // The alignment nudges: shot B's video a frame of its clip at a
+                // time against shot A, the two lined up at their impacts.
                 if self.compare.is_some() {
-                    // The user's own angle choice while comparing: it is
-                    // kept when the comparing ends.
-                    if let Some(c) = &mut self.compare {
-                        c.angle_changed = true;
+                    ui.add_space(6.0);
+                    let b_name = self
+                        .compare
+                        .as_ref()
+                        .map(|c| shot_short(&c.shot))
+                        .unwrap_or_default();
+                    if ui
+                        .small_button("B −1f")
+                        .on_hover_text(format!(
+                            "Shot B ({b_name}) one frame of its clip behind shot A"
+                        ))
+                        .clicked()
+                    {
+                        self.nudge_compare(shot, shots_dir, ui.ctx(), -1);
+                    }
+                    if ui
+                        .small_button("B +1f")
+                        .on_hover_text(format!(
+                            "Shot B ({b_name}) one frame of its clip ahead of shot A"
+                        ))
+                        .clicked()
+                    {
+                        self.nudge_compare(shot, shots_dir, ui.ctx(), 1);
                     }
                 }
-                self.tile_a.clear_texture();
-                self.tile_b.clear_texture();
-                self.start_pumps(shot, shots_dir, Job::Playback);
-            }
-            // Which side is which shot, beside the controls and never above
-            // the pictures: the compare band's cards mark their values A and
-            // B in the same order, and the nudge buttons name B.
-            if let Some(c) = self.compare.as_ref() {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "A {} · B {}",
-                        shot_short(shot),
-                        shot_short(&c.shot)
-                    ))
-                    .weak(),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} clip(s) stored · {} fps",
-                        shot.video_count(),
-                        self.timeline.fps
-                    ))
-                    .weak(),
-                );
-            }
-            // The alignment nudges: shot B's video a frame of its clip at a
-            // time against shot A, the two lined up at their impacts.
-            if self.compare.is_some() {
-                ui.add_space(6.0);
-                let b_name = self
-                    .compare
-                    .as_ref()
-                    .map(|c| shot_short(&c.shot))
-                    .unwrap_or_default();
-                if ui
-                    .small_button("B −1f")
-                    .on_hover_text(format!(
-                        "Shot B ({b_name}) one frame of its clip behind shot A"
-                    ))
-                    .clicked()
-                {
-                    self.nudge_compare(shot, shots_dir, ui.ctx(), -1);
-                }
-                if ui
-                    .small_button("B +1f")
-                    .on_hover_text(format!(
-                        "Shot B ({b_name}) one frame of its clip ahead of shot A"
-                    ))
-                    .clicked()
-                {
-                    self.nudge_compare(shot, shots_dir, ui.ctx(), 1);
-                }
-            }
             });
             // The host's own control (the Compare button) sits at the row's
             // far right: the angle buttons and the clip info stay on the
@@ -2352,8 +2385,7 @@ impl ReplayPlayer {
             return;
         };
         for (i, clip) in [&self.clip_a, &self.clip_b].into_iter().enumerate() {
-            if let (Some(info), Some(slot)) = (clip.as_ref().and_then(ClipFrames::info), slots[i])
-            {
+            if let (Some(info), Some(slot)) = (clip.as_ref().and_then(ClipFrames::info), slots[i]) {
                 crate::video::remember_dims(slot, info.width, info.height);
             }
         }
@@ -2391,7 +2423,12 @@ impl ReplayPlayer {
     /// Single or side-by-side video tiles filling the available width, packed
     /// by the slots' preset aspects, leaving room below for
     /// [`Self::render_transport`]. Returns whether a video was clicked.
-    pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str, shot: &StoredShot) -> bool {
+    pub(crate) fn render_tiles(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_prefix: &str,
+        shot: &StoredShot,
+    ) -> bool {
         let mut clicked = false;
         let frame = ui.available_size();
         // Both panes whenever the angle shows both or the two shots are
@@ -2442,39 +2479,47 @@ impl ReplayPlayer {
                     // centre instead of pinning the pair to the left edge.
                     ui.add_space(ra.min.x.max(0.0));
                     let (size_a, size_b) = (ra.size(), rb.size());
-                    ui.allocate_ui_with_layout(size_a, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        clicked |= replay_tile_ui(
-                            ui,
-                            &id_a,
-                            &mut self.tile_a,
-                            &self.pump_a,
-                            self.playing,
-                            size_a,
-                            TileExtras {
-                                missing: self.tile_empty[0],
-                                badge: badge.as_deref(),
-                                impact: impact[0].clone(),
-                                toggles,
-                            },
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        size_a,
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            clicked |= replay_tile_ui(
+                                ui,
+                                &id_a,
+                                &mut self.tile_a,
+                                &self.pump_a,
+                                self.playing,
+                                size_a,
+                                TileExtras {
+                                    missing: self.tile_empty[0],
+                                    badge: badge.as_deref(),
+                                    impact: impact[0].clone(),
+                                    toggles,
+                                },
+                            );
+                        },
+                    );
                     ui.add_space(gap);
-                    ui.allocate_ui_with_layout(size_b, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        clicked |= replay_tile_ui(
-                            ui,
-                            &id_b,
-                            &mut self.tile_b,
-                            &self.pump_b,
-                            self.playing,
-                            size_b,
-                            TileExtras {
-                                missing: self.tile_empty[1],
-                                badge: None,
-                                impact: impact[1].clone(),
-                                toggles,
-                            },
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        size_b,
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            clicked |= replay_tile_ui(
+                                ui,
+                                &id_b,
+                                &mut self.tile_b,
+                                &self.pump_b,
+                                self.playing,
+                                size_b,
+                                TileExtras {
+                                    missing: self.tile_empty[1],
+                                    badge: None,
+                                    impact: impact[1].clone(),
+                                    toggles,
+                                },
+                            );
+                        },
+                    );
                 });
             } else {
                 let gap = (rb.min.y - ra.max.y).max(0.0);
@@ -2483,50 +2528,57 @@ impl ReplayPlayer {
                     // As above: the pack's centre, not the top edge.
                     ui.add_space(ra.min.y.max(0.0));
                     let (size_a, size_b) = (ra.size(), rb.size());
-                    ui.allocate_ui_with_layout(size_a, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        clicked |= replay_tile_ui(
-                            ui,
-                            &id_a,
-                            &mut self.tile_a,
-                            &self.pump_a,
-                            self.playing,
-                            size_a,
-                            TileExtras {
-                                missing: self.tile_empty[0],
-                                badge: badge.as_deref(),
-                                impact: impact[0].clone(),
-                                toggles,
-                            },
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        size_a,
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            clicked |= replay_tile_ui(
+                                ui,
+                                &id_a,
+                                &mut self.tile_a,
+                                &self.pump_a,
+                                self.playing,
+                                size_a,
+                                TileExtras {
+                                    missing: self.tile_empty[0],
+                                    badge: badge.as_deref(),
+                                    impact: impact[0].clone(),
+                                    toggles,
+                                },
+                            );
+                        },
+                    );
                     ui.add_space(gap);
-                    ui.allocate_ui_with_layout(size_b, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        clicked |= replay_tile_ui(
-                            ui,
-                            &id_b,
-                            &mut self.tile_b,
-                            &self.pump_b,
-                            self.playing,
-                            size_b,
-                            TileExtras {
-                                missing: self.tile_empty[1],
-                                badge: None,
-                                impact: impact[1].clone(),
-                                toggles,
-                            },
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        size_b,
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            clicked |= replay_tile_ui(
+                                ui,
+                                &id_b,
+                                &mut self.tile_b,
+                                &self.pump_b,
+                                self.playing,
+                                size_b,
+                                TileExtras {
+                                    missing: self.tile_empty[1],
+                                    badge: None,
+                                    impact: impact[1].clone(),
+                                    toggles,
+                                },
+                            );
+                        },
+                    );
                 });
             }
         } else {
             let id_a = format!("{id_prefix}_angle1");
             #[cfg(test)]
             {
-                self.tile_rects_for_tests =
-                    vec![egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(frame.x.max(200.0), avail_h),
-                    )];
+                self.tile_rects_for_tests = vec![egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(frame.x.max(200.0), avail_h),
+                )];
             }
             clicked = replay_tile_ui(
                 ui,
@@ -2617,7 +2669,13 @@ impl ReplayPlayer {
             let current = self.timeline.speed;
             segmented_pill(ui, &palette, |ui| {
                 for s in REPLAY_SPEEDS {
-                    let resp = segment_button(ui, &palette, &speed_label(s), (s - current).abs() < 1e-9, 26.0);
+                    let resp = segment_button(
+                        ui,
+                        &palette,
+                        &speed_label(s),
+                        (s - current).abs() < 1e-9,
+                        26.0,
+                    );
                     if resp.clicked() {
                         picked = Some(s);
                     }
@@ -2701,7 +2759,8 @@ impl ReplayPlayer {
             pressed = resp.is_pointer_button_down_on();
             let track =
                 egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), TRACK_H));
-            ui.painter().rect_filled(track, TRACK_H / 2.0, palette.stripe);
+            ui.painter()
+                .rect_filled(track, TRACK_H / 2.0, palette.stripe);
             let duration = self.timeline.duration.max(0.001);
             let frac = (self.timeline.position / duration).clamp(0.0, 1.0) as f32;
             ui.painter().rect_filled(
@@ -2715,7 +2774,8 @@ impl ReplayPlayer {
                 HANDLE_R,
                 egui::Stroke::new(3.0_f32, palette.on_accent),
             );
-            ui.painter().circle_filled(handle, HANDLE_R - 1.5, palette.accent);
+            ui.painter()
+                .circle_filled(handle, HANDLE_R - 1.5, palette.accent);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -2807,8 +2867,11 @@ fn segment_button(
             theme::transparent()
         };
         ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
-        ui.painter()
-            .galley(rect.center() - egui::vec2(width / 2.0, height / 2.0), galley, color);
+        ui.painter().galley(
+            rect.center() - egui::vec2(width / 2.0, height / 2.0),
+            galley,
+            color,
+        );
     }
     response
 }
@@ -2828,13 +2891,18 @@ fn round_icon_button(
         ui.allocate_exact_size(egui::vec2(ROUND_BTN, ROUND_BTN), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if on { palette.accent } else { palette.button };
-        ui.painter().circle_filled(rect.center(), ROUND_BTN / 2.0, fill);
+        ui.painter()
+            .circle_filled(rect.center(), ROUND_BTN / 2.0, fill);
         if !on {
             let stroke = palette.border_stroke();
             ui.painter()
                 .circle_stroke(rect.center(), ROUND_BTN / 2.0 - stroke.width / 2.0, stroke);
         }
-        let icon_color = if on { palette.on_accent } else { palette.strong };
+        let icon_color = if on {
+            palette.on_accent
+        } else {
+            palette.strong
+        };
         icon(ui.painter(), rect, icon_color);
     }
     response.on_hover_text(tooltip)
@@ -2891,7 +2959,11 @@ pub(crate) fn render_compare_button(
     let comparing = comparing_with.is_some();
     let mut pick = ComparePick::None;
     let resp = ui
-        .button(if comparing { "Stop comparing" } else { "Compare" })
+        .button(if comparing {
+            "Stop comparing"
+        } else {
+            "Compare"
+        })
         .on_hover_text(if comparing {
             "Back to the one shot"
         } else {
@@ -2948,16 +3020,10 @@ pub(crate) fn render_compare_button(
         let outside = ui.ctx().input(|i| {
             i.key_pressed(egui::Key::Escape)
                 || (i.pointer.any_released()
-                    && !anchor.contains(
-                        i.pointer
-                            .interact_pos()
-                            .unwrap_or(egui::pos2(-99.0, -99.0)),
-                    )
-                    && !menu_rect.contains(
-                        i.pointer
-                            .interact_pos()
-                            .unwrap_or(egui::pos2(-99.0, -99.0)),
-                    ))
+                    && !anchor
+                        .contains(i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0)))
+                    && !menu_rect
+                        .contains(i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0))))
         });
         if close || outside {
             if let Some(id) = chosen {
@@ -3108,7 +3174,10 @@ mod tests {
         assert!(!ReplayAngle::SideBySide.available(&shot, Some(&dir)));
         assert!(ReplayAngle::Angle1.available(&shot, Some(&dir)));
         assert!(!ReplayAngle::Angle2.available(&shot, Some(&dir)));
-        assert_eq!(ReplayAngle::for_shot(&shot, Some(&dir)), ReplayAngle::Angle1);
+        assert_eq!(
+            ReplayAngle::for_shot(&shot, Some(&dir)),
+            ReplayAngle::Angle1
+        );
         assert_eq!(
             ReplayAngle::SideBySide.or_available(&shot, Some(&dir)),
             ReplayAngle::Angle1
@@ -3228,7 +3297,10 @@ mod tests {
             assert!(Instant::now() < until, "the pump never ran");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(player.playing_frames(), "a pump producing frames is playing");
+        assert!(
+            player.playing_frames(),
+            "a pump producing frames is playing"
+        );
         player.playing = false;
         assert!(!player.playing_frames(), "paused is not playing");
     }
@@ -3447,7 +3519,11 @@ mod tests {
             player.tick(&ctx, &shot, &dir);
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert_eq!(player.stall_restarts, [0, 0], "a silent start is not a stall");
+        assert_eq!(
+            player.stall_restarts,
+            [0, 0],
+            "a silent start is not a stall"
+        );
         assert!(
             matches!(player.pump_a.status(), PumpStatus::Failed(_)),
             "{:?}",
@@ -3602,7 +3678,9 @@ mod tests {
     fn a_join_that_never_becomes_readable_is_given_up_on() {
         // The short wait below is process-wide: the late-clip test relies on
         // the full wait and must not run at the same time.
-        let _join = PENDING_JOIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _join = PENDING_JOIN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _wait = shorten_pending_join_for_tests(Duration::from_millis(10));
         let guard = crate::testdirs::TempDirGuard::new("player-join");
         let dir = guard.path().to_path_buf();
@@ -3697,7 +3775,10 @@ mod tests {
         player.show_new_clips(&shot, &dir);
         player.autoplay();
         player.play_if_ready(&shot, &dir);
-        assert!(!player.playing, "nothing to play yet: not marked as playing");
+        assert!(
+            !player.playing,
+            "nothing to play yet: not marked as playing"
+        );
         assert!(player.play_when_ready, "the request waits for the clip");
 
         // The clip arrives: the request is still there and now plays.
@@ -3742,7 +3823,11 @@ mod tests {
         player.show_new_clips(&shot, &dir);
         assert_eq!(player.angle, ReplayAngle::Angle1);
         assert!(player.playing);
-        assert_eq!(player.timeline.position, player.playback_start(), "from the start");
+        assert_eq!(
+            player.timeline.position,
+            player.playback_start(),
+            "from the start"
+        );
     }
 
     /// Side by side, the 3 fps Impact Vision clip has to show the same moment as
@@ -3864,7 +3949,10 @@ mod tests {
 
         let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot, None));
         draw(&mut player, &shot);
-        assert!(!player.playing && !player.play_when_ready, "only if asked to");
+        assert!(
+            !player.playing && !player.play_when_ready,
+            "only if asked to"
+        );
 
         player.autoplay();
         play_through(&mut player, &shot);
@@ -3890,7 +3978,9 @@ mod tests {
         // The join's wait is process-wide overridable: the give-up test's
         // short wait must not run at the same time, or it gives this clip's
         // join up before its probe finishes.
-        let _join = PENDING_JOIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _join = PENDING_JOIN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let temp_guard = crate::testdirs::TempDirGuard::new("late-join");
         let dir = temp_guard.path().to_path_buf();
         let (Some(swing), Some(impact)) = (
@@ -3955,7 +4045,10 @@ mod tests {
             draw(&mut player, &shot);
         }
         assert!(player.reached_eof);
-        assert!(player.tile_a.tex.is_some(), "the first clip's last frame stays");
+        assert!(
+            player.tile_a.tex.is_some(),
+            "the first clip's last frame stays"
+        );
 
         player.close();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4248,11 +4341,7 @@ mod tests {
                 // Expanded draws them all, the single-row sizes a prefix
                 // (the rest is what the "+N" counts).
                 if size == ReplayStatsSize::Expanded {
-                    assert_eq!(
-                        full_rects.len(),
-                        stats.stats.len(),
-                        "{size:?} {width}px"
-                    );
+                    assert_eq!(full_rects.len(), stats.stats.len(), "{size:?} {width}px");
                 } else {
                     assert!(
                         !full_rects.is_empty() && full_rects.len() < stats.stats.len(),
@@ -4260,8 +4349,10 @@ mod tests {
                     );
                 }
                 for rect in &full_rects {
-                    assert!(rect.min.x >= 0.0 && rect.max.x <= width as f32 + 0.5,
-                        "a card ran past the {width}px window at {size:?}: {rect:?}");
+                    assert!(
+                        rect.min.x >= 0.0 && rect.max.x <= width as f32 + 0.5,
+                        "a card ran past the {width}px window at {size:?}: {rect:?}"
+                    );
                 }
             }
         }
@@ -4311,7 +4402,10 @@ mod tests {
                     stats: stats.stats.clone(),
                 },
             );
-            assert!(narrow >= 1 && narrow < stats.stats.len(), "one row at {size:?}");
+            assert!(
+                narrow >= 1 && narrow < stats.stats.len(),
+                "one row at {size:?}"
+            );
         }
         // Expanded draws every turned-on stat.
         let all = count(
@@ -4578,13 +4672,16 @@ mod tests {
         let encode = |label: &str| {
             for run in 1..=3 {
                 let start = Instant::now();
-                let ok =
-                    std::process::Command::new(crate::video::find_ffmpeg_for_host().expect("ffmpeg"))
-                        .args(["-hide_banner", "-loglevel", "error", "-i"])
-                        .arg(&clip)
-                        .args(["-t", "0.75", "-an", "-c:v", "libx264", "-b:v", "4M", "-f", "null", "-"])
-                        .status()
-                        .is_ok_and(|status| status.success());
+                let ok = std::process::Command::new(
+                    crate::video::find_ffmpeg_for_host().expect("ffmpeg"),
+                )
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&clip)
+                .args([
+                    "-t", "0.75", "-an", "-c:v", "libx264", "-b:v", "4M", "-f", "null", "-",
+                ])
+                .status()
+                .is_ok_and(|status| status.success());
                 eprintln!(
                     "{label:<30} impact encode {run}: {} in {:.2} s",
                     if ok { "ok" } else { "FAILED" },
@@ -4668,15 +4765,18 @@ mod tests {
 
                     // Before any clip: the layout is already final.
                     let tiled = draw_tiled(&mut player, &shot);
-                    let bare: Vec<Vec<egui::Rect>> =
-                        layouts.iter().map(|l| draw_bare(&mut player, &shot, *l)).collect();
+                    let bare: Vec<Vec<egui::Rect>> = layouts
+                        .iter()
+                        .map(|l| draw_bare(&mut player, &shot, *l))
+                        .collect();
 
                     // The record starts expecting the clips: the very same
                     // rectangles — loading lays out like no-video, and like
                     // loaded.
                     shot.video = VideoFlag::Expected;
                     assert_eq!(
-                        draw_tiled(&mut player, &shot), tiled,
+                        draw_tiled(&mut player, &shot),
+                        tiled,
                         "{width}x{height} {preferred:?} {tag}: loading moved the tiles"
                     );
                     for (i, l) in layouts.iter().enumerate() {
@@ -4690,8 +4790,15 @@ mod tests {
                     for slot in [1u8, 2] {
                         let file = dir.join(format!("clip{slot}-{tag}-{preferred:?}.mp4"));
                         std::fs::write(&file, b"clip").unwrap();
-                        crate::shot_store::attach_shot_video(dir, &mut shot, 25, &file, Some(slot), None)
-                            .unwrap();
+                        crate::shot_store::attach_shot_video(
+                            dir,
+                            &mut shot,
+                            25,
+                            &file,
+                            Some(slot),
+                            None,
+                        )
+                        .unwrap();
                         player.show_new_clips(&shot, dir);
                         assert_eq!(
                             player.angle, preferred,
@@ -4732,7 +4839,8 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_ne!(
-            side(&fresh), side(&remembered),
+            side(&fresh),
+            side(&remembered),
             "the remembered sizes did not reach the layout"
         );
         // ...and a single choice reserves just the one video: one rectangle.
@@ -4784,7 +4892,9 @@ mod tests {
         let shot = sample_shot("transport-fit", 1);
         // 640 is the replay window's own minimum width; the frame counter is
         // what gives way first on the way down to it.
-        for width in [640.0f32, 660.0, 800.0, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
+        for width in [
+            640.0f32, 660.0, 800.0, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0,
+        ] {
             let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
             player.prefer(ReplayAngle::SideBySide, &shot);
             let ctx = egui::Context::default();
@@ -5026,7 +5136,10 @@ mod tests {
         crate::video::clip_tests::wait_done(player.clip_a.as_ref().unwrap());
         crate::video::clip_tests::wait_done(player.clip_b.as_ref().unwrap());
         let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot_a, &dir));
-        assert!((player.timeline.position - 0.4).abs() < 1e-6, "at A's impact");
+        assert!(
+            (player.timeline.position - 0.4).abs() < 1e-6,
+            "at A's impact"
+        );
         assert!(
             (player.timeline.duration - 1.0).abs() < 1e-6,
             "to the longer side's end: {}",
@@ -5045,7 +5158,11 @@ mod tests {
         let t_b = player.compare_b_time(player.timeline.position + player.compare_zero());
         assert!((t_b - (0.6 + 1.0 / 25.0)).abs() < 1e-6, "{t_b}");
         player.nudge_compare(&shot_a, &dir, &ctx, -1000);
-        assert_eq!(player.compare.as_ref().unwrap().nudge_frames, -15, "clamped");
+        assert_eq!(
+            player.compare.as_ref().unwrap().nudge_frames,
+            -15,
+            "clamped"
+        );
 
         // Stopping restores the angle Both was, and the single shot.
         player.set_compare_shot(None);

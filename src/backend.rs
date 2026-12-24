@@ -8,11 +8,11 @@
 //! [`LaunchMonitor`]: crate::launch_monitor::LaunchMonitor
 
 use crate::launch_monitor::mlm2pro::Mlm2ProView;
-use crate::logger::LogLevel;
 use crate::launch_monitor::{
     ArmIntent, ChargeState, LaunchMonitorKind, MonitorCommand, MonitorEvent, MonitorFuture,
     MonitorHandle, MonitorLinkState, MonitorRegistry, MonitorServices,
 };
+use crate::logger::LogLevel;
 use crate::open_connect::{OpenConnectApiMessage, OpenConnectManager, SIMULATOR_START_PATIENCE};
 use crate::putting::PuttingManager;
 use crate::putting_tracker::PuttClip;
@@ -252,7 +252,10 @@ fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
 /// What a Search Network run reports to the backend loop: the scan task
 /// turns its events into these; the kept connection travels with the answer.
 enum NetworkSearchEvent {
-    Progress { done: usize, total: usize },
+    Progress {
+        done: usize,
+        total: usize,
+    },
     Answered {
         addr: String,
         port: u16,
@@ -285,12 +288,14 @@ fn handle_network_search_event(
         } => {
             streams.insert(format!("{addr}:{port}"), stream);
             ctx.update_ui(|ui| {
-                ui.network_search.results.push(crate::state::NetworkSearchRow {
-                    addr,
-                    port,
-                    display,
-                    label,
-                });
+                ui.network_search
+                    .results
+                    .push(crate::state::NetworkSearchRow {
+                        addr,
+                        port,
+                        display,
+                        label,
+                    });
             });
         }
         NetworkSearchEvent::Finished { cancelled } => {
@@ -332,10 +337,9 @@ pub(crate) async fn run_with_registry(
     // serves one run even if the new version crash-loops; the saved settings
     // stay as they are, and the saved `Web.Enabled` still wins over the
     // override (the web manager prefers the settings).
-    if let Some(marker) = crate::update_marker::take_valid(
-        &ctx.data_dir,
-        &updates::current_version_display(),
-    ) {
+    if let Some(marker) =
+        crate::update_marker::take_valid(&ctx.data_dir, &updates::current_version_display())
+    {
         ctx.set_web_override(Some(crate::state::WebOverride {
             port: marker.port,
             tls: marker.tls,
@@ -371,8 +375,9 @@ pub(crate) async fn run_with_registry(
             "notcharging" => ("45%".to_string(), ChargeState::NotCharging),
             "unknown" => (String::new(), ChargeState::Unknown),
             other => {
-                ctx.logger
-                    .warn(format!("MLM2PRO_CHARGING_DEMO={other} is not a state; ignored"));
+                ctx.logger.warn(format!(
+                    "MLM2PRO_CHARGING_DEMO={other} is not a state; ignored"
+                ));
                 (String::new(), ChargeState::Unknown)
             }
         };
@@ -577,10 +582,9 @@ pub(crate) async fn run_with_registry(
                 search = Some(crate::open_connect::network_search::start(move |event| {
                     use crate::open_connect::network_search::Event;
                     let mapped = match event {
-                        Event::Progress { done, total } => NetworkSearchEvent::Progress {
-                            done,
-                            total,
-                        },
+                        Event::Progress { done, total } => {
+                            NetworkSearchEvent::Progress { done, total }
+                        }
                         Event::Answered(found) => {
                             let display = found.display();
                             match found.stream {
@@ -594,9 +598,7 @@ pub(crate) async fn run_with_registry(
                                 None => return,
                             }
                         }
-                        Event::Finished { cancelled } => NetworkSearchEvent::Finished {
-                            cancelled,
-                        },
+                        Event::Finished { cancelled } => NetworkSearchEvent::Finished { cancelled },
                     };
                     let _ = tx.send(mapped);
                 }));
@@ -877,8 +879,10 @@ pub(crate) async fn run_with_registry(
                 // Rapsodo Auto switched inside a connection attempt: the new
                 // driver carries it on, Auto-Connect or not.
                 if ctx.take_auto_switch_connect(kind) {
-                    ctx.logger
-                        .info(format!("Auto: {} connects for the attempt that found it", descriptor.short_name));
+                    ctx.logger.info(format!(
+                        "Auto: {} connects for the attempt that found it",
+                        descriptor.short_name
+                    ));
                     tokio::spawn(monitor.connect());
                 }
                 open_connect.rearm_monitor();
@@ -888,7 +892,8 @@ pub(crate) async fn run_with_registry(
             BackendCommand::PhoneInstallUpdate { version } => {
                 // The page sent the tag it saw; if what is available moved on
                 // since, installing the old one is refused (K1).
-                let offered = ctx.read_ui(|ui| ui.available_update.as_ref().map(|u| u.tag_name.clone()));
+                let offered =
+                    ctx.read_ui(|ui| ui.available_update.as_ref().map(|u| u.tag_name.clone()));
                 match offered {
                     Some(tag) if updates::same_version(&tag, &version) => {
                         ctx.set_phone_update_pending(true);
@@ -906,7 +911,8 @@ pub(crate) async fn run_with_registry(
                     None => {
                         if !ctx.read_ui(|ui| ui.update_install_state.is_busy()) {
                             ctx.set_update_install_state(UpdateInstallState::Error(
-                                "No update is available right now. Check for updates again.".to_string(),
+                                "No update is available right now. Check for updates again."
+                                    .to_string(),
                             ));
                         }
                     }
@@ -981,9 +987,7 @@ fn start_update_check(ctx: &SharedContext, requested: bool) {
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        let channel = ctx.read_ui(|ui| {
-            ui.settings.application_settings.effective_update_channel()
-        });
+        let channel = ctx.read_ui(|ui| ui.settings.application_settings.effective_update_channel());
         let result =
             updates::check_for_updates("DuwayneF", "MLM2PRO-BT-APP", channel, &ctx.logger).await;
         let outcome = match result {
@@ -1039,7 +1043,9 @@ pub(crate) fn write_marker_for_phone(ctx: &SharedContext, tag: &str) {
         Ok(()) => ctx.logger.info(format!(
             "Update installed from the phone; the page will run on port {port} for one run"
         )),
-        Err(e) => ctx.logger.warn(format!("Could not write the update marker: {e}")),
+        Err(e) => ctx
+            .logger
+            .warn(format!("Could not write the update marker: {e}")),
     }
 }
 
@@ -1336,7 +1342,10 @@ mod tests {
         let events = inj.events();
         let ctrl = Arc::new(RemoteController::spawn(Box::new(inj)).expect("thread"));
         ctx.set_remote_for_test(ctrl.clone());
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
         ctrl.update(
             &settings,
             Some(&crate::remote::ConnectionInfo {
@@ -1370,7 +1379,10 @@ mod tests {
         let run = tokio::spawn(run(
             ctx.clone(),
             rx,
-            BackendOptions { headless: true, disconnect_only: true },
+            BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            },
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         ctx.send(BackendCommand::Shutdown);
@@ -1380,9 +1392,16 @@ mod tests {
             .unwrap();
 
         // The key held at shutdown time is released, not left down.
-        assert_eq!(ctrl.held_action(), None, "shutdown left the remote key held");
+        assert_eq!(
+            ctrl.held_action(),
+            None,
+            "shutdown left the remote key held"
+        );
         assert!(
-            events.steps().iter().any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
+            events
+                .steps()
+                .iter()
+                .any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
             "the held space key was never released: {:?}",
             events.steps()
         );
@@ -1493,11 +1512,16 @@ mod tests {
         let run = tokio::spawn(run(
             ctx.clone(),
             rx,
-            BackendOptions { headless: true, disconnect_only: true },
+            BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            },
         ));
         // Both commands queue on the channel; the loop takes them in order,
         // so the stale request is handled before the shutdown ends the run.
-        ctx.send(BackendCommand::PhoneInstallUpdate { version: "v9.9.9".to_string() });
+        ctx.send(BackendCommand::PhoneInstallUpdate {
+            version: "v9.9.9".to_string(),
+        });
         ctx.send(BackendCommand::Shutdown);
         tokio::time::timeout(Duration::from_secs(20), run)
             .await
@@ -1602,7 +1626,6 @@ mod tests {
         live_video: true,
         ..MonitorCapabilities::NONE
     };
-
 
     impl FakeMonitor {
         fn note(&self, what: &str) -> MonitorFuture {
@@ -1852,7 +1875,10 @@ mod tests {
         while !(ctx.monitor_status().is_some_and(|s| s.armed)
             && ctx.read_ui(|ui| ui.simulator_armed))
         {
-            assert!(Instant::now() < deadline, "the simulator never armed the unit");
+            assert!(
+                Instant::now() < deadline,
+                "the simulator never armed the unit"
+            );
             sleep(Duration::from_millis(10)).await;
         }
 
@@ -1867,7 +1893,10 @@ mod tests {
         let disarm = log.find("armwatch: disarm sent");
         let disconnect = log.find("armwatch: disconnect sent");
         assert!(disarm.is_some(), "closing left the unit armed: {log}");
-        assert!(disarm < disconnect, "the disarm comes before the teardown: {log}");
+        assert!(
+            disarm < disconnect,
+            "the disarm comes before the teardown: {log}"
+        );
     }
 
     /// Saving another monitor in the settings hands over to its driver: the old
@@ -2005,13 +2034,21 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        let mock_link = || ctx.monitor_status().filter(|s| s.text == "MOCK").map(|s| s.link);
+        let mock_link = || {
+            ctx.monitor_status()
+                .filter(|s| s.text == "MOCK")
+                .map(|s| s.link)
+        };
 
         // A plain switch: the mock comes up and stays down.
         ctx.update_settings(|s| s.monitors.active_monitor = LaunchMonitorKind::Mock);
         until("the mock is up", &|| mock_link().is_some());
         sleep(Duration::from_millis(300)).await;
-        assert_eq!(mock_link(), Some(MonitorLinkState::Disconnected), "no connect asked");
+        assert_eq!(
+            mock_link(),
+            Some(MonitorLinkState::Disconnected),
+            "no connect asked"
+        );
 
         // Back, then the Auto switch of a running attempt: it connects.
         ctx.update_settings(|s| s.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro);
@@ -2057,16 +2094,24 @@ mod tests {
             charging: ChargeState::Charging,
             ..MonitorStatus::default()
         };
-        handle_monitor_event(&ctx, &mut open_connect, MonitorEvent::StatusChanged(connected.clone()))
-            .await;
+        handle_monitor_event(
+            &ctx,
+            &mut open_connect,
+            MonitorEvent::StatusChanged(connected.clone()),
+        )
+        .await;
         let snap = ctx.snapshot();
         assert_eq!(snap.lm_battery, "80%");
         assert_eq!(snap.lm_charging, ChargeState::Charging);
         assert_eq!(charging_lines(), 1, "logged once");
 
         // The same report again: nothing new, no second line.
-        handle_monitor_event(&ctx, &mut open_connect, MonitorEvent::StatusChanged(connected.clone()))
-            .await;
+        handle_monitor_event(
+            &ctx,
+            &mut open_connect,
+            MonitorEvent::StatusChanged(connected.clone()),
+        )
+        .await;
         assert_eq!(charging_lines(), 1, "still once");
 
         // Unplugged, still connected: one more line.
@@ -2074,8 +2119,12 @@ mod tests {
             charging: ChargeState::NotCharging,
             ..connected.clone()
         };
-        handle_monitor_event(&ctx, &mut open_connect, MonitorEvent::StatusChanged(not_charging))
-            .await;
+        handle_monitor_event(
+            &ctx,
+            &mut open_connect,
+            MonitorEvent::StatusChanged(not_charging),
+        )
+        .await;
         assert_eq!(ctx.snapshot().lm_charging, ChargeState::NotCharging);
         assert_eq!(charging_lines(), 2);
 
@@ -2415,7 +2464,9 @@ mod tests {
         }
         let snack = ctx.snapshot().snackbar.expect("the refusal");
         assert!(
-            snack.0.contains("Test shots are off in Tournament Mode. You can turn it off in the settings."),
+            snack.0.contains(
+                "Test shots are off in Tournament Mode. You can turn it off in the settings."
+            ),
             "{}",
             snack.0
         );
@@ -2458,21 +2509,17 @@ mod tests {
 
         ctx.send(BackendCommand::SendTestShot);
         for _ in 0..400 {
-            if ctx
-                .snapshot()
-                .snackbar
-                .as_ref()
-                .is_some_and(|(m, ..)| m.contains("Test shots are off during a Pureplay tournament round."))
-            {
+            if ctx.snapshot().snackbar.as_ref().is_some_and(|(m, ..)| {
+                m.contains("Test shots are off during a Pureplay tournament round.")
+            }) {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            ctx.snapshot()
-                .snackbar
-                .as_ref()
-                .is_some_and(|(m, ..)| m.contains("Test shots are off during a Pureplay tournament round.")),
+            ctx.snapshot().snackbar.as_ref().is_some_and(
+                |(m, ..)| m.contains("Test shots are off during a Pureplay tournament round.")
+            ),
             "{:?}",
             ctx.snapshot().snackbar
         );
@@ -2481,7 +2528,10 @@ mod tests {
         // Relay shots do not go through a round either.
         ctx.send(BackendCommand::SendRawOpenConnectJson(relay_shot_json()));
         sleep(Duration::from_millis(300)).await;
-        assert!(ctx.snapshot().shots.is_empty(), "the round refuses relay shots");
+        assert!(
+            ctx.snapshot().shots.is_empty(),
+            "the round refuses relay shots"
+        );
 
         shutdown_backend(ctx, backend).await;
     }
@@ -2524,10 +2574,7 @@ mod tests {
             .to_string()
     }
 
-    async fn shutdown_backend(
-        ctx: SharedContext,
-        backend: tokio::task::JoinHandle<()>,
-    ) {
+    async fn shutdown_backend(ctx: SharedContext, backend: tokio::task::JoinHandle<()>) {
         ctx.send(BackendCommand::Shutdown);
         tokio::time::timeout(SHUTDOWN_BUDGET, backend)
             .await

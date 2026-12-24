@@ -19,10 +19,10 @@ use super::protocol::{
     build_session_info_packet, cmd_api_authenticate, cmd_arm_device, cmd_disarm_device,
     cmd_session_info, comm_seed_of, comm_seed_partner_body, diag_command_name, non_empty,
     rejected_command_is_arm, wire_scramble_enabled, SessionInfoParams, ARM_MAX_ATTEMPTS,
-    ARM_QUEUE_GRACE, ARM_RETRY_PAUSE, HANDSHAKE_SETTLE_DELAY, CMD_GET_COMM_KEY,
-    CMD_NAME_API_AUTHENTICATE, CMD_NAME_ARM_DEVICE, CMD_NAME_DISARM_DEVICE, CMD_NAME_GET_COMM_KEY,
-    CMD_NAME_SESSION_INFO, CMD_NAME_START_SESSION, CMD_NAME_WAKEUP_DEVICE, CMD_SET_GOLF_CLUB_TYPE,
-    CMD_START_SESSION, CMD_WAKEUP_DEVICE, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C,
+    ARM_QUEUE_GRACE, ARM_RETRY_PAUSE, CMD_GET_COMM_KEY, CMD_NAME_API_AUTHENTICATE,
+    CMD_NAME_ARM_DEVICE, CMD_NAME_DISARM_DEVICE, CMD_NAME_GET_COMM_KEY, CMD_NAME_SESSION_INFO,
+    CMD_NAME_START_SESSION, CMD_NAME_WAKEUP_DEVICE, CMD_SET_GOLF_CLUB_TYPE, CMD_START_SESSION,
+    CMD_WAKEUP_DEVICE, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, HANDSHAKE_SETTLE_DELAY,
     STEP_MAX_RETRIES,
 };
 use super::RdcZmqClient;
@@ -72,7 +72,8 @@ pub(super) struct HandshakeRepairOutcome {
     result: Result<(), String>,
 }
 
-pub(super) type HandshakeRepairFuture = Pin<Box<dyn Future<Output = HandshakeRepairOutcome> + Send>>;
+pub(super) type HandshakeRepairFuture =
+    Pin<Box<dyn Future<Output = HandshakeRepairOutcome> + Send>>;
 
 /// Per-session chain state, owned exclusively by the worker task.
 #[derive(Debug)]
@@ -370,7 +371,9 @@ pub(super) fn handshake_repair_target(
 ) -> HandshakePhase {
     match phase {
         HandshakePhase::Cached => match creds {
-            Some(c) if non_empty(&c.comm_seed).is_some() && non_empty(&c.exchange_blob).is_some() => {
+            Some(c)
+                if non_empty(&c.comm_seed).is_some() && non_empty(&c.exchange_blob).is_some() =>
+            {
                 HandshakePhase::CachedAfterCoapRepair
             }
             _ => {
@@ -382,7 +385,9 @@ pub(super) fn handshake_repair_target(
             }
         },
         HandshakePhase::CachedAfterCoapRepair => HandshakePhase::FreshBootstrapAfterCoap,
-        HandshakePhase::FreshBootstrapAfterCoap | HandshakePhase::Exhausted => HandshakePhase::Exhausted,
+        HandshakePhase::FreshBootstrapAfterCoap | HandshakePhase::Exhausted => {
+            HandshakePhase::Exhausted
+        }
     }
 }
 
@@ -668,8 +673,9 @@ impl RdcZmqClient {
                     if creds.is_none() && chain.device_serial.is_none() {
                         // Deferred-profile path: wait up to the Handshake stage budget for
                         // `2006 DeviceParams` to deliver `Data.Serial`.
-                        chain.step_due =
-                            Some(tokio::time::Instant::now() + stage_timeout(ChainStage::Handshake));
+                        chain.step_due = Some(
+                            tokio::time::Instant::now() + stage_timeout(ChainStage::Handshake),
+                        );
                         self.ctx.logger.warn(format!(
                             "RDC: chain at APIAuthenticate - no cached link profile; waiting up to {}s for 2006 DeviceParams serial",
                             stage_timeout(ChainStage::Handshake).as_secs()
@@ -714,7 +720,13 @@ impl RdcZmqClient {
                 ));
                 chain.stage = ChainStage::Handshake;
                 chain.retries = 0;
-                self.send_stage_packet(chain, ChainStage::Handshake, creds, ble_session_seed, outbox);
+                self.send_stage_packet(
+                    chain,
+                    ChainStage::Handshake,
+                    creds,
+                    ble_session_seed,
+                    outbox,
+                );
             }
             ChainStage::Handshake => {
                 self.ctx.logger.debug(format!(
@@ -836,7 +848,8 @@ impl RdcZmqClient {
         }
         // Deferred-profile timeout: waited full Handshake window for `2006 DeviceParams`
         // serial and none arrived -> exhaust handshake repair now.
-        if chain.stage == ChainStage::Handshake && creds.is_none() && chain.device_serial.is_none() {
+        if chain.stage == ChainStage::Handshake && creds.is_none() && chain.device_serial.is_none()
+        {
             self.exhaust_handshake_repair(
                 chain,
                 "no cached link profile and no 2006 DeviceParams serial arrived before timeout",
@@ -1050,9 +1063,9 @@ impl RdcZmqClient {
             // command. The warning clears on any confirmation, on disarm,
             // on disconnect or on a new session.
             self.ctx.set_arm_unconfirmed(true);
-            self.ctx.logger.warn(
-                "RDC: ARM not confirmed by the unit - telling the user to restart it",
-            );
+            self.ctx
+                .logger
+                .warn("RDC: ARM not confirmed by the unit - telling the user to restart it");
         }
         if arm_retry_decision(
             chain.arm_attempts,
@@ -1353,9 +1366,9 @@ impl RdcZmqClient {
     ) -> Option<HandshakeRepairFuture> {
         let phase = chain.handshake_phase;
         let target = handshake_repair_target(phase, creds, chain.device_serial.is_some());
-        self.ctx
-            .logger
-            .info(format!("RDC: handshake repair ladder {phase:?} -> {target:?}"));
+        self.ctx.logger.info(format!(
+            "RDC: handshake repair ladder {phase:?} -> {target:?}"
+        ));
 
         let client = self.clone();
         let ip = ip.to_string();
@@ -1414,7 +1427,10 @@ impl RdcZmqClient {
             Ok(()) => {
                 chain.handshake_phase = outcome.target;
                 if !self.resend_authenticate(chain, creds.as_ref(), ble_session_seed, outbox) {
-                    self.exhaust_handshake_repair(chain, "still no usable link profile after repair");
+                    self.exhaust_handshake_repair(
+                        chain,
+                        "still no usable link profile after repair",
+                    );
                 }
             }
             Err(e) => self.exhaust_handshake_repair(chain, &e),
@@ -1545,6 +1561,7 @@ impl RdcZmqClient {
         self.ctx
             .logger
             .error(format!("RDC: HANDSHAKE FAILED - {reason}"));
-        self.ctx.set_lm_status("CONNECTION FAILED, CHECK INTERNET AND RETRY");
+        self.ctx
+            .set_lm_status("CONNECTION FAILED, CHECK INTERNET AND RETRY");
     }
 }

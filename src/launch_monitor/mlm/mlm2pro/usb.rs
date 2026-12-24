@@ -28,20 +28,14 @@ pub fn detect_usb_device_ip() -> Option<Ipv4Addr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return None;
     };
-    detect_usb_device_ip_in(
-        ifaces
-            .iter()
-            .filter_map(|i| match &i.addr {
-                if_addrs::IfAddr::V4(v4) => Some(v4.ip),
-                if_addrs::IfAddr::V6(_) => None,
-            }),
-    )
+    detect_usb_device_ip_in(ifaces.iter().filter_map(|i| match &i.addr {
+        if_addrs::IfAddr::V4(v4) => Some(v4.ip),
+        if_addrs::IfAddr::V6(_) => None,
+    }))
 }
 
 /// Pure core of [`detect_usb_device_ip`], testable without a real interface.
-pub fn detect_usb_device_ip_in(
-    mut local_ipv4: impl Iterator<Item = Ipv4Addr>,
-) -> Option<Ipv4Addr> {
+pub fn detect_usb_device_ip_in(mut local_ipv4: impl Iterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
     local_ipv4.any(local_on_usb_subnet).then_some(USB_DEVICE_IP)
 }
 
@@ -96,7 +90,9 @@ mod tests {
             "home LAN only: no link"
         );
         assert_eq!(
-            detect_usb_device_ip_in([V::new(192, 168, 1, 20), V::new(192, 168, 36, 15)].into_iter()),
+            detect_usb_device_ip_in(
+                [V::new(192, 168, 1, 20), V::new(192, 168, 36, 15)].into_iter()
+            ),
             Some(USB_DEVICE_IP),
             "a 192.168.36.x lease means the USB link is up"
         );

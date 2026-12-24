@@ -345,7 +345,11 @@ fn chrome(
     let accent = id.map_or(palette.accent, |id| group_color(id.group(), &palette));
     ui.painter()
         .rect_filled(stripe, egui::CornerRadius::same(2), accent);
-    let strong = if present { palette.strong } else { palette.muted };
+    let strong = if present {
+        palette.strong
+    } else {
+        palette.muted
+    };
     (response, palette, strong)
 }
 
@@ -445,7 +449,11 @@ pub fn card_styled(
         text_x,
         top + label_h + 4.0,
         strong,
-        if style.clear_label { label_color } else { palette.muted },
+        if style.clear_label {
+            label_color
+        } else {
+            palette.muted
+        },
     );
     response
 }
@@ -460,7 +468,14 @@ pub fn card_row_styled(
     style: CardStyle,
 ) -> egui::Response {
     let (response, label, parts, palette, strong) = chrome_metric(ui, metric, id, rect);
-    let g = value_galleys_l(ui, &label, &parts, style.font, style.small, style.label_size());
+    let g = value_galleys_l(
+        ui,
+        &label,
+        &parts,
+        style.font,
+        style.small,
+        style.label_size(),
+    );
     let label_color = if style.clear_label {
         label_color(&palette)
     } else {
@@ -476,21 +491,20 @@ pub fn card_row_styled(
     let num_top = rect.center().y - g.num.size().y / 2.0;
     let label_top = num_top + g.num.size().y - g.label.size().y;
     #[cfg(test)]
-    crate::ui::last_shot_window::cards::record_tile_baseline(
-        num_top + g.num.mesh_bounds.max.y,
-    );
-    ui.painter().galley(
-        egui::pos2(text_x, label_top),
-        g.label.clone(),
-        label_color,
-    );
+    crate::ui::last_shot_window::cards::record_tile_baseline(num_top + g.num.mesh_bounds.max.y);
+    ui.painter()
+        .galley(egui::pos2(text_x, label_top), g.label.clone(), label_color);
     paint_value_row(
         ui,
         &g,
         text_x + g.label.size().x + 8.0,
         num_top,
         strong,
-        if style.clear_label { label_color } else { palette.muted },
+        if style.clear_label {
+            label_color
+        } else {
+            palette.muted
+        },
     );
     response
 }
@@ -505,7 +519,14 @@ pub fn row_card_size_styled(
     style: CardStyle,
 ) -> (f32, f32) {
     let parts = value_parts_of(id, value, unit);
-    let g = value_galleys_l(ui, label, &parts, style.font, style.small, style.label_size());
+    let g = value_galleys_l(
+        ui,
+        label,
+        &parts,
+        style.font,
+        style.small,
+        style.label_size(),
+    );
     (
         style.left() + g.label.size().x + 8.0 + g.row_w() + style.right(),
         g.line_h() + 2.0 * style.pad_y,
@@ -714,10 +735,7 @@ pub fn compare_card_size(
     small: f32,
 ) -> (f32, f32) {
     let g = compare_galleys(ui, label, id, a, b, diff, font, small);
-    (
-        pad_left(font) + g.row_w() + 10.0,
-        g.block_h() + 20.0,
-    )
+    (pad_left(font) + g.row_w() + 10.0, g.block_h() + 20.0)
 }
 
 /// What a slim compare card wants at its sizes: the one-line width with the
@@ -759,13 +777,19 @@ fn paint_value_row(
         x += deg.size().x + 1.0;
     }
     if let Some(unit) = &g.unit {
-        ui.painter()
-            .galley(egui::pos2(x, y + num_h - unit.size().y), unit.clone(), muted);
+        ui.painter().galley(
+            egui::pos2(x, y + num_h - unit.size().y),
+            unit.clone(),
+            muted,
+        );
         x += unit.size().x + 3.0;
     }
     if let Some(side) = &g.side {
-        ui.painter()
-            .galley(egui::pos2(x, y + num_h - side.size().y), side.clone(), strong);
+        ui.painter().galley(
+            egui::pos2(x, y + num_h - side.size().y),
+            side.clone(),
+            strong,
+        );
     }
 }
 
@@ -783,7 +807,14 @@ pub fn text_sizes_styled(
     style: CardStyle,
 ) -> (f32, f32, f32) {
     let parts = value_parts_of(id, value, unit);
-    let g = value_galleys_l(ui, label, &parts, style.font, style.small, style.label_size());
+    let g = value_galleys_l(
+        ui,
+        label,
+        &parts,
+        style.font,
+        style.small,
+        style.label_size(),
+    );
     (g.row_w(), g.label.size().x, g.block_h())
 }
 
@@ -854,7 +885,10 @@ fn value_galleys_l(
             .then(|| galley(ui, egui::RichText::new(&parts.unit).size(small))),
         side: parts.side.map(|side| {
             let letter = if side == Side::L { "L" } else { "R" };
-            galley(ui, egui::RichText::new(letter).size(side_size(font)).strong())
+            galley(
+                ui,
+                egui::RichText::new(letter).size(side_size(font)).strong(),
+            )
         }),
     }
 }
@@ -1009,15 +1043,27 @@ pub fn size_values(
             if cols > normal_n.max(2) && normal_n > 0 {
                 continue;
             }
-            let rows_big = if big_n == 0 { 0 } else { big_n.div_ceil(big_cols) };
-            let rows_norm = if normal_n == 0 { 0 } else { normal_n.div_ceil(cols) };
+            let rows_big = if big_n == 0 {
+                0
+            } else {
+                big_n.div_ceil(big_cols)
+            };
+            let rows_norm = if normal_n == 0 {
+                0
+            } else {
+                normal_n.div_ceil(cols)
+            };
             let rows = rows_big + rows_norm;
             if rows == 0 {
                 continue;
             }
             let gaps = (rows as f32 - 1.0) * GAP;
             // One big row over one normal row fills the height at 1.6 : 1.
-            let cap = if rows_big == 1 && rows_norm == 1 { available_h * 0.62 } else { cap };
+            let cap = if rows_big == 1 && rows_norm == 1 {
+                available_h * 0.62
+            } else {
+                cap
+            };
             // A big row is 1.6 times a normal one; the budget divides what
             // is left between them, and no card takes more than the cap.
             let budget = (available_h - gaps) / (rows_big as f32 * 1.6 + rows_norm as f32);
@@ -1067,10 +1113,21 @@ pub fn size_values(
     let mut best: Option<Candidate> = cands
         .iter()
         .filter(|c| divides(c) && c.font >= 0.9 * best_font)
-        .max_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| {
+            a.key
+                .partial_cmp(&b.key)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .copied();
     if best.is_none() {
-        best = cands.iter().max_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(std::cmp::Ordering::Equal)).copied();
+        best = cands
+            .iter()
+            .max_by(|a, b| {
+                a.key
+                    .partial_cmp(&b.key)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied();
     }
     let Candidate {
         font,
@@ -1089,10 +1146,19 @@ pub fn size_values(
         h: 44.0,
         big_h: 70.0,
     });
-    let rows_big = if big_n == 0 { 0 } else { big_n.div_ceil(big_cols) };
-    let rows_norm = if normal_n == 0 { 0 } else { normal_n.div_ceil(cols) };
-    let content_h =
-        rows_big as f32 * big_h + rows_norm as f32 * h + ((rows_big + rows_norm) as f32 - 1.0).max(0.0) * GAP;
+    let rows_big = if big_n == 0 {
+        0
+    } else {
+        big_n.div_ceil(big_cols)
+    };
+    let rows_norm = if normal_n == 0 {
+        0
+    } else {
+        normal_n.div_ceil(cols)
+    };
+    let content_h = rows_big as f32 * big_h
+        + rows_norm as f32 * h
+        + ((rows_big + rows_norm) as f32 - 1.0).max(0.0) * GAP;
     // Too tall even at the smallest font is the scroll's job; so is a
     // number that can only reach the floor — 12 px is not readable from the
     // hitting position, and the bar says the rest is there to scroll to.
@@ -1203,7 +1269,13 @@ pub fn render(ui: &mut egui::Ui, layout: &crate::settings::LastShotLayout, tiles
             }
             let mut first = true;
             for (group, cols, cell_w, font, row_h) in [
-                (&big, sizes.big_cols, sizes.big_cell_w, sizes.big_font, sizes.big_h),
+                (
+                    &big,
+                    sizes.big_cols,
+                    sizes.big_cell_w,
+                    sizes.big_font,
+                    sizes.big_h,
+                ),
                 (&normal, sizes.cols, sizes.cell_w, sizes.font, sizes.h),
             ] {
                 let picks: Vec<&LastShotValuePick> =
@@ -1229,10 +1301,8 @@ pub fn render(ui: &mut egui::Ui, layout: &crate::settings::LastShotLayout, tiles
                         ui.spacing_mut().item_spacing.x = GAP;
                         for pick in chunk {
                             let metric = tiles.iter().find(|t| t.id == Some(pick.id));
-                            let (rect, _) = ui.allocate_at_least(
-                                egui::vec2(cw, row_h),
-                                egui::Sense::hover(),
-                            );
+                            let (rect, _) =
+                                ui.allocate_at_least(egui::vec2(cw, row_h), egui::Sense::hover());
                             let rect = egui::Rect::from_min_size(rect.min, egui::vec2(cw, row_h));
                             let response = card(ui, metric, Some(pick.id), rect, font);
                             if let Some(hover) = metric.and_then(|m| m.hover) {
@@ -1330,7 +1400,10 @@ mod tests {
 #[test]
 fn the_smallest_window_scrolls_with_a_visible_bar() {
     let tiny = size_values(320.0, 240.0, 4, 16, 2.9, 13.0);
-    assert!(tiny.needs_bar, "320x240 with 20 values must scroll: {tiny:?}");
+    assert!(
+        tiny.needs_bar,
+        "320x240 with 20 values must scroll: {tiny:?}"
+    );
     let roomy = size_values(944.0, 493.0, 4, 16, 2.9, 13.0);
     assert!(!roomy.needs_bar, "944x493 with 20 values fits: {roomy:?}");
 }
@@ -1382,12 +1455,13 @@ fn the_text_insets_hold_at_every_font() {
     }
     // The stripe inside the rounded card at every card height.
     for h in [44.0_f32, 80.0, 160.0, 300.0] {
-        let stripe = egui::Rect::from_min_size(
-            egui::pos2(5.0, 6.0),
-            egui::vec2(3.0, (h - 12.0).max(4.0)),
-        );
+        let stripe =
+            egui::Rect::from_min_size(egui::pos2(5.0, 6.0), egui::vec2(3.0, (h - 12.0).max(4.0)));
         let card = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, h));
-        assert!(card.contains_rect(stripe), "the stripe stays inside the card");
+        assert!(
+            card.contains_rect(stripe),
+            "the stripe stays inside the card"
+        );
     }
 }
 
@@ -1410,7 +1484,10 @@ fn the_gaps_are_equal_and_the_area_is_filled() {
         let rows = s.rows_big + s.rows_norm;
         let content =
             s.rows_big as f32 * s.big_h + s.rows_norm as f32 * s.h + (rows as f32 - 1.0) * GAP;
-        assert!((content - s.content_h).abs() < 0.5, "rows and gaps fill the content");
+        assert!(
+            (content - s.content_h).abs() < 0.5,
+            "rows and gaps fill the content"
+        );
     }
 }
 
@@ -1441,4 +1518,3 @@ fn the_size_ladder_steps_down_to_its_floor() {
         assert!(mid.gap < a.gap && mid.gap > b.gap, "gap steps");
     }
 }
-

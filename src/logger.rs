@@ -268,7 +268,13 @@ impl AppLogger {
         let _ = thread::Builder::new()
             .name("logger".to_string())
             .spawn(move || {
-                run_file_worker(worker, file_rx, dropped, mirror_for_worker, stall_for_worker)
+                run_file_worker(
+                    worker,
+                    file_rx,
+                    dropped,
+                    mirror_for_worker,
+                    stall_for_worker,
+                )
             });
         Self {
             inner: Arc::new(Mutex::new(LoggerInner {
@@ -578,9 +584,7 @@ fn prune_backups(backup_dir: &Path, stem: &str, max_bytes: u64) {
     let prefix = format!("{stem}-");
     let mut backups: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path().is_file() && e.file_name().to_string_lossy().starts_with(&prefix)
-        })
+        .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().starts_with(&prefix))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -607,12 +611,10 @@ fn prune_backups(backup_dir: &Path, stem: &str, max_bytes: u64) {
 mod tests {
     use super::*;
 
-
     /// The guard and the path together: the guard removes the folder when
     /// the test drops it, panics included.
     fn temp_log_path(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("logger-test-{tag}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("logger-test-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         fs::create_dir_all(&dir).expect("failed to create temp logger dir");
         (temp_guard, dir.join("appLog.log"))

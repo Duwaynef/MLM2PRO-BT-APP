@@ -232,8 +232,12 @@ pub fn parse_inbound(buf: &[u8]) -> Vec<Inbound> {
                 // One message carries one frame; a transfer aggregating
                 // several packets is several such messages, walked by the
                 // outer loop via each MessageLength.
-                let Some(data_offset) = get_u32(msg, 8) else { break };
-                let Some(data_len) = get_u32(msg, 12) else { break };
+                let Some(data_offset) = get_u32(msg, 8) else {
+                    break;
+                };
+                let Some(data_len) = get_u32(msg, 12) else {
+                    break;
+                };
                 let data_offset = 8 + data_offset as usize;
                 let data_len = data_len as usize;
                 if data_offset + data_len <= msg_len && data_len >= MIN_FRAME {
@@ -632,6 +636,10 @@ mod tests {
             Some(vec![1, 2, 3, 4, 5, 6]),
             "the MAC comes back through the information buffer"
         );
-        assert_eq!(query_info(&query_c, 6), None, "other request ids do not match");
+        assert_eq!(
+            query_info(&query_c, 6),
+            None,
+            "other request ids do not match"
+        );
     }
 }

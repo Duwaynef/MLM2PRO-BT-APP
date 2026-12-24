@@ -241,7 +241,9 @@ async fn send_coap_dh_to(
     peer_id: &str,
 ) -> Result<bool> {
     if client_public_key.trim().is_empty() {
-        return Err(BootstrapError::InvalidArgument("client public key".to_string()));
+        return Err(BootstrapError::InvalidArgument(
+            "client public key".to_string(),
+        ));
     }
     if exchange_blob.trim().is_empty() {
         return Err(BootstrapError::InvalidArgument("dh data".to_string()));
@@ -373,7 +375,9 @@ async fn upload_dh_data_limited(
     on_attempt: &(dyn Fn(&str) + Sync),
 ) -> Result<bool> {
     if comm_seed.trim().is_empty() {
-        return Err(BootstrapError::InvalidArgument("client public key".to_string()));
+        return Err(BootstrapError::InvalidArgument(
+            "client public key".to_string(),
+        ));
     }
     if exchange_blob.trim().is_empty() {
         return Err(BootstrapError::InvalidArgument("dh data".to_string()));
@@ -397,7 +401,10 @@ async fn upload_dh_data_limited(
                     "attempt {n}/{max_attempts} /cert: answered ({} chars)",
                     reply.len()
                 )),
-                Err(e) => on_attempt(&format!("attempt {n}/{max_attempts} /cert: {}", outcome_text(e))),
+                Err(e) => on_attempt(&format!(
+                    "attempt {n}/{max_attempts} /cert: {}",
+                    outcome_text(e)
+                )),
             }
             cert?;
             let dh = send_coap_dh_to(dest, comm_seed, exchange_blob, peer_id).await;
@@ -406,7 +413,10 @@ async fn upload_dh_data_limited(
                 Ok(false) => on_attempt(&format!(
                     "attempt {n}/{max_attempts} /dh: reply was not \"ok\""
                 )),
-                Err(e) => on_attempt(&format!("attempt {n}/{max_attempts} /dh: {}", outcome_text(e))),
+                Err(e) => on_attempt(&format!(
+                    "attempt {n}/{max_attempts} /dh: {}",
+                    outcome_text(e)
+                )),
             }
             dh
         };
@@ -425,7 +435,9 @@ async fn upload_dh_data_limited(
                 return Ok(true);
             }
             Ok(false) => {}
-            Err(e @ (BootstrapError::InvalidArgument(_) | BootstrapError::Scramble(_))) => return Err(e),
+            Err(e @ (BootstrapError::InvalidArgument(_) | BootstrapError::Scramble(_))) => {
+                return Err(e)
+            }
             Err(_) => {}
         }
     }
@@ -731,7 +743,10 @@ mod tests {
         .await
         .unwrap();
         assert!(!ok);
-        assert!(started.elapsed() < Duration::from_secs(2), "the attempt window bounds each try");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the attempt window bounds each try"
+        );
         assert_eq!(server.await.unwrap(), 3, "one /cert per attempt");
     }
 

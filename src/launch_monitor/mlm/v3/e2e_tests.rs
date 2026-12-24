@@ -12,13 +12,13 @@
 //! bottom: in-memory V3 packets, the provisioning reply with its IP, a wrong
 //! password, a missing address, truncated frames and unknown events.
 
+use super::ball::BallType;
 use super::framing;
 use super::lan::{self, LanPorts, RunEnd};
 use super::mode::ConnectionMode;
 use super::monitor::Shared;
 use super::protocol::{self, fixtures};
 use super::session::{Desired, SessionInfo};
-use super::ball::BallType;
 use super::trace::{AttemptOutcome, TraceLog, TAG_LAN};
 use super::wifi::{self, JoinOutcome};
 use crate::launch_monitor::mlm::bootstrap::{self, LinkProfile};
@@ -260,13 +260,16 @@ fn auth_seen(envelope: &Value, profile: &LinkProfile) -> Option<AuthSeen> {
         .ok()?
         .try_into()
         .ok()?;
-    let (under_profile, under_static, body) =
-        match (opens(&profile_key), opens(&static_key()), opens(&factory_key)) {
-            (Some(body), _, _) => (true, false, body),
-            (None, Some(body), _) => (false, true, body),
-            (None, None, Some(body)) => (false, false, body),
-            _ => return None,
-        };
+    let (under_profile, under_static, body) = match (
+        opens(&profile_key),
+        opens(&static_key()),
+        opens(&factory_key),
+    ) {
+        (Some(body), _, _) => (true, false, body),
+        (None, Some(body), _) => (false, true, body),
+        (None, None, Some(body)) => (false, false, body),
+        _ => return None,
+    };
     let empty = serde_json::Map::new();
     Some(AuthSeen {
         profile_key: under_profile,
@@ -291,80 +294,84 @@ async fn run_xpro_device(
     // One pass per DEALER connection. Without `opts.coap` the script ends
     // with the first connection, as a single-session unit does.
     'connections: loop {
-    let AcceptedCurve {
-        mut stream,
-        curve_box,
-        ..
-    } = accept_curve_handshake(&listener, &server_private).await;
-    log.lock().unwrap().order.push("connect".into());
-    let mut nonce: u64 = 0;
-    let mut closed = false;
-    loop {
-        let mut out_events: Vec<Value> = Vec::new();
-        let frame = tokio::select! {
-            // A closed connection ends the script: the client is gone.
-            frame = read_frame_raw_opt(&mut stream) => match frame {
-                Some(frame) => Some(frame),
-                None => {
-                    log.lock().unwrap().order.push("closed".into());
-                    if opts.coap {
-                        continue 'connections;
-                    }
-                    return;
-                }
-            },
-            event = event_rx.recv() => match event {
-                Some(event) => {
-                    if opts.close_after_shot
-                        && event.get("EventID").and_then(Value::as_u64) == Some(2039)
-                    {
-                        closed = true;
-                    }
-                    out_events.push(event);
-                    None
-                }
-                None => return,
-            },
-        };
-        if let Some((flags, body)) = frame {
-            if flags & ZMTP_FLAG_COMMAND == 0 {
-                let plain = unseal_server_message(&curve_box, &body, BOX_PREFIX_MSG_CLIENT);
-                if plain.first().is_some_and(|f| f & ZMTP_FLAG_COMMAND != 0) {
-                    log.lock().unwrap().heartbeats += 1;
-                } else if !plain.is_empty() {
-                    let text = String::from_utf8_lossy(&plain[1..]).to_string();
-                    if !text.is_empty() && !text.starts_with('{') {
-                        log.lock().unwrap().texts.push(text.clone());
-                    }
-                    if text.as_bytes() == b"PIPIPI_DR" {
-                        log.lock().unwrap().sentinels += 1;
-                        if opts.announce {
-                            out_events.push(event(0, "APIEvent::Announce", Value::Null));
-                        }
-                    } else if text.as_bytes() == b"POPOPO" {
-                        {
-                            let mut log = log.lock().unwrap();
-                            log.popopo += 1;
-                            log.order.push("POPOPO".into());
-                        }
+        let AcceptedCurve {
+            mut stream,
+            curve_box,
+            ..
+        } = accept_curve_handshake(&listener, &server_private).await;
+        log.lock().unwrap().order.push("connect".into());
+        let mut nonce: u64 = 0;
+        let mut closed = false;
+        loop {
+            let mut out_events: Vec<Value> = Vec::new();
+            let frame = tokio::select! {
+                // A closed connection ends the script: the client is gone.
+                frame = read_frame_raw_opt(&mut stream) => match frame {
+                    Some(frame) => Some(frame),
+                    None => {
+                        log.lock().unwrap().order.push("closed".into());
                         if opts.coap {
                             continue 'connections;
                         }
                         return;
-                    } else if let Ok(envelope) = serde_json::from_str::<Value>(&text) {
-                        if let Some(id) = envelope.get("CommandID").and_then(Value::as_u64) {
-                            let number =
-                                envelope.get("CommandNumber").and_then(Value::as_u64).unwrap_or(0);
+                    }
+                },
+                event = event_rx.recv() => match event {
+                    Some(event) => {
+                        if opts.close_after_shot
+                            && event.get("EventID").and_then(Value::as_u64) == Some(2039)
+                        {
+                            closed = true;
+                        }
+                        out_events.push(event);
+                        None
+                    }
+                    None => return,
+                },
+            };
+            if let Some((flags, body)) = frame {
+                if flags & ZMTP_FLAG_COMMAND == 0 {
+                    let plain = unseal_server_message(&curve_box, &body, BOX_PREFIX_MSG_CLIENT);
+                    if plain.first().is_some_and(|f| f & ZMTP_FLAG_COMMAND != 0) {
+                        log.lock().unwrap().heartbeats += 1;
+                    } else if !plain.is_empty() {
+                        let text = String::from_utf8_lossy(&plain[1..]).to_string();
+                        if !text.is_empty() && !text.starts_with('{') {
+                            log.lock().unwrap().texts.push(text.clone());
+                        }
+                        if text.as_bytes() == b"PIPIPI_DR" {
+                            log.lock().unwrap().sentinels += 1;
+                            if opts.announce {
+                                out_events.push(event(0, "APIEvent::Announce", Value::Null));
+                            }
+                        } else if text.as_bytes() == b"POPOPO" {
                             {
                                 let mut log = log.lock().unwrap();
-                                log.commands.push((id, envelope.clone()));
-                                log.order.push(id.to_string());
+                                log.popopo += 1;
+                                log.order.push("POPOPO".into());
                             }
-                            if let Some((_, code)) = opts.refuse.iter().find(|(rid, _)| *rid == id) {
-                                // The scripted refusal: the unit's code, no event.
-                                out_events.push(result(number, *code, Value::Null));
-                            } else {
-                                match id {
+                            if opts.coap {
+                                continue 'connections;
+                            }
+                            return;
+                        } else if let Ok(envelope) = serde_json::from_str::<Value>(&text) {
+                            if let Some(id) = envelope.get("CommandID").and_then(Value::as_u64) {
+                                let number = envelope
+                                    .get("CommandNumber")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                {
+                                    let mut log = log.lock().unwrap();
+                                    log.commands.push((id, envelope.clone()));
+                                    log.order.push(id.to_string());
+                                }
+                                if let Some((_, code)) =
+                                    opts.refuse.iter().find(|(rid, _)| *rid == id)
+                                {
+                                    // The scripted refusal: the unit's code, no event.
+                                    out_events.push(result(number, *code, Value::Null));
+                                } else {
+                                    match id {
                                 // Time and session info: answered, no event.
                                 6000 | 10008 | 10021 => {
                                     out_events.push(result(number, 0, Value::Null));
@@ -452,27 +459,27 @@ async fn run_xpro_device(
                                     out_events.push(result(number, 103, Value::Null));
                                 }
                                 }
+                                }
                             }
                         }
                     }
                 }
+                // Client ZMTP control frames (keep-alive PINGs) are answered by
+                // the transport itself; nothing to do here.
             }
-            // Client ZMTP control frames (keep-alive PINGs) are answered by
-            // the transport itself; nothing to do here.
+            if opts.silent {
+                // The silent unit: it read and counted everything above and
+                // answers none of it.
+                out_events.clear();
+            }
+            for event in out_events {
+                nonce += 1;
+                send_message(&mut stream, &curve_box, nonce, &event_plain(&event)).await;
+            }
+            if closed {
+                return;
+            }
         }
-        if opts.silent {
-            // The silent unit: it read and counted everything above and
-            // answers none of it.
-            out_events.clear();
-        }
-        for event in out_events {
-            nonce += 1;
-            send_message(&mut stream, &curve_box, nonce, &event_plain(&event)).await;
-        }
-        if closed {
-            return;
-        }
-    }
     }
 }
 
@@ -959,7 +966,10 @@ async fn a_full_session_runs_over_the_loopback_unit() {
         "the clock sync is the first command: {ids:?}"
     );
     let pos = |id: u64| ids.iter().position(|x| *x == id).expect("the command ran");
-    assert!(pos(6000) < pos(4029), "the vendor syncs time before the partner id");
+    assert!(
+        pos(6000) < pos(4029),
+        "the vendor syncs time before the partner id"
+    );
     assert!(
         pos(4029) < pos(10026) && pos(10026) < pos(10007) && pos(10007) < pos(10001),
         "the auth runs after the whole vendor handshake: {ids:?}"
@@ -977,13 +987,11 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     arm_and_disarm(&mut h).await;
     h.push_event(event(9043, "APIEvent::ShotTrigger", Value::Null));
     h.push_event(event(2006, "APIEvent::ShotParameters", fixtures::shot()));
-    h.push_event(
-        event(
-            2021,
-            "APIEvent::ClubDataParameters",
-            json!({"AttackAngle": -2.0, "ClubPath": 1.0, "ValidClubParams": true}),
-        ),
-    );
+    h.push_event(event(
+        2021,
+        "APIEvent::ClubDataParameters",
+        json!({"AttackAngle": -2.0, "ClubPath": 1.0, "ValidClubParams": true}),
+    ));
     h.push_event(event(2039, "APIEvent::ShotCompleted", Value::Null));
     match h.next_shot().await {
         MonitorEvent::Shot(message) => {
@@ -1012,7 +1020,8 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     }
     let log = h.log();
     assert_eq!(
-        log.popopo, 1,
+        log.popopo,
+        1,
         "POPOPO closed the channel; the unit saw {:?}; texts {:?}; teardown line: {}",
         log.ids(),
         log.texts,
@@ -1023,7 +1032,10 @@ async fn a_full_session_runs_over_the_loopback_unit() {
             .join(" || ")
     );
     assert!(log.sentinels >= 1);
-    assert!(log.count(10003) + log.count(10005) >= 1, "the session ended properly");
+    assert!(
+        log.count(10003) + log.count(10005) >= 1,
+        "the session ended properly"
+    );
 
     // The trace says what happened, step by step, and leaks nothing.
     let text = h.log_text();
@@ -1050,7 +1062,10 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     );
     assert_no_secrets(&text);
     // The home address is masked, its last number kept.
-    assert!(text.contains("*.*.*.77"), "the home address is masked: {text}");
+    assert!(
+        text.contains("*.*.*.77"),
+        "the home address is masked: {text}"
+    );
     // Every step is fine and the user stopped the attempt: the summary is
     // Trace, not Info.
     let summary_line = text
@@ -1058,8 +1073,7 @@ async fn a_full_session_runs_over_the_loopback_unit() {
         .find(|l| l.contains("summary:"))
         .expect("a summary");
     assert!(summary_line.contains("[TRACE]"), "{summary_line}");
-    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-    }
+    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {}
 }
 
 /// No ARM was requested and the unit stayed idle: the session-setup step
@@ -1171,11 +1185,22 @@ async fn a_refused_authentication_ends_the_attempt() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let log = h.log();
-    assert_eq!(log.popopo, 1, "the teardown ran on the lost attempt: {:?}", log.ids());
+    assert_eq!(
+        log.popopo,
+        1,
+        "the teardown ran on the lost attempt: {:?}",
+        log.ids()
+    );
     assert_eq!(log.count(10001), 5, "exactly five bounded attempts");
     let text = h.log_text();
-    assert!(text.contains("summary:") && text.contains("refused"), "{text}");
-    assert!(text.contains("POPOPO sent"), "the teardown step is traced: {text}");
+    assert!(
+        text.contains("summary:") && text.contains("refused"),
+        "{text}"
+    );
+    assert!(
+        text.contains("POPOPO sent"),
+        "the teardown step is traced: {text}"
+    );
     // The summary carries the plan numbers: authentication failed at its
     // place, and the session setup never started.
     assert!(text.contains("8. authentication"), "{text}");
@@ -1184,8 +1209,7 @@ async fn a_refused_authentication_ends_the_attempt() {
         text.contains("9. session setup") && text.contains("NOT REACHED"),
         "the session setup was never started: {text}"
     );
-    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-    }
+    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {}
 }
 
 /// The re-provisioning releases the old host session first: after every
@@ -1236,7 +1260,10 @@ async fn the_reprovisioning_sends_popopo_before_the_coap_exchange_and_the_fresh_
         .unwrap_or_else(|| panic!("no fresh DEALER: {order:?}"));
     assert!(popopo < cert, "POPOPO before CoAP /cert: {order:?}");
     assert!(cert < dh, "/cert before /dh: {order:?}");
-    assert!(dh < reconnect, "the fresh DEALER after the CoAP exchange: {order:?}");
+    assert!(
+        dh < reconnect,
+        "the fresh DEALER after the CoAP exchange: {order:?}"
+    );
     assert_eq!(
         order[..popopo].iter().filter(|o| *o == "10001").count(),
         3,
@@ -1309,8 +1336,7 @@ async fn a_refused_session_start_ends_the_session_setup_as_failed() {
         .find(|l| l.contains("summary:"))
         .expect("a summary");
     assert!(summary_line.contains("[INFO]"), "{summary_line}");
-    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-    }
+    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {}
 }
 
 /// A unit that does not use `APIAuthenticate` at all: the session carries on.
@@ -1399,11 +1425,17 @@ async fn camera_streams_start_and_stop_over_the_lan() {
     let commands = h.commands.clone().expect("a running connection");
     // Disarmed: Impact Vision starts at once.
     commands
-        .send(super::link::LinkCommand::Camera { start: true, camera_id: 1 })
+        .send(super::link::LinkCommand::Camera {
+            start: true,
+            camera_id: 1,
+        })
         .unwrap();
     wait_until_command(&h, 10009, 15).await;
     commands
-        .send(super::link::LinkCommand::Camera { start: false, camera_id: 1 })
+        .send(super::link::LinkCommand::Camera {
+            start: false,
+            camera_id: 1,
+        })
         .unwrap();
     wait_until_command(&h, 10010, 15).await;
     wait_until_text(&h, "MLMRTSPStreamStopped", 10).await;
@@ -1492,9 +1524,18 @@ async fn a_unit_that_answers_nothing_ends_the_attempt() {
     for id in [10026, 6000, 4029] {
         assert!(ids.contains(&id), "command {id} reached the unit: {ids:?}");
     }
-    let time = ids.iter().position(|id| *id == 6000).expect("time sync ran");
-    let partner = ids.iter().position(|id| *id == 4029).expect("partner id ran");
-    assert!(time < partner, "the clock is synced before the partner id: {ids:?}");
+    let time = ids
+        .iter()
+        .position(|id| *id == 6000)
+        .expect("time sync ran");
+    let partner = ids
+        .iter()
+        .position(|id| *id == 4029)
+        .expect("partner id ran");
+    assert!(
+        time < partner,
+        "the clock is synced before the partner id: {ids:?}"
+    );
     if let Some(auth) = ids.iter().position(|id| *id == 10001) {
         assert!(partner < auth, "4029 before 10001: {ids:?}");
     }
@@ -1573,17 +1614,22 @@ async fn a_failed_attempt_leaks_nothing() {
 
     let text = h.log_text();
     // The failure is visible at Info, with the summary.
-    assert!(text.contains("[INFO]") && text.contains("summary:"), "{text}");
+    assert!(
+        text.contains("[INFO]") && text.contains("summary:"),
+        "{text}"
+    );
     // And nothing secret is in it, in any form or any line.
     assert_no_secrets(&text);
-    assert!(!text.contains("00E2ETEST01"), "the log leaks the name: {text}");
+    assert!(
+        !text.contains("00E2ETEST01"),
+        "the log leaks the name: {text}"
+    );
     assert!(!text.contains(SERIAL), "the log leaks the serial: {text}");
     // The home address is masked, its last number kept.
     assert!(text.contains("*.*.*.77"), "{text}");
     // The steps are all listed, failed ones included.
     assert!(text.contains("FAILED"), "{text}");
-    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-    }
+    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1634,13 +1680,21 @@ async fn file_ready_downloads_both_shot_videos() {
     let mut angles = Vec::new();
     for _ in 0..2 {
         let clip = h.next_clip().await;
-        let expected = if clip.angle == Some(1) { &swing } else { &impact };
+        let expected = if clip.angle == Some(1) {
+            &swing
+        } else {
+            &impact
+        };
         assert_eq!(std::fs::read(&clip.path).unwrap(), *expected);
         // The temporary file is the download's; the backend moves it.
         std::fs::remove_file(&clip.path).ok();
         angles.push(clip.angle);
     }
-    assert_eq!(angles, vec![Some(1), Some(2)], "Shot Vision first, Impact Vision second");
+    assert_eq!(
+        angles,
+        vec![Some(1), Some(2)],
+        "Shot Vision first, Impact Vision second"
+    );
 
     let text = h.log_text();
     assert!(text.contains("XPRO-FILE"), "the file tag is in the log");
@@ -1651,7 +1705,10 @@ async fn file_ready_downloads_both_shot_videos() {
     let numbers = file_step_numbers(&text);
     assert!(numbers.len() >= 2, "the files are numbered: {text}");
     let distinct: std::collections::HashSet<u32> = numbers.iter().copied().collect();
-    assert!(distinct.len() >= 2, "each file has its own number: {numbers:?}");
+    assert!(
+        distinct.len() >= 2,
+        "each file has its own number: {numbers:?}"
+    );
     let requests = h.file_requests.lock().unwrap().clone();
     assert_eq!(
         requests,
@@ -1730,7 +1787,10 @@ async fn the_download_log_holds_no_secret() {
     let text = h.log_text();
     assert!(text.contains("FileTransfer:"), "the chunk code ran: {text}");
     assert_no_secrets(&text);
-    assert!(!text.contains("00E2ETEST01"), "the log leaks the name: {text}");
+    assert!(
+        !text.contains("00E2ETEST01"),
+        "the log leaks the name: {text}"
+    );
     // The export a tester sends holds no secret either.
     let settings = h.ctx.get_settings();
     crate::settings::save_settings(&h.dir.join("Settings.json"), &settings).unwrap();
@@ -1747,8 +1807,7 @@ async fn the_download_log_holds_no_secret() {
         }
     }
     assert_no_secrets(&logs);
-    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-    }
+    if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {}
 }
 
 /// With `SaveImpactZip` off (the default), a RIF file is announced and left
@@ -2047,13 +2106,23 @@ fn framed_all(values: &[Value]) -> Vec<Vec<u8>> {
 /// The join reply carries the unit's address.
 #[tokio::test]
 async fn the_join_reply_carries_the_address() {
-    let answer = result(1, 0, json!({"SSID": WIFI_SSID, "Password": "", "IpAddress": "192.168.35.9"}));
+    let answer = result(
+        1,
+        0,
+        json!({"SSID": WIFI_SSID, "Password": "", "IpAddress": "192.168.35.9"}),
+    );
     let mut stream = notifications(framed(&answer));
     let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outcome,
         JoinOutcome::Joined {
@@ -2069,9 +2138,15 @@ async fn a_wrong_password_is_reported() {
     let mut stream = notifications(framed(&answer));
     let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, JoinOutcome::Refused(18));
     assert!(JoinOutcome::advice(18).contains("password"));
 }
@@ -2085,9 +2160,15 @@ async fn a_zero_numbered_join_answer_is_matched_by_its_command_id() {
     let mut stream = notifications(framed(&answer));
     let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 4, Duration::from_secs(5), &trace)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        4,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, JoinOutcome::Refused(14));
 }
 
@@ -2098,9 +2179,15 @@ async fn no_address_in_the_reply_is_a_distinct_outcome() {
     let mut stream = notifications(framed(&answer));
     let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, JoinOutcome::JoinedNoIp);
 }
 
@@ -2300,18 +2387,22 @@ async fn an_unanswered_join_still_runs_the_verification() {
 /// A truncated packet is dropped, and the answer that follows still arrives.
 #[tokio::test]
 async fn truncated_frames_are_dropped() {
-    let answer =
-        serde_json::to_vec(&result(1, 0, json!({"IpAddress": "10.1.2.3"}))).unwrap();
+    let answer = serde_json::to_vec(&result(1, 0, json!({"IpAddress": "10.1.2.3"}))).unwrap();
     let packets = framing::frame(&answer, 24).unwrap();
     assert!(packets.len() > 2, "the answer is split");
     // The first packet, then nothing: no answer yet.
     let mut stream = notifications(vec![packets[0].clone()]);
     let (trace, _guard) = test_trace();
     let mut deframer = framing::Deframer::default();
-    let err =
-        wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_millis(300), &trace)
-            .await
-            .unwrap_err();
+    let err = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_millis(300),
+        &trace,
+    )
+    .await
+    .unwrap_err();
     // In the test the stream ends; on a live unit this is the timeout.
     let err = err.to_string();
     assert!(
@@ -2324,9 +2415,15 @@ async fn truncated_frames_are_dropped() {
     let mut stream = notifications(packets);
     let mut deframer = framing::Deframer::default();
     let (trace2, _guard2) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace2)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace2,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outcome,
         JoinOutcome::Joined {
@@ -2344,9 +2441,15 @@ async fn unknown_events_on_the_way_are_skipped() {
     ]));
     let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
-        .await
-        .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outcome,
         JoinOutcome::Joined {
@@ -2374,10 +2477,15 @@ async fn an_unreadable_join_answer_leaks_nothing() {
     packets.extend(framed(&result(1, 0, json!({"IpAddress": "192.168.35.9"}))));
     let mut stream = notifications(packets);
     let mut deframer = framing::Deframer::default();
-    let outcome =
-        wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
-            .await
-            .unwrap();
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        1,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outcome,
         JoinOutcome::Joined {
@@ -2389,7 +2497,10 @@ async fn an_unreadable_join_answer_leaks_nothing() {
     let text = std::fs::read_to_string(dir.join("appLog.log")).unwrap_or_default();
     assert!(text.contains("unreadable join answer"), "{text}");
     assert!(!text.contains(WIFI_SSID), "the log leaks the name: {text}");
-    assert!(!text.contains(WIFI_PHRASE), "the log leaks the phrase: {text}");
+    assert!(
+        !text.contains(WIFI_PHRASE),
+        "the log leaks the phrase: {text}"
+    );
 }
 
 /// The request the unit receives: the vendor's shape, with the password
@@ -2399,7 +2510,9 @@ fn the_join_request_matches_the_vendor_shape() {
     let salt = "QWER";
     let coded = wifi::encrypt_wifi_password(WIFI_PHRASE, salt).unwrap();
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&coded).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&coded)
+        .unwrap();
     let plain =
         crate::transform::unscramble_with_offset(&bytes, &static_key(), &protocol::COMM_OFFSET)
             .unwrap();
@@ -2419,10 +2532,9 @@ fn the_join_request_matches_the_vendor_shape() {
 #[tokio::test]
 async fn the_address_learning_order_is_reply_then_mdns_then_saved() {
     let (trace, _guard) = test_trace();
-    let reply =
-        wifi::learn_ip(Some("192.168.1.5"), SERIAL, Some("192.168.1.9"), &trace)
-            .await
-            .unwrap();
+    let reply = wifi::learn_ip(Some("192.168.1.5"), SERIAL, Some("192.168.1.9"), &trace)
+        .await
+        .unwrap();
     assert_eq!(reply, "192.168.1.5");
     // No reply: mDNS (nothing here), then the saved address.
     let saved = wifi::learn_ip(None, SERIAL, Some("192.168.1.9"), &trace)
@@ -2445,7 +2557,10 @@ fn test_logger() -> (crate::logger::AppLogger, crate::testdirs::TempDirGuard) {
 /// the guard that keeps its folder until the test ends.
 fn test_trace() -> (TraceLog, crate::testdirs::TempDirGuard) {
     let (logger, guard) = test_logger();
-    (TraceLog::new(logger, super::trace::TAG_WIFI, 1, "test"), guard)
+    (
+        TraceLog::new(logger, super::trace::TAG_WIFI, 1, "test"),
+        guard,
+    )
 }
 
 /// None of the session's secrets may appear in a log text, in any form.
@@ -2524,7 +2639,8 @@ async fn the_export_holds_no_secret() {
     // A profile in the settings, as a real session would leave it.
     let profile = test_profile();
     h.ctx.update_settings(|s| {
-        s.monitors.mlm2xpro
+        s.monitors
+            .mlm2xpro
             .link_cache
             .insert(SERIAL.into(), profile.clone());
     });
@@ -2577,397 +2693,489 @@ async fn the_export_holds_no_secret() {
     ] {
         assert!(!everything.contains(secret), "the export leaks {secret:?}");
     }
-    assert!(everything.contains("enc:"), "the settings hold coded values");
+    assert!(
+        everything.contains("enc:"),
+        "the settings hold coded values"
+    );
 }
 
-    /// One shot over the loopback unit with the monitor configured for
-    /// `mode`: the session, the shot events and the message the backend
-    /// receives. The dispatch path must not care which transport the unit
-    /// came in on, so the per-mode tests below share it.
-    async fn shot_over_link(
-        mode: ConnectionMode,
-        ball: BallType,
-        valid_spin: bool,
-    ) -> (OpenConnectApiMessage, SharedContext, crate::testdirs::TempDirGuard) {
+/// One shot over the loopback unit with the monitor configured for
+/// `mode`: the session, the shot events and the message the backend
+/// receives. The dispatch path must not care which transport the unit
+/// came in on, so the per-mode tests below share it.
+async fn shot_over_link(
+    mode: ConnectionMode,
+    ball: BallType,
+    valid_spin: bool,
+) -> (
+    OpenConnectApiMessage,
+    SharedContext,
+    crate::testdirs::TempDirGuard,
+) {
+    let mut h = Harness::start(
+        &format!("mode-{:?}", mode),
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    h.ctx.update_settings(|s| {
+        s.monitors.mlm2xpro.connection_mode = mode;
+        s.monitors.mlm2xpro.ball_type = ball;
+        // The made-up format is on; Tournament Mode must keep it off.
+        s.open_connect.tournament_mode = true;
+        s.open_connect.pretend_sgo = true;
+    });
+    h.ctx.refresh_tournament();
+    let profile = test_profile();
+    h.connect(Some(SERIAL), Some(profile)).await;
+    // The handshake runs to the authentication (the clock first, the
+    // auth body's TS after it) before the shot events follow.
+    wait_until_command(&h, 6000, 15).await;
+    wait_until_command(&h, 4029, 15).await;
+    wait_until_command(&h, 10026, 15).await;
+    wait_until_command(&h, 10007, 15).await;
+    wait_until_command(&h, 10001, 15).await;
+
+    let mut shot = fixtures::shot();
+    if valid_spin {
+        shot["ValidSpinParams"] = json!(true);
+    }
+    h.push_event(event(2006, "APIEvent::ShotParameters", shot));
+    h.push_event(event(2039, "APIEvent::ShotCompleted", Value::Null));
+    let message = match h.next_shot().await {
+        MonitorEvent::Shot(message) => *message,
+        other => panic!("expected a shot, got {other:?}"),
+    };
+    let ctx = h.ctx.clone();
+    let end = h.stop().await;
+    assert!(matches!(end, RunEnd::Stopped), "{end:?}");
+    // The caller still writes the settings through this context, which
+    // would recreate the folder the harness just cleaned: the guard
+    // keeps it alive until the caller's test ends.
+    (message, ctx, h.take_dir_guard())
+}
+
+/// The send layer's gate, the way `send_shot_data` applies it: with a
+/// recorded round running nothing the app makes up is sent, and the gate
+/// opens again once the round ends.
+fn tournament_gate(ctx: &SharedContext, message: &OpenConnectApiMessage) {
+    let pretend = ctx.get_settings().open_connect.pretend_sgo;
+    assert!(pretend, "the fixture turns the made-up format on");
+    assert!(
+        ctx.tournament_active(),
+        "and Tournament Mode is on for the shot"
+    );
+    let effective = pretend && !ctx.tournament_active();
+    assert!(
+        !effective,
+        "with the round running the made-up format stays off"
+    );
+    // The payload that leaves under the gate is the measured one.
+    assert!(message.build_payload(false).is_ok());
+    // Outside the round the same settings make-up the format again.
+    ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+    ctx.refresh_tournament();
+    assert!(ctx.get_settings().open_connect.pretend_sgo && !ctx.tournament_active());
+}
+
+/// Wi-Fi mode: the shot carries its provenance — an RPT ball with valid
+/// spin params measured — and Tournament Mode holds the made-up format
+/// off, exactly as over Bluetooth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shot_over_wifi_carries_provenance_and_respects_tournament() {
+    let (message, ctx, _guard) =
+        shot_over_link(ConnectionMode::Wifi, BallType::TitleistProV1, true).await;
+    assert_eq!(message.provenance.total_spin, Provenance::Measured);
+    assert_eq!(message.provenance.back_spin, Provenance::Measured);
+    assert_eq!(message.provenance.side_spin, Provenance::Measured);
+    assert_eq!(message.provenance.spin_axis, Provenance::Measured);
+    // The unit reports metres per second; the message carries mph.
+    assert_eq!(message.ball_data.as_ref().unwrap().speed, 134.2);
+    tournament_gate(&ctx, &message);
+}
+
+/// USB mode: same gate, and without an RPT ball the spin the unit reports
+/// is an estimate, never a measurement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shot_over_usb_carries_provenance_and_respects_tournament() {
+    let (message, ctx, _guard) =
+        shot_over_link(ConnectionMode::Usb, BallType::Premium, false).await;
+    assert_eq!(message.provenance.total_spin, Provenance::Estimated);
+    assert_eq!(message.provenance.back_spin, Provenance::Estimated);
+    assert_eq!(message.provenance.ball_speed, Provenance::Measured);
+    // The unit reports metres per second; the message carries mph.
+    assert_eq!(message.ball_data.as_ref().unwrap().speed, 134.2);
+    tournament_gate(&ctx, &message);
+}
+
+/// Reconnect hardening: when CoAP re-provisioning is suppressed right
+/// after a link loss, a code 14 auth refusal ends the attempt without
+/// touching CoAP `/cert` or `/dh`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suppressed_reprovision_skips_coap_on_code_14() {
+    let h = Harness::start(
+        "suppress-coap",
+        XproOpts {
+            auth: AuthScript::Refuse(14),
+            announce: true,
+            serial: Some(SERIAL.into()),
+            coap: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let profile = test_profile();
+    let desired = Desired {
+        armed: true,
+        ..test_desired()
+    };
+    let mut connection = lan::connect(
+        "127.0.0.1",
+        Some(SERIAL),
+        move |_| Some(profile),
+        h.ports,
+        desired,
+        &Arc::new(h.trace.clone()),
+    )
+    .await
+    .expect("the loopback unit must accept the connection");
+    connection.set_reconnect_context(true, false);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let end = connection
+        .run(rx, &h.shared, &Arc::new(h.trace.clone()))
+        .await;
+    let log = h.log();
+    assert!(
+        !log.order.iter().any(|s| s.starts_with("coap ")),
+        "CoAP must not run when suppressed: {:?}",
+        log.order
+    );
+    match end {
+        RunEnd::Lost(reason) => assert!(
+            reason.contains("skipping CoAP re-provision"),
+            "unexpected reason: {reason}"
+        ),
+        other => panic!("expected RunEnd::Lost, got {other:?}"),
+    }
+    h.cleanup();
+}
+
+/// A fake cloud: counts its calls and answers with `profile`.
+fn fake_cloud(
+    calls: &Arc<std::sync::atomic::AtomicUsize>,
+    profile: Option<LinkProfile>,
+) -> lan::FetchOverride {
+    let calls = Arc::clone(calls);
+    Arc::new(move |_| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        profile
+            .clone()
+            .ok_or_else(|| "no cloud in this test".to_string())
+    })
+}
+
+async fn refused_unit(tag: &str, auth: AuthScript) -> Harness {
+    Harness::start(
+        tag,
+        XproOpts {
+            auth,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            coap: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Wait for the run to end by itself and return how.
+async fn run_end(h: &mut Harness) -> RunEnd {
+    h.run.take().expect("a run").await.expect("the run task")
+}
+
+/// `--reprovision never`: a code 14 refusal makes no cloud fetch and no
+/// CoAP, and ends the attempt cleanly, even with no link loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reprovision_never_makes_no_fetch_and_no_coap() {
+    use super::reprovision::ReprovisionMode;
+    let mut h = refused_unit("reprovision-never", AuthScript::Refuse(14)).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cloud = fake_cloud(&calls, Some(test_profile()));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::Never, Some(cloud))
+    })
+    .await;
+    match run_end(&mut h).await {
+        RunEnd::Lost(reason) => assert!(
+            reason.contains("re-provision skipped (never)"),
+            "unexpected reason: {reason}"
+        ),
+        other => panic!("expected RunEnd::Lost, got {other:?}"),
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no cloud fetch"
+    );
+    assert!(
+        !h.log().order.iter().any(|s| s.starts_with("coap ")),
+        "no CoAP"
+    );
+    assert!(h.log_text().contains("re-provision skipped (never)"));
+    h.cleanup();
+}
+
+/// `--reprovision fetch-only`, the cloud's keys accepted: one fetch, no
+/// CoAP, the same/different line per field, and the login line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reprovision_fetch_only_logs_in_with_the_cloud_keys() {
+    use super::reprovision::ReprovisionMode;
+    // Every cached form is refused (the static-key form twice, once more
+    // under the factory-null key), then the cloud's keys are accepted.
+    let mut h = refused_unit("reprovision-fetch-ok", AuthScript::RefuseFirst(6, 14)).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fresh = LinkProfile {
+        session_seed_a: "rotated-session-key".into(),
+        ..test_profile()
+    };
+    let cloud = fake_cloud(&calls, Some(fresh));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+    })
+    .await;
+    wait_until_text(&h, "the unit was not re-keyed", 30).await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one cloud fetch"
+    );
+    assert!(
+        !h.log().order.iter().any(|s| s.starts_with("coap ")),
+        "never CoAP"
+    );
+    let text = h.log_text();
+    assert!(
+        text.contains("commKey same, dhData same, session key different, session secret same"),
+        "{text}"
+    );
+    assert!(
+        text.contains("logged in with the cloud's current keys; the unit was not re-keyed"),
+        "{text}"
+    );
+    assert!(!text.contains("rotated-session-key"), "no value in the log");
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+}
+
+/// `--reprovision fetch-only`, the cloud's keys refused: the fetch runs,
+/// CoAP never does, and the attempt ends cleanly with the named line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reprovision_fetch_only_ends_cleanly_when_the_cloud_keys_are_refused() {
+    use super::reprovision::ReprovisionMode;
+    let mut h = refused_unit("reprovision-fetch-refused", AuthScript::Refuse(14)).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cloud = fake_cloud(&calls, Some(test_profile()));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+    })
+    .await;
+    assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !h.log().order.iter().any(|s| s.starts_with("coap ")),
+        "never CoAP"
+    );
+    let text = h.log_text();
+    assert!(
+        text.contains("commKey same, dhData same, session key same, session secret same"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the cloud's keys were refused; /dh skipped (fetch-only)"),
+        "{text}"
+    );
+    h.cleanup();
+}
+
+/// `--reprovision full` is today's behaviour: the CoAP exchange runs and
+/// the cloud is not asked (the cached profile is not stale-coded).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reprovision_full_still_runs_coap() {
+    use super::reprovision::ReprovisionMode;
+    let mut h = refused_unit("reprovision-full", AuthScript::Refuse(14)).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cloud = fake_cloud(&calls, Some(test_profile()));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
+    })
+    .await;
+    let _ = run_end(&mut h).await;
+    assert!(
+        h.log().order.iter().any(|s| s.starts_with("coap ")),
+        "CoAP ran"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    h.cleanup();
+}
+
+/// The cached link profile of `SERIAL`, as the settings hold it.
+fn cached_profile_json(h: &Harness) -> String {
+    let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+    serde_json::to_string(&cache.get(SERIAL)).unwrap()
+}
+
+fn seed_cache(h: &Harness, profile: LinkProfile) {
+    let identity = h.shared.identity();
+    h.ctx
+        .update_settings(|s| identity.save_profile(s, SERIAL, profile.clone()));
+}
+
+/// A refused attempt leaves the saved profile byte for byte as it was,
+/// whatever the attempt fetched or uploaded on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_attempt_leaves_the_saved_profile_untouched() {
+    let mut h = refused_unit("save-refused", AuthScript::Refuse(14)).await;
+    seed_cache(&h, test_profile());
+    let before = cached_profile_json(&h);
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+    assert_eq!(cached_profile_json(&h), before);
+    h.cleanup();
+}
+
+/// `--reprovision fetch-only`, the cloud's keys refused: they never
+/// overwrite the working cached ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_only_refusal_does_not_overwrite_the_saved_profile() {
+    use super::reprovision::ReprovisionMode;
+    let mut h = refused_unit("save-fetch-refused", AuthScript::Refuse(14)).await;
+    seed_cache(&h, test_profile());
+    let before = cached_profile_json(&h);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rotated = LinkProfile {
+        session_seed_a: "rotated-session-key".into(),
+        ..test_profile()
+    };
+    let cloud = fake_cloud(&calls, Some(rotated));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+    })
+    .await;
+    assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the cloud was asked"
+    );
+    assert_eq!(cached_profile_json(&h), before);
+    h.cleanup();
+}
+
+/// An accepted login saves the profile that logged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_login_saves_the_profile() {
+    let mut h = refused_unit("save-accepted", AuthScript::Accept).await;
+    assert_eq!(cached_profile_json(&h), "null");
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_text(&h, "profile that logged in was saved", 30).await;
+    let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+    assert!(cache.get(SERIAL).expect("saved").same_keys(&test_profile()));
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+}
+
+/// A successful CoAP re-provision followed by an accepted login saves
+/// the new profile, marked as sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reprovision_then_an_accepted_login_saves_the_new_profile() {
+    use super::reprovision::ReprovisionMode;
+    let mut h = refused_unit("save-reprovisioned", AuthScript::RefuseFirst(3, 4)).await;
+    seed_cache(&h, test_profile());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fresh = LinkProfile {
+        session_seed_a: "fresh-session-key".into(),
+        ..test_profile()
+    };
+    let cloud = fake_cloud(&calls, Some(fresh.clone()));
+    h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+        c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
+    })
+    .await;
+    wait_until_text(&h, "profile that logged in was saved", 30).await;
+    assert!(
+        h.log().order.iter().any(|s| s.starts_with("coap ")),
+        "CoAP ran"
+    );
+    let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+    let saved = cache.get(SERIAL).expect("saved");
+    assert!(saved.same_keys(&fresh), "the new keys are saved");
+    assert!(saved.coap_sent, "marked as sent");
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+}
+
+/// The teardown order the protocol documents: Disarm (10005) ->
+/// EndSession (10003) -> DisconnectDevice (1003) -> POPOPO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_teardown_sends_disconnect_device_between_end_session_and_popopo() {
+    let mut h = Harness::start(
+        "teardown-1003",
+        XproOpts {
+            announce: true,
+            serial: Some(SERIAL.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_text(&h, "worked with", 30).await;
+    arm_and_disarm(&mut h).await;
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.log().popopo == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let order = h.log().order;
+    let at = |what: &str| {
+        order
+            .iter()
+            .rposition(|o| o == what)
+            .unwrap_or_else(|| panic!("{what:?} never happened: {order:?}"))
+    };
+    let first_disarm = order.iter().position(|o| o == "10005").expect("a disarm");
+    assert!(
+        first_disarm < at("10003") && at("10003") < at("1003") && at("1003") < at("POPOPO"),
+        "{order:?}"
+    );
+    assert_eq!(
+        order.iter().filter(|o| *o == "10005").count(),
+        1,
+        "never a second Disarm: {order:?}"
+    );
+    assert_eq!(
+        order.iter().filter(|o| *o == "10003").count(),
+        1,
+        "{order:?}"
+    );
+    let text = h.log_text();
+    assert!(
+        text.contains("DisconnectDevice"),
+        "TX 1003 is traced: {text}"
+    );
+    assert!(
+        text.contains("teardown: DisconnectDevice (1003) answered"),
+        "{text}"
+    );
+    h.cleanup();
+}
+
+/// Stopped while armed: the teardown disarms once, then ends the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_teardown_disarms_once_when_armed_and_not_at_all_when_not() {
+    for armed in [true, false] {
         let mut h = Harness::start(
-            &format!("mode-{:?}", mode),
-            XproOpts {
-                auth: AuthScript::Accept,
-                announce: true,
-                serial: Some(SERIAL.into()),
-                ..Default::default()
-            },
-        )
-        .await;
-        h.ctx.update_settings(|s| {
-            s.monitors.mlm2xpro.connection_mode = mode;
-            s.monitors.mlm2xpro.ball_type = ball;
-            // The made-up format is on; Tournament Mode must keep it off.
-            s.open_connect.tournament_mode = true;
-            s.open_connect.pretend_sgo = true;
-        });
-        h.ctx.refresh_tournament();
-        let profile = test_profile();
-        h.connect(Some(SERIAL), Some(profile)).await;
-        // The handshake runs to the authentication (the clock first, the
-        // auth body's TS after it) before the shot events follow.
-        wait_until_command(&h, 6000, 15).await;
-        wait_until_command(&h, 4029, 15).await;
-        wait_until_command(&h, 10026, 15).await;
-        wait_until_command(&h, 10007, 15).await;
-        wait_until_command(&h, 10001, 15).await;
-
-        let mut shot = fixtures::shot();
-        if valid_spin {
-            shot["ValidSpinParams"] = json!(true);
-        }
-        h.push_event(event(2006, "APIEvent::ShotParameters", shot));
-        h.push_event(event(2039, "APIEvent::ShotCompleted", Value::Null));
-        let message = match h.next_shot().await {
-            MonitorEvent::Shot(message) => *message,
-            other => panic!("expected a shot, got {other:?}"),
-        };
-        let ctx = h.ctx.clone();
-        let end = h.stop().await;
-        assert!(matches!(end, RunEnd::Stopped), "{end:?}");
-        // The caller still writes the settings through this context, which
-        // would recreate the folder the harness just cleaned: the guard
-        // keeps it alive until the caller's test ends.
-        (message, ctx, h.take_dir_guard())
-    }
-
-    /// The send layer's gate, the way `send_shot_data` applies it: with a
-    /// recorded round running nothing the app makes up is sent, and the gate
-    /// opens again once the round ends.
-    fn tournament_gate(ctx: &SharedContext, message: &OpenConnectApiMessage) {
-        let pretend = ctx.get_settings().open_connect.pretend_sgo;
-        assert!(pretend, "the fixture turns the made-up format on");
-        assert!(
-            ctx.tournament_active(),
-            "and Tournament Mode is on for the shot"
-        );
-        let effective = pretend && !ctx.tournament_active();
-        assert!(
-            !effective,
-            "with the round running the made-up format stays off"
-        );
-        // The payload that leaves under the gate is the measured one.
-        assert!(message.build_payload(false).is_ok());
-        // Outside the round the same settings make-up the format again.
-        ctx.update_settings(|s| s.open_connect.tournament_mode = false);
-        ctx.refresh_tournament();
-        assert!(
-            ctx.get_settings().open_connect.pretend_sgo && !ctx.tournament_active()
-        );
-    }
-
-    /// Wi-Fi mode: the shot carries its provenance — an RPT ball with valid
-    /// spin params measured — and Tournament Mode holds the made-up format
-    /// off, exactly as over Bluetooth.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shot_over_wifi_carries_provenance_and_respects_tournament() {
-        let (message, ctx, _guard) =
-            shot_over_link(ConnectionMode::Wifi, BallType::TitleistProV1, true).await;
-        assert_eq!(message.provenance.total_spin, Provenance::Measured);
-        assert_eq!(message.provenance.back_spin, Provenance::Measured);
-        assert_eq!(message.provenance.side_spin, Provenance::Measured);
-        assert_eq!(message.provenance.spin_axis, Provenance::Measured);
-        // The unit reports metres per second; the message carries mph.
-        assert_eq!(message.ball_data.as_ref().unwrap().speed, 134.2);
-        tournament_gate(&ctx, &message);
-    }
-
-    /// USB mode: same gate, and without an RPT ball the spin the unit reports
-    /// is an estimate, never a measurement.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shot_over_usb_carries_provenance_and_respects_tournament() {
-        let (message, ctx, _guard) =
-            shot_over_link(ConnectionMode::Usb, BallType::Premium, false).await;
-        assert_eq!(message.provenance.total_spin, Provenance::Estimated);
-        assert_eq!(message.provenance.back_spin, Provenance::Estimated);
-        assert_eq!(message.provenance.ball_speed, Provenance::Measured);
-        // The unit reports metres per second; the message carries mph.
-        assert_eq!(message.ball_data.as_ref().unwrap().speed, 134.2);
-        tournament_gate(&ctx, &message);
-    }
-
-    /// Reconnect hardening: when CoAP re-provisioning is suppressed right
-    /// after a link loss, a code 14 auth refusal ends the attempt without
-    /// touching CoAP `/cert` or `/dh`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn suppressed_reprovision_skips_coap_on_code_14() {
-        let h = Harness::start(
-            "suppress-coap",
-            XproOpts {
-                auth: AuthScript::Refuse(14),
-                announce: true,
-                serial: Some(SERIAL.into()),
-                coap: true,
-                ..Default::default()
-            },
-        )
-        .await;
-        let profile = test_profile();
-        let desired = Desired {
-            armed: true,
-            ..test_desired()
-        };
-        let mut connection = lan::connect(
-            "127.0.0.1",
-            Some(SERIAL),
-            move |_| Some(profile),
-            h.ports,
-            desired,
-            &Arc::new(h.trace.clone()),
-        )
-        .await
-        .expect("the loopback unit must accept the connection");
-        connection.set_reconnect_context(true, false);
-        let (_tx, rx) = mpsc::unbounded_channel();
-        let end = connection
-            .run(rx, &h.shared, &Arc::new(h.trace.clone()))
-            .await;
-        let log = h.log();
-        assert!(
-            !log.order.iter().any(|s| s.starts_with("coap ")),
-            "CoAP must not run when suppressed: {:?}",
-            log.order
-        );
-        match end {
-            RunEnd::Lost(reason) => assert!(
-                reason.contains("skipping CoAP re-provision"),
-                "unexpected reason: {reason}"
-            ),
-            other => panic!("expected RunEnd::Lost, got {other:?}"),
-        }
-        h.cleanup();
-    }
-
-    /// A fake cloud: counts its calls and answers with `profile`.
-    fn fake_cloud(
-        calls: &Arc<std::sync::atomic::AtomicUsize>,
-        profile: Option<LinkProfile>,
-    ) -> lan::FetchOverride {
-        let calls = Arc::clone(calls);
-        Arc::new(move |_| {
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            profile.clone().ok_or_else(|| "no cloud in this test".to_string())
-        })
-    }
-
-    async fn refused_unit(tag: &str, auth: AuthScript) -> Harness {
-        Harness::start(
-            tag,
-            XproOpts {
-                auth,
-                announce: true,
-                serial: Some(SERIAL.into()),
-                coap: true,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    /// Wait for the run to end by itself and return how.
-    async fn run_end(h: &mut Harness) -> RunEnd {
-        h.run.take().expect("a run").await.expect("the run task")
-    }
-
-    /// `--reprovision never`: a code 14 refusal makes no cloud fetch and no
-    /// CoAP, and ends the attempt cleanly, even with no link loss.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reprovision_never_makes_no_fetch_and_no_coap() {
-        use super::reprovision::ReprovisionMode;
-        let mut h = refused_unit("reprovision-never", AuthScript::Refuse(14)).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cloud = fake_cloud(&calls, Some(test_profile()));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::Never, Some(cloud))
-        })
-        .await;
-        match run_end(&mut h).await {
-            RunEnd::Lost(reason) => assert!(
-                reason.contains("re-provision skipped (never)"),
-                "unexpected reason: {reason}"
-            ),
-            other => panic!("expected RunEnd::Lost, got {other:?}"),
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no cloud fetch");
-        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "no CoAP");
-        assert!(h.log_text().contains("re-provision skipped (never)"));
-        h.cleanup();
-    }
-
-    /// `--reprovision fetch-only`, the cloud's keys accepted: one fetch, no
-    /// CoAP, the same/different line per field, and the login line.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reprovision_fetch_only_logs_in_with_the_cloud_keys() {
-        use super::reprovision::ReprovisionMode;
-        // Every cached form is refused (the static-key form twice, once more
-        // under the factory-null key), then the cloud's keys are accepted.
-        let mut h = refused_unit("reprovision-fetch-ok", AuthScript::RefuseFirst(6, 14)).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fresh = LinkProfile {
-            session_seed_a: "rotated-session-key".into(),
-            ..test_profile()
-        };
-        let cloud = fake_cloud(&calls, Some(fresh));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
-        })
-        .await;
-        wait_until_text(&h, "the unit was not re-keyed", 30).await;
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one cloud fetch");
-        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "never CoAP");
-        let text = h.log_text();
-        assert!(
-            text.contains("commKey same, dhData same, session key different, session secret same"),
-            "{text}"
-        );
-        assert!(
-            text.contains("logged in with the cloud's current keys; the unit was not re-keyed"),
-            "{text}"
-        );
-        assert!(!text.contains("rotated-session-key"), "no value in the log");
-        assert!(matches!(h.stop().await, RunEnd::Stopped));
-    }
-
-    /// `--reprovision fetch-only`, the cloud's keys refused: the fetch runs,
-    /// CoAP never does, and the attempt ends cleanly with the named line.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reprovision_fetch_only_ends_cleanly_when_the_cloud_keys_are_refused() {
-        use super::reprovision::ReprovisionMode;
-        let mut h = refused_unit("reprovision-fetch-refused", AuthScript::Refuse(14)).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cloud = fake_cloud(&calls, Some(test_profile()));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
-        })
-        .await;
-        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "never CoAP");
-        let text = h.log_text();
-        assert!(text.contains("commKey same, dhData same, session key same, session secret same"), "{text}");
-        assert!(
-            text.contains("the cloud's keys were refused; /dh skipped (fetch-only)"),
-            "{text}"
-        );
-        h.cleanup();
-    }
-
-    /// `--reprovision full` is today's behaviour: the CoAP exchange runs and
-    /// the cloud is not asked (the cached profile is not stale-coded).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reprovision_full_still_runs_coap() {
-        use super::reprovision::ReprovisionMode;
-        let mut h = refused_unit("reprovision-full", AuthScript::Refuse(14)).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cloud = fake_cloud(&calls, Some(test_profile()));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
-        })
-        .await;
-        let _ = run_end(&mut h).await;
-        assert!(h.log().order.iter().any(|s| s.starts_with("coap ")), "CoAP ran");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        h.cleanup();
-    }
-
-    /// The cached link profile of `SERIAL`, as the settings hold it.
-    fn cached_profile_json(h: &Harness) -> String {
-        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
-        serde_json::to_string(&cache.get(SERIAL)).unwrap()
-    }
-
-    fn seed_cache(h: &Harness, profile: LinkProfile) {
-        let identity = h.shared.identity();
-        h.ctx
-            .update_settings(|s| identity.save_profile(s, SERIAL, profile.clone()));
-    }
-
-    /// A refused attempt leaves the saved profile byte for byte as it was,
-    /// whatever the attempt fetched or uploaded on the way.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_refused_attempt_leaves_the_saved_profile_untouched() {
-        let mut h = refused_unit("save-refused", AuthScript::Refuse(14)).await;
-        seed_cache(&h, test_profile());
-        let before = cached_profile_json(&h);
-        h.connect(Some(SERIAL), Some(test_profile())).await;
-        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
-        assert_eq!(cached_profile_json(&h), before);
-        h.cleanup();
-    }
-
-    /// `--reprovision fetch-only`, the cloud's keys refused: they never
-    /// overwrite the working cached ones.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_fetch_only_refusal_does_not_overwrite_the_saved_profile() {
-        use super::reprovision::ReprovisionMode;
-        let mut h = refused_unit("save-fetch-refused", AuthScript::Refuse(14)).await;
-        seed_cache(&h, test_profile());
-        let before = cached_profile_json(&h);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rotated = LinkProfile {
-            session_seed_a: "rotated-session-key".into(),
-            ..test_profile()
-        };
-        let cloud = fake_cloud(&calls, Some(rotated));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
-        })
-        .await;
-        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the cloud was asked");
-        assert_eq!(cached_profile_json(&h), before);
-        h.cleanup();
-    }
-
-    /// An accepted login saves the profile that logged in.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_accepted_login_saves_the_profile() {
-        let mut h = refused_unit("save-accepted", AuthScript::Accept).await;
-        assert_eq!(cached_profile_json(&h), "null");
-        h.connect(Some(SERIAL), Some(test_profile())).await;
-        wait_until_text(&h, "profile that logged in was saved", 30).await;
-        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
-        assert!(cache.get(SERIAL).expect("saved").same_keys(&test_profile()));
-        assert!(matches!(h.stop().await, RunEnd::Stopped));
-    }
-
-    /// A successful CoAP re-provision followed by an accepted login saves
-    /// the new profile, marked as sent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reprovision_then_an_accepted_login_saves_the_new_profile() {
-        use super::reprovision::ReprovisionMode;
-        let mut h = refused_unit("save-reprovisioned", AuthScript::RefuseFirst(3, 4)).await;
-        seed_cache(&h, test_profile());
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fresh = LinkProfile {
-            session_seed_a: "fresh-session-key".into(),
-            ..test_profile()
-        };
-        let cloud = fake_cloud(&calls, Some(fresh.clone()));
-        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
-            c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
-        })
-        .await;
-        wait_until_text(&h, "profile that logged in was saved", 30).await;
-        assert!(h.log().order.iter().any(|s| s.starts_with("coap ")), "CoAP ran");
-        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
-        let saved = cache.get(SERIAL).expect("saved");
-        assert!(saved.same_keys(&fresh), "the new keys are saved");
-        assert!(saved.coap_sent, "marked as sent");
-        assert!(matches!(h.stop().await, RunEnd::Stopped));
-    }
-
-    /// The teardown order the protocol documents: Disarm (10005) ->
-    /// EndSession (10003) -> DisconnectDevice (1003) -> POPOPO.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_teardown_sends_disconnect_device_between_end_session_and_popopo() {
-        let mut h = Harness::start(
-            "teardown-1003",
+            "teardown-armed",
             XproOpts {
                 announce: true,
                 serial: Some(SERIAL.into()),
@@ -2977,161 +3185,124 @@ async fn the_export_holds_no_secret() {
         .await;
         h.connect(Some(SERIAL), Some(test_profile())).await;
         wait_until_text(&h, "worked with", 30).await;
-        arm_and_disarm(&mut h).await;
+        if armed {
+            h.shared.set_armed(true);
+            wait_until_command(&h, 10004, 15).await;
+            // The unit's 2007 confirms the arm before the stop.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         assert!(matches!(h.stop().await, RunEnd::Stopped));
         let deadline = Instant::now() + Duration::from_secs(5);
         while h.log().popopo == 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let order = h.log().order;
-        let at = |what: &str| {
-            order
-                .iter()
-                .rposition(|o| o == what)
-                .unwrap_or_else(|| panic!("{what:?} never happened: {order:?}"))
-        };
-        let first_disarm = order.iter().position(|o| o == "10005").expect("a disarm");
-        assert!(
-            first_disarm < at("10003") && at("10003") < at("1003") && at("1003") < at("POPOPO"),
-            "{order:?}"
-        );
-        assert_eq!(
-            order.iter().filter(|o| *o == "10005").count(),
-            1,
-            "never a second Disarm: {order:?}"
-        );
-        assert_eq!(order.iter().filter(|o| *o == "10003").count(), 1, "{order:?}");
-        let text = h.log_text();
-        assert!(text.contains("DisconnectDevice"), "TX 1003 is traced: {text}");
-        assert!(text.contains("teardown: DisconnectDevice (1003) answered"), "{text}");
-        h.cleanup();
-    }
-
-    /// Stopped while armed: the teardown disarms once, then ends the session.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_teardown_disarms_once_when_armed_and_not_at_all_when_not() {
-        for armed in [true, false] {
-            let mut h = Harness::start(
-                "teardown-armed",
-                XproOpts {
-                    announce: true,
-                    serial: Some(SERIAL.into()),
-                    ..Default::default()
-                },
-            )
-            .await;
-            h.connect(Some(SERIAL), Some(test_profile())).await;
-            wait_until_text(&h, "worked with", 30).await;
-            if armed {
-                h.shared.set_armed(true);
-                wait_until_command(&h, 10004, 15).await;
-                // The unit's 2007 confirms the arm before the stop.
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            assert!(matches!(h.stop().await, RunEnd::Stopped));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while h.log().popopo == 0 && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            let order = h.log().order;
-            let count = |what: &str| order.iter().filter(|o| *o == what).count();
-            let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
-            assert_eq!(count("10005"), usize::from(armed), "{order:?}");
-            // No session was ever started when nothing was armed: nothing to end.
-            assert_eq!(count("10003"), usize::from(armed), "{order:?}");
-            if armed {
-                assert!(at("10005") < at("10003"), "{order:?}");
-                assert!(at("10003") < at("1003"), "{order:?}");
-            }
-            assert!(at("1003") < at("POPOPO"), "{order:?}");
-            h.cleanup();
-        }
-    }
-
-    /// A unit that never answers 1003 does not hold the teardown up.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_missing_answer_to_disconnect_device_is_bounded() {
-        let mut h = Harness::start(
-            "teardown-1003-silent",
-            XproOpts {
-                announce: true,
-                serial: Some(SERIAL.into()),
-                no_disconnect_answer: true,
-                ..Default::default()
-            },
-        )
-        .await;
-        h.connect(Some(SERIAL), Some(test_profile())).await;
-        wait_until_text(&h, "worked with", 30).await;
-        let started = Instant::now();
-        assert!(matches!(h.stop().await, RunEnd::Stopped));
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while h.log().popopo == 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let order = h.log().order;
+        let count = |what: &str| order.iter().filter(|o| *o == what).count();
         let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
-        assert!(at("1003") < at("POPOPO") && at("POPOPO") != usize::MAX, "{order:?}");
-        assert!(
-            h.log_text().contains("no answer to DisconnectDevice (1003) within 1 s"),
-            "{}",
-            h.log_text()
-        );
+        assert_eq!(count("10005"), usize::from(armed), "{order:?}");
+        // No session was ever started when nothing was armed: nothing to end.
+        assert_eq!(count("10003"), usize::from(armed), "{order:?}");
+        if armed {
+            assert!(at("10005") < at("10003"), "{order:?}");
+            assert!(at("10003") < at("1003"), "{order:?}");
+        }
+        assert!(at("1003") < at("POPOPO"), "{order:?}");
         h.cleanup();
     }
+}
 
-    /// Reconnect hardening: after a connection lost in session, the next
-    /// connection sends `EndSession` (10003) once after auth and before 10008.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stale_session_sends_end_session_after_auth_before_10008() {
-        let mut h = Harness::start(
-            "stale-end-session",
-            XproOpts {
-                auth: AuthScript::Accept,
-                announce: true,
-                serial: Some(SERIAL.into()),
-                ..Default::default()
-            },
-        )
-        .await;
-        let profile = test_profile();
-        let desired = Desired {
-            armed: true,
-            ..test_desired()
-        };
-        let mut connection = lan::connect(
-            "127.0.0.1",
-            Some(SERIAL),
-            move |_| Some(profile),
-            h.ports,
-            desired,
-            &Arc::new(h.trace.clone()),
-        )
-        .await
-        .expect("the loopback unit must accept the connection");
-        connection.set_reconnect_context(false, true);
-        let (tx, rx) = mpsc::unbounded_channel();
-        h.commands = Some(tx.clone());
-        h.shared.set_commands(Some(tx));
-        let shared = Arc::clone(&h.shared);
-        let trace_for_task = Arc::new(h.trace.clone());
-        h.run = Some(tokio::spawn(async move {
-            connection.run(rx, &shared, &trace_for_task).await
-        }));
-        wait_until_command(&h, 10004, 15).await;
-        let ids = h.log().ids();
-        let pos_10001 = ids.iter().position(|&id| id == 10001).expect("10001 sent");
-        let pos_10003 = ids.iter().position(|&id| id == 10003).expect("10003 sent");
-        let pos_10008 = ids.iter().position(|&id| id == 10008).expect("10008 sent");
-        assert!(
-            pos_10001 < pos_10003 && pos_10003 < pos_10008,
-            "expected 10001 < 10003 < 10008, got {ids:?}"
-        );
-        assert_eq!(ids.iter().filter(|&&id| id == 10003).count(), 1);
-        let _ = h.stop().await;
-        h.cleanup();
+/// A unit that never answers 1003 does not hold the teardown up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_answer_to_disconnect_device_is_bounded() {
+    let mut h = Harness::start(
+        "teardown-1003-silent",
+        XproOpts {
+            announce: true,
+            serial: Some(SERIAL.into()),
+            no_disconnect_answer: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_text(&h, "worked with", 30).await;
+    let started = Instant::now();
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.log().popopo == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let order = h.log().order;
+    let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
+    assert!(
+        at("1003") < at("POPOPO") && at("POPOPO") != usize::MAX,
+        "{order:?}"
+    );
+    assert!(
+        h.log_text()
+            .contains("no answer to DisconnectDevice (1003) within 1 s"),
+        "{}",
+        h.log_text()
+    );
+    h.cleanup();
+}
+
+/// Reconnect hardening: after a connection lost in session, the next
+/// connection sends `EndSession` (10003) once after auth and before 10008.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_session_sends_end_session_after_auth_before_10008() {
+    let mut h = Harness::start(
+        "stale-end-session",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let profile = test_profile();
+    let desired = Desired {
+        armed: true,
+        ..test_desired()
+    };
+    let mut connection = lan::connect(
+        "127.0.0.1",
+        Some(SERIAL),
+        move |_| Some(profile),
+        h.ports,
+        desired,
+        &Arc::new(h.trace.clone()),
+    )
+    .await
+    .expect("the loopback unit must accept the connection");
+    connection.set_reconnect_context(false, true);
+    let (tx, rx) = mpsc::unbounded_channel();
+    h.commands = Some(tx.clone());
+    h.shared.set_commands(Some(tx));
+    let shared = Arc::clone(&h.shared);
+    let trace_for_task = Arc::new(h.trace.clone());
+    h.run = Some(tokio::spawn(async move {
+        connection.run(rx, &shared, &trace_for_task).await
+    }));
+    wait_until_command(&h, 10004, 15).await;
+    let ids = h.log().ids();
+    let pos_10001 = ids.iter().position(|&id| id == 10001).expect("10001 sent");
+    let pos_10003 = ids.iter().position(|&id| id == 10003).expect("10003 sent");
+    let pos_10008 = ids.iter().position(|&id| id == 10008).expect("10008 sent");
+    assert!(
+        pos_10001 < pos_10003 && pos_10003 < pos_10008,
+        "expected 10001 < 10003 < 10008, got {ids:?}"
+    );
+    assert_eq!(ids.iter().filter(|&&id| id == 10003).count(), 1);
+    let _ = h.stop().await;
+    h.cleanup();
+}
 
 // ---------------------------------------------------------------------------
 // The V3 Bluetooth pre-join before encryption: the join never goes out without

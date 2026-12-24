@@ -420,7 +420,11 @@ impl Worker {
                 if restart {
                     self.in_stream.1.insert(key.to_string(), value);
                 }
-                let then = if restart { ", restarting the stream" } else { "" };
+                let then = if restart {
+                    ", restarting the stream"
+                } else {
+                    ""
+                };
                 self.log(format!("Camera controls: set {key} = {value}{then}"));
                 true
             }
@@ -581,11 +585,7 @@ mod tests {
 
     fn fake_controls(fake: &Arc<Mutex<Fake>>) -> CameraControls {
         let fake = fake.clone();
-        CameraControls::with_devices(
-            move |_| Ok(Box::new(FakeDevice(fake.clone()))),
-            || {},
-            None,
-        )
+        CameraControls::with_devices(move |_| Ok(Box::new(FakeDevice(fake.clone()))), || {}, None)
     }
 
     fn wait(controls: &CameraControls, done: impl Fn(&ControlState) -> bool) -> ControlState {
@@ -698,7 +698,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let state = wait(&controls, |s| !s.controls.is_empty());
-        assert_eq!(state.restart_requests, 1, "the count survives and nothing restarts");
+        assert_eq!(
+            state.restart_requests, 1,
+            "the count survives and nothing restarts"
+        );
         let fake_now = fake.lock().unwrap();
         assert!(fake_now.log.is_empty(), "{:?}", fake_now.log);
         assert_eq!(fake_now.assumed, [(HDR.to_string(), 1)]);

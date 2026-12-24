@@ -129,7 +129,10 @@ fn advice(angle: f64, palette: &theme::Palette) -> (String, egui::Color32) {
         ("left", "right")
     };
     if angle.abs() <= STRAIGHT {
-        ("The launch monitor points at the target.".into(), palette.good)
+        (
+            "The launch monitor points at the target.".into(),
+            palette.good,
+        )
     } else if angle.abs() <= MAX_TARGET_ANGLE {
         let text = format!(
             "The launch monitor points {unit} of the target. Turn it to the {stick}, or save \
@@ -262,7 +265,12 @@ fn picture(painter: &egui::Painter, rect: egui::Rect, angle: Option<f64>, fresh:
             egui::Color32::BLACK.gamma_multiply(faded),
         );
         let palette = theme::Palette::of(painter.ctx());
-        line(angle, 0.845, 0.045, advice(angle, &palette).1.gamma_multiply(faded));
+        line(
+            angle,
+            0.845,
+            0.045,
+            advice(angle, &palette).1.gamma_multiply(faded),
+        );
     }
 }
 

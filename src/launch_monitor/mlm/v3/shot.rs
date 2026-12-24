@@ -1,7 +1,7 @@
 //! From the unit's shot numbers to the OpenConnect message.
 
-use super::protocol::{ClubParameters, ShotParameters};
 use super::ball::BallType;
+use super::protocol::{ClubParameters, ShotParameters};
 use crate::measurement::{round1, round2, some_if_measured, MS_TO_MPH};
 use crate::open_connect::{
     BallData, ClubData, LmShotExtras, OpenConnectApiMessage, Provenance, ShotProvenance,
@@ -261,7 +261,12 @@ mod tests {
         // RPT ball and ValidSpinParams: measured.
         shot.valid_spin = Some(true);
         let msg = message(
-            1, false, ball.clone(), &shot, None, BallType::CallawayChromeSoftX,
+            1,
+            false,
+            ball.clone(),
+            &shot,
+            None,
+            BallType::CallawayChromeSoftX,
         );
         assert_eq!(msg.provenance.ball_speed, Provenance::Measured);
         assert_eq!(msg.provenance.total_spin, Provenance::Measured);
@@ -271,7 +276,12 @@ mod tests {
         // Without ValidSpinParams the spin stays an estimate.
         shot.valid_spin = None;
         let msg = message(
-            1, false, ball.clone(), &shot, None, BallType::CallawayChromeSoftX,
+            1,
+            false,
+            ball.clone(),
+            &shot,
+            None,
+            BallType::CallawayChromeSoftX,
         );
         assert_eq!(msg.provenance.total_spin, Provenance::Estimated);
 
@@ -283,13 +293,15 @@ mod tests {
 
         // A zero total spin is missing.
         let mut zero = parsed();
-        (zero.spin_rate, zero.spin_axis, zero.back_spin, zero.side_spin) =
-            (None, None, None, None);
+        (
+            zero.spin_rate,
+            zero.spin_axis,
+            zero.back_spin,
+            zero.side_spin,
+        ) = (None, None, None, None);
         let ball = ball_data(&zero).unwrap();
         assert_eq!(ball.total_spin, 0.0);
-        let msg = message(
-            1, false, ball, &zero, None, BallType::CallawayChromeSoftX,
-        );
+        let msg = message(1, false, ball, &zero, None, BallType::CallawayChromeSoftX);
         assert_eq!(msg.provenance.total_spin, Provenance::Missing);
         assert_eq!(msg.provenance.back_spin, Provenance::Missing);
     }
@@ -323,6 +335,9 @@ mod tests {
 
         // The simulator's JSON never sees them.
         let payload = msg.build_payload(false).unwrap();
-        assert!(!payload.contains("Carry") && !payload.contains("Apex"), "{payload}");
+        assert!(
+            !payload.contains("Carry") && !payload.contains("Apex"),
+            "{payload}"
+        );
     }
 }

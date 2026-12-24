@@ -87,7 +87,11 @@ mod tests {
         let t = temperature_bytes(15.0);
         assert_eq!(t, 1500_i16.to_le_bytes());
 
-        for (ball, id) in [(BallType::Premium, 0), (BallType::Range, 1), (BallType::ProV1, 3)] {
+        for (ball, id) in [
+            (BallType::Premium, 0),
+            (BallType::Range, 1),
+            (BallType::ProV1, 3),
+        ] {
             let params = build_initial_parameters("12345678", ball).unwrap();
             assert_eq!(params[..4], [1, id, 0, 0], "{ball:?}");
         }

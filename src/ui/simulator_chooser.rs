@@ -162,8 +162,7 @@ fn order_rows(shown: &[SimulatorTarget], choices: &[SimulatorTarget]) -> Vec<Sim
 /// carries its port in the label already, so the row does not say it twice.
 fn row_text(target: &SimulatorTarget) -> String {
     let addr = target.addr.trim();
-    let loopback =
-        addr.eq_ignore_ascii_case("localhost") || addr == "127.0.0.1" || addr == "::1";
+    let loopback = addr.eq_ignore_ascii_case("localhost") || addr == "127.0.0.1" || addr == "::1";
     let port_in_label = target.label.ends_with(&format!(" (port {})", target.port));
     if loopback {
         if port_in_label {
@@ -195,7 +194,10 @@ mod tests {
 
     #[test]
     fn rows_show_the_port_and_the_address_only_off_loopback() {
-        assert_eq!(row_text(&target("127.0.0.1", 921, "GSPro")), "GSPro (port 921)");
+        assert_eq!(
+            row_text(&target("127.0.0.1", 921, "GSPro")),
+            "GSPro (port 921)"
+        );
         assert_eq!(row_text(&target("::1", 921, "GSPro")), "GSPro (port 921)");
         assert_eq!(
             row_text(&target("localhost", 999, "Infinite Tees")),
@@ -241,7 +243,10 @@ mod tests {
         let b = target("127.0.0.1", 1501, "B");
         let c = target("127.0.0.1", 1502, "C");
         // The first draw shows the list as it comes.
-        assert_eq!(order_rows(&[], &[b.clone(), a.clone()]), vec![b.clone(), a.clone()]);
+        assert_eq!(
+            order_rows(&[], &[b.clone(), a.clone()]),
+            vec![b.clone(), a.clone()]
+        );
         // An update keeps the relative order and appends the new one; a row
         // whose simulator is gone is dropped.
         assert_eq!(

@@ -2,9 +2,7 @@
 
 use super::protocol::{BallMetrics, ClubMetrics, SpinMode};
 use crate::measurement::{round1, round2};
-use crate::open_connect::{
-    BallData, ClubData, OpenConnectApiMessage, Provenance, ShotProvenance,
-};
+use crate::open_connect::{BallData, ClubData, OpenConnectApiMessage, Provenance, ShotProvenance};
 
 const MPS_TO_MPH: f64 = 2.236_936_292_1;
 
@@ -278,7 +276,14 @@ mod tests {
             speed: Some(50.0),
             ..BallMetrics::default()
         };
-        let without = message(1, false, ball(), &metrics, &ClubMetrics::default(), SpinMode::Calculated);
+        let without = message(
+            1,
+            false,
+            ball(),
+            &metrics,
+            &ClubMetrics::default(),
+            SpinMode::Calculated,
+        );
         assert!(without.club_data.is_none());
         assert!(!without.shot_data_options.unwrap().contains_club_data);
 

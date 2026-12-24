@@ -28,8 +28,8 @@ use crate::remote::keys::{KeyTok, Mod};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, VIRTUAL_KEY,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -175,7 +175,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 /// known mismatch, never on an unanswered check.
 fn elevated(handle: HANDLE) -> Option<bool> {
     use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::OpenProcessToken;
     let mut token = HANDLE(std::ptr::null_mut());
@@ -202,14 +202,11 @@ fn elevated(handle: HANDLE) -> Option<bool> {
 
 /// Whether a process runs elevated, by pid.
 fn process_elevated(pid: u32) -> Option<bool> {
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 {
         return None;
     }
-    let handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let result = elevated(handle);
     unsafe {
         let _ = CloseHandle(handle);
@@ -245,7 +242,10 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 /// Find the simulator's visible windows by process id.
 fn windows_of_pid(pid: u32) -> Vec<HWND> {
-    let mut state = FindState { pid, found: Vec::new() };
+    let mut state = FindState {
+        pid,
+        found: Vec::new(),
+    };
     let lparam = LPARAM(std::ptr::addr_of_mut!(state) as isize);
     unsafe {
         let _ = EnumWindows(Some(collect_window), lparam);
@@ -289,7 +289,10 @@ impl KeyInjector for WinInjector {
         let Some(hwnd) = windows.first().copied() else {
             return Err(Refusal::new(
                 RefusalKind::BringToFront,
-                format!("No visible {} window was found to bring to the front.", target.label),
+                format!(
+                    "No visible {} window was found to bring to the front.",
+                    target.label
+                ),
             ));
         };
         unsafe {

@@ -124,12 +124,9 @@ impl FrameSource for MacOsLink {
         // Walk the records; every field is little-endian on the wire.
         let mut off = 0usize;
         while off + BPF_HDR_MIN <= n {
-            let caplen =
-                u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
-            let datalen =
-                u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
-            let hdrlen =
-                u16::from_le_bytes(buf[off + 16..off + 18].try_into().unwrap()) as usize;
+            let caplen = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+            let datalen = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            let hdrlen = u16::from_le_bytes(buf[off + 16..off + 18].try_into().unwrap()) as usize;
             if hdrlen < BPF_HDR_MIN {
                 break;
             }
@@ -151,13 +148,8 @@ impl FrameSink for MacOsLink {
     fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
         let mut off = 0usize;
         while off < frame.len() {
-            let w = unsafe {
-                libc::write(
-                    self.fd,
-                    frame[off..].as_ptr().cast(),
-                    frame.len() - off,
-                )
-            };
+            let w =
+                unsafe { libc::write(self.fd, frame[off..].as_ptr().cast(), frame.len() - off) };
             if w >= 0 {
                 off += w as usize;
                 continue;
@@ -418,22 +410,14 @@ fn open_bpf(ifname: &str) -> io::Result<(libc::c_int, usize)> {
     for (slot, b) in ifr.ifr_name.iter_mut().zip(name) {
         *slot = *b as libc::c_char;
     }
-    if let Err(e) = ioctl(
-        fd,
-        libc::BIOCSETIF,
-        (&mut ifr as *mut libc::ifreq).cast(),
-    ) {
+    if let Err(e) = ioctl(fd, libc::BIOCSETIF, (&mut ifr as *mut libc::ifreq).cast()) {
         let _ = unsafe { libc::close(fd) };
         return Err(io::Error::other(format!("BIOCSETIF: {e}")));
     }
 
     // BIOCGDLT: the frames must be plain Ethernet.
     let mut dlt: libc::c_uint = 0;
-    if let Err(e) = ioctl(
-        fd,
-        libc::BIOCGDLT,
-        (&mut dlt as *mut libc::c_uint).cast(),
-    ) {
+    if let Err(e) = ioctl(fd, libc::BIOCGDLT, (&mut dlt as *mut libc::c_uint).cast()) {
         let _ = unsafe { libc::close(fd) };
         return Err(io::Error::other(format!("BIOCGDLT: {e}")));
     }

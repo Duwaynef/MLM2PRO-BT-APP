@@ -318,7 +318,11 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn CloseHandle(object: Handle) -> i32;
-    fn GetProcessMemoryInfo(process: Handle, counters: *mut ProcessMemoryCounters, size: u32) -> i32;
+    fn GetProcessMemoryInfo(
+        process: Handle,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
@@ -374,10 +378,7 @@ fn windows_pid_memory(pid: u32) -> Option<u64> {
 /// `== "ffmpeg.exe"` match would miss every such child.
 #[cfg(windows)]
 fn exe_file_name(bytes: &[u16]) -> String {
-    let end = bytes
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(bytes.len());
+    let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
     String::from_utf16_lossy(&bytes[..end]).to_lowercase()
 }
 
@@ -514,10 +515,7 @@ mod tests {
         );
         assert_eq!(offset_of!(ProcessMemoryCounters, cb), 0);
         assert_eq!(offset_of!(ProcessMemoryCounters, page_fault_count), 4);
-        assert_eq!(
-            offset_of!(ProcessMemoryCounters, peak_working_set),
-            8
-        );
+        assert_eq!(offset_of!(ProcessMemoryCounters, peak_working_set), 8);
         assert_eq!(
             offset_of!(ProcessMemoryCounters, working_set),
             8 + size_of::<usize>()

@@ -95,7 +95,10 @@ pub struct DeviceInfo {
 
 /// The types a pairing may claim. Anything else is stored as a computer.
 fn device_kind(raw: Option<&str>) -> String {
-    match raw.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+    match raw
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("iphone") => "iphone".to_string(),
         Some("ipad") => "ipad".to_string(),
         Some("android") => "android".to_string(),
@@ -105,11 +108,7 @@ fn device_kind(raw: Option<&str>) -> String {
 
 /// Names are plain text: trimmed, without control characters, bounded.
 fn clean_device_name(raw: &str) -> String {
-    let mut cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(40)
-        .collect();
+    let mut cleaned: String = raw.chars().filter(|c| !c.is_control()).take(40).collect();
     cleaned = cleaned.trim().to_string();
     cleaned.chars().take(40).collect()
 }
@@ -403,11 +402,9 @@ impl WebRuntime {
         }
         // Only a device paired over plain HTTP hands off: an HTTPS session is
         // already where it is going.
-        let Some(index) = inner
-            .devices
-            .iter()
-            .position(|device| !device.secure && constant_time_eq(hash.as_bytes(), device.hash.as_bytes()))
-        else {
+        let Some(index) = inner.devices.iter().position(|device| {
+            !device.secure && constant_time_eq(hash.as_bytes(), device.hash.as_bytes())
+        }) else {
             return Err(HandoffError::NotAuthorized);
         };
         if session_expired(inner.devices[index].last_used, unix) {
@@ -415,7 +412,9 @@ impl WebRuntime {
         }
         let device_hash = inner.devices[index].hash.clone();
         // One outstanding per device: an earlier code for it is spent.
-        inner.handoffs.retain(|_, handoff| handoff.device_hash != device_hash);
+        inner
+            .handoffs
+            .retain(|_, handoff| handoff.device_hash != device_hash);
         let code = random_token();
         inner.handoffs.insert(
             code.clone(),
@@ -464,7 +463,10 @@ impl WebRuntime {
             note_handoff_wrong(&mut inner, peer, now);
             return Err(HandoffError::Invalid);
         }
-        let Some(index) = inner.devices.iter().position(|device| device.hash == handoff.device_hash)
+        let Some(index) = inner
+            .devices
+            .iter()
+            .position(|device| device.hash == handoff.device_hash)
         else {
             // The device was unpaired while the code was out: it is dead.
             inner.handoffs.remove(code);
@@ -491,7 +493,8 @@ impl WebRuntime {
     /// Test hook: refuse the next `n` actions, as a stale control list would.
     #[cfg(test)]
     pub fn refuse_next(&self, n: usize) {
-        self.refuse_budget.store(n, std::sync::atomic::Ordering::SeqCst);
+        self.refuse_budget
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test hook: true once per refused action while the budget lasts.
@@ -556,7 +559,9 @@ impl WebRuntime {
             let mut inner = self.lock();
             let before = inner.devices.len();
             inner.devices.retain(|device| device.hash != id);
-            inner.handoffs.retain(|_, handoff| handoff.device_hash != id);
+            inner
+                .handoffs
+                .retain(|_, handoff| handoff.device_hash != id);
             inner.generation += 1;
             inner.devices.len() != before
         };
@@ -667,10 +672,7 @@ pub fn install(runtime: Option<Arc<WebRuntime>>) {
 }
 
 pub fn current() -> Option<Arc<WebRuntime>> {
-    slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]
@@ -680,8 +682,7 @@ mod tests {
     /// The guard and the path together: the guard removes the folder when
     /// the test drops it, panics included.
     fn temp_dir(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("web-runtime-{tag}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("web-runtime-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         (temp_guard, dir)
@@ -699,11 +700,20 @@ mod tests {
             .pairing_expires_in()
             .is_some_and(|left| left <= PAIR_TTL));
         let peer = IpAddr::from([127, 0, 0, 1]);
-        assert!(matches!(runtime.pair(&first, peer, None, false), PairOutcome::Paired(_)));
-        assert_eq!(runtime.pair(&first, peer, None, false), PairOutcome::Expired);
+        assert!(matches!(
+            runtime.pair(&first, peer, None, false),
+            PairOutcome::Paired(_)
+        ));
+        assert_eq!(
+            runtime.pair(&first, peer, None, false),
+            PairOutcome::Expired
+        );
         let second = runtime.pairing_code_for_section().unwrap();
         assert_ne!(second, first);
-        assert!(matches!(runtime.pair(&second, peer, None, false), PairOutcome::Paired(_)));
+        assert!(matches!(
+            runtime.pair(&second, peer, None, false),
+            PairOutcome::Paired(_)
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -715,10 +725,20 @@ mod tests {
         let code = runtime.pairing_code_for_section().unwrap();
         let a = IpAddr::from([192, 168, 1, 2]);
         for _ in 0..WRONG_PER_IP as usize {
-            let wrong = if code == "00000000" { "11111111" } else { "00000000" };
-            assert!(matches!(runtime.pair(wrong, a, None, false), PairOutcome::WrongCode | PairOutcome::Limited(_)));
+            let wrong = if code == "00000000" {
+                "11111111"
+            } else {
+                "00000000"
+            };
+            assert!(matches!(
+                runtime.pair(wrong, a, None, false),
+                PairOutcome::WrongCode | PairOutcome::Limited(_)
+            ));
         }
-        assert!(matches!(runtime.pair("11111111", a, None, false), PairOutcome::Limited(_)));
+        assert!(matches!(
+            runtime.pair("11111111", a, None, false),
+            PairOutcome::Limited(_)
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

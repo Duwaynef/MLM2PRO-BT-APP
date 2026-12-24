@@ -5,7 +5,12 @@ use crate::settings::{AppSettings, Simulator};
 use crate::state::UiState;
 
 fn wait(armed: bool, processing: bool, ball: BallState) -> BallWait {
-    BallWait { armed, processing, ball, spot: None }
+    BallWait {
+        armed,
+        processing,
+        ball,
+        spot: None,
+    }
 }
 
 fn inputs<'a>(wait: &'a BallWait, pureplay: bool) -> StatusInputs<'a> {
@@ -89,7 +94,10 @@ fn every_row_of_the_table_is_what_the_simulator_gets() {
         assert_eq!(options["ContainsClubData"], false);
         match ball {
             Some(b) => assert_eq!(options["LaunchMonitorBallDetected"], b, "{state:?}"),
-            None => assert!(options.get("LaunchMonitorBallDetected").is_none(), "{state:?}"),
+            None => assert!(
+                options.get("LaunchMonitorBallDetected").is_none(),
+                "{state:?}"
+            ),
         }
         let value: serde_json::Value = serde_json::from_str(&message.json).unwrap();
         assert!(value.get("BallData").is_none() && value.get("ClubData").is_none());
@@ -98,15 +106,26 @@ fn every_row_of_the_table_is_what_the_simulator_gets() {
 
 #[test]
 fn ready_only_never_sends_the_ball_key() {
-    for ball in [BallState::Unknown, BallState::Missing, BallState::Found, BallState::Locked] {
+    for ball in [
+        BallState::Unknown,
+        BallState::Missing,
+        BallState::Found,
+        BallState::Locked,
+    ] {
         let state = wait(true, false, ball);
         let mut input = inputs(&state, false);
         input.include_ball_detected = false;
         let message = plan(&input).unwrap();
-        assert!(!message.json.contains("LaunchMonitorBallDetected"), "{message:?}");
+        assert!(
+            !message.json.contains("LaunchMonitorBallDetected"),
+            "{message:?}"
+        );
         let mut shot = shot();
         apply_to_shot(&mut shot, true, false, false, Some(&state));
-        assert!(!shot.build_payload(false).unwrap().contains("LaunchMonitorBallDetected"));
+        assert!(!shot
+            .build_payload(false)
+            .unwrap()
+            .contains("LaunchMonitorBallDetected"));
     }
 }
 
@@ -143,7 +162,13 @@ fn off_sends_nothing_and_leaves_the_shot_json_byte_identical() {
     assert_eq!(changed.build_payload(false).unwrap(), before);
     // On, with no ball state known: still identical.
     let mut unknown = shot();
-    apply_to_shot(&mut unknown, true, true, false, Some(&wait(true, false, BallState::Unknown)));
+    apply_to_shot(
+        &mut unknown,
+        true,
+        true,
+        false,
+        Some(&wait(true, false, BallState::Unknown)),
+    );
     // A driver that cannot report readiness (FW 4.x): untouched, ready.
     let mut silent = shot();
     apply_to_shot(&mut silent, true, true, false, None);
@@ -168,16 +193,31 @@ fn a_shot_carries_the_real_ready_state_from_before_the_shot() {
     // Ready and locked, both modes.
     let locked = wait(true, false, BallState::Locked);
     let both = sent(Some(locked), true);
-    assert_eq!((&both["LaunchMonitorIsReady"], &both["LaunchMonitorBallDetected"]), (&true.into(), &true.into()));
+    assert_eq!(
+        (
+            &both["LaunchMonitorIsReady"],
+            &both["LaunchMonitorBallDetected"]
+        ),
+        (&true.into(), &true.into())
+    );
     let only = sent(Some(locked), false);
     assert_eq!(only["LaunchMonitorIsReady"], true);
     assert!(only.get("LaunchMonitorBallDetected").is_none());
     // Ready, ball not locked.
     let found = sent(Some(wait(true, false, BallState::Found)), true);
-    assert_eq!((found["LaunchMonitorIsReady"].as_bool(), found["LaunchMonitorBallDetected"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(
+        (
+            found["LaunchMonitorIsReady"].as_bool(),
+            found["LaunchMonitorBallDetected"].as_bool()
+        ),
+        (Some(true), Some(false))
+    );
     // The unit was not ready before the shot: says false, in both modes.
     for include in [true, false] {
-        assert_eq!(sent(Some(wait(false, false, BallState::Missing)), include)["LaunchMonitorIsReady"], false);
+        assert_eq!(
+            sent(Some(wait(false, false, BallState::Missing)), include)["LaunchMonitorIsReady"],
+            false
+        );
     }
     // No readiness reported: true as always.
     assert_eq!(sent(None, true)["LaunchMonitorIsReady"], true);
@@ -198,7 +238,10 @@ fn the_shot_readiness_ignores_the_processing_state() {
     assert!(before.waiting(), "the unit was ready when it fired");
     let mut message = shot();
     apply_to_shot(&mut message, true, true, false, Some(&before));
-    assert_eq!(keys(&message.build_payload(false).unwrap())["LaunchMonitorIsReady"], true);
+    assert_eq!(
+        keys(&message.build_payload(false).unwrap())["LaunchMonitorIsReady"],
+        true
+    );
 }
 
 #[test]
@@ -218,7 +261,10 @@ fn the_pretend_squaregolf_keepalive_carries_the_real_values() {
     let idle = wait(false, false, BallState::Unknown);
     let mut input = inputs(&idle, false);
     input.pretend_sgo = true;
-    assert_eq!(keys(&plan(&input).unwrap().json)["LaunchMonitorIsReady"], false);
+    assert_eq!(
+        keys(&plan(&input).unwrap().json)["LaunchMonitorIsReady"],
+        false
+    );
 }
 
 #[test]
@@ -251,7 +297,11 @@ fn pending_changes_coalesce_into_the_latest() {
     let at = t0 + Duration::from_millis(100);
     assert!(!state.due(1, (true, Some(true)), at));
     // The state went back to what was sent: nothing is owed.
-    assert!(!state.due(1, (true, Some(false)), t0 + MIN_GAP + Duration::from_secs(1)));
+    assert!(!state.due(
+        1,
+        (true, Some(false)),
+        t0 + MIN_GAP + Duration::from_secs(1)
+    ));
     // The latest differing state goes after the gap, once.
     assert!(state.due(1, (false, Some(false)), t0 + MIN_GAP));
 }
@@ -262,9 +312,15 @@ fn no_status_between_a_shot_and_its_answer_or_just_after() {
     let mut gate = ShotGate::default();
     assert!(gate.open(t0), "no shot yet");
     gate.shot_sent(t0);
-    assert!(!gate.open(t0 + Duration::from_secs(1)), "waiting for the answer");
+    assert!(
+        !gate.open(t0 + Duration::from_secs(1)),
+        "waiting for the answer"
+    );
     gate.answered(t0 + Duration::from_secs(2));
-    assert!(!gate.open(t0 + Duration::from_millis(2100)), "inside the gap");
+    assert!(
+        !gate.open(t0 + Duration::from_millis(2100)),
+        "inside the gap"
+    );
     assert!(gate.open(t0 + Duration::from_secs(2) + AFTER_RESPONSE_GAP));
     // A shot nobody answers stops blocking after the patience.
     let mut gate = ShotGate::default();
@@ -272,7 +328,10 @@ fn no_status_between_a_shot_and_its_answer_or_just_after() {
     assert!(!gate.open(t0 + Duration::from_secs(4)));
     assert!(gate.open(t0 + Duration::from_secs(6)));
     // The time since the shot, for the 202 log line.
-    assert_eq!(gate.since_shot(t0 + Duration::from_secs(3)), Some(Duration::from_secs(3)));
+    assert_eq!(
+        gate.since_shot(t0 + Duration::from_secs(3)),
+        Some(Duration::from_secs(3))
+    );
     // In flight, in send order: a status's answer answers the status, the
     // shot's answer acks — a status 200 never stands in for the shot's.
     let mut gate = ShotGate::default();

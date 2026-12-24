@@ -72,16 +72,12 @@ impl NativeWifiManager {
             return;
         };
         self.ctx.set_lm_status("LOOKING FOR USB DEVICE");
-        self.ctx.logger.debug("USB: looking for the MLM2PRO's USB link...");
+        self.ctx
+            .logger
+            .debug("USB: looking for the MLM2PRO's USB link...");
 
         let Some(ip) = usb::detect_usb_device_ip() else {
-            let bridge = self
-                .ctx
-                .get_settings()
-                .monitors
-                .mlm2pro
-                .usb
-                .usb_bridge;
+            let bridge = self.ctx.get_settings().monitors.mlm2pro.usb.usb_bridge;
             self.ctx.logger.info(format!(
                 "USB: no 192.168.36.x network - {}",
                 usb::missing_link_advice(std::env::consts::OS == "macos", bridge)

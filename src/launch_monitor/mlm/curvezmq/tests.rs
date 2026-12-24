@@ -185,10 +185,14 @@ async fn read_until_eof(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
         // A peer that goes away with bytes of ours still unread makes Windows
         // reset the connection instead of delivering a clean end; that is a
         // closed connection like any other here.
-        Err(e) if matches!(
-            e.kind(),
-            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-        ) => None,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            None
+        }
         Err(e) => panic!("read_exact: {e}"),
     }
 }

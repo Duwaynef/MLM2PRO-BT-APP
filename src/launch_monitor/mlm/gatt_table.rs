@@ -29,8 +29,7 @@ pub mod third_party {
     pub const EVENTS_UUID: Uuid = Uuid::from_u128(0x02E525FD_7960_4EF0_BFB7_DE0F514518FF);
     pub const HEARTBEAT_UUID: Uuid = Uuid::from_u128(0xEF6A028E_F78B_47A4_B56C_DDA6DAE85CBF);
     pub const MEASUREMENT_UUID: Uuid = Uuid::from_u128(0x76830BCE_B9A7_4F69_AEAA_FD5B9F6B0965);
-    pub const WRITE_RESPONSE_UUID: Uuid =
-        Uuid::from_u128(0xCFBBCB0D_7121_4BC2_BF54_8284166D61F0);
+    pub const WRITE_RESPONSE_UUID: Uuid = Uuid::from_u128(0xCFBBCB0D_7121_4BC2_BF54_8284166D61F0);
 
     /// Every 3rd-party characteristic, in the order the filter lists them.
     pub const ALL: [Uuid; 7] = [
@@ -146,7 +145,13 @@ mod tests {
         let mut all: Vec<Uuid> = third_party::ALL.to_vec();
         all.extend(native::ALL);
         all.push(native::NATIVE_AP_MODE_UUID);
-        all.extend([v3::MARKER, v3::COMMAND, v3::EVENT, v3::HEARTBEAT, v3::UNPAIR]);
+        all.extend([
+            v3::MARKER,
+            v3::COMMAND,
+            v3::EVENT,
+            v3::HEARTBEAT,
+            v3::UNPAIR,
+        ]);
         all.push(SERVICE_UUID);
         let count = all.len();
         all.sort();

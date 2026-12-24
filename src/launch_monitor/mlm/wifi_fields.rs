@@ -7,7 +7,7 @@
 //!
 //! Everything here is laid out with the form helpers; no colour is set.
 
-use super::wifi_picker::{self, PickerRow, Pick};
+use super::wifi_picker::{self, Pick, PickerRow};
 use crate::launch_monitor::SectionState;
 use crate::settings::AppSettings;
 use crate::ui::form::{valid_any, TextSection};

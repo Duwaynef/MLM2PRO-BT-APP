@@ -1,7 +1,7 @@
 //! What the camera can do, opening it in the chosen mode, and unpacking its
 //! frames.
 
-use super::NativePuttingConfig;
+use super::{NativePuttingConfig, UNLIMITED_FPS};
 use nokhwa::pixel_format::{FormatDecoder, RgbFormat};
 use nokhwa::utils::{
     CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
@@ -44,7 +44,8 @@ fn offered_modes(formats: &[CameraFormat]) -> Vec<CameraMode> {
 }
 
 /// The mode to run the camera in. `size` and `fps` are the user's choice, 0 for
-/// automatic; what the camera does not offer counts as automatic too.
+/// automatic or [`UNLIMITED_FPS`] for the highest rate; what the camera does
+/// not offer counts as automatic too.
 ///
 /// Automatic is the largest resolution up to 1080p that reaches 60 fps, or 30 if
 /// none does: fast putts need the frame rate, and few webcams are fast beyond.
@@ -52,6 +53,10 @@ pub fn choose_mode(modes: &[CameraMode], size: (u32, u32), fps: u32) -> Option<C
     let fits_size = |m: &&CameraMode| m.size() == size;
     let any_size = !modes.iter().any(|m| fits_size(&m));
     let sized = || modes.iter().filter(|m| any_size || fits_size(m));
+    if fps == UNLIMITED_FPS {
+        // The highest rate this size has; at an equal rate the larger picture.
+        return sized().max_by_key(|m| (m.fps, m.width * m.height)).copied();
+    }
     let any_fps = !sized().any(|m| m.fps == fps);
     let tier = |fps: u32| (fps >= 60, fps >= 30);
     sized()
@@ -449,6 +454,28 @@ pub fn shrink_rgb(
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn unlimited_picks_the_highest_rate_and_a_reported_rate_opens_exactly_it() {
+        let modes = [
+            mode(1920, 1080, 60),
+            mode(1920, 1080, 30),
+            mode(1920, 1080, 120),
+            mode(640, 480, 240),
+        ];
+        let unlimited = |size| choose_mode(&modes, size, UNLIMITED_FPS);
+        assert_eq!(unlimited((1920, 1080)), Some(mode(1920, 1080, 120)));
+        assert_eq!(unlimited((640, 480)), Some(mode(640, 480, 240)));
+        // An automatic size: the fastest of everything.
+        assert_eq!(unlimited((0, 0)), Some(mode(640, 480, 240)));
+        for fps in [30, 60, 120] {
+            assert_eq!(
+                choose_mode(&modes, (1920, 1080), fps),
+                Some(mode(1920, 1080, fps))
+            );
+        }
+        assert_eq!(choose_mode(&[], (0, 0), UNLIMITED_FPS), None);
+    }
+
     fn mode(width: u32, height: u32, fps: u32) -> CameraMode {
         CameraMode { width, height, fps }
     }
@@ -608,8 +635,18 @@ pub(super) mod tests {
     #[test]
     fn dshow_entry_matches_prefers_path_exclusively() {
         // Non-empty entry path: only an exact path match counts, never name.
-        assert!(dshow_entry_matches("Cam A", "\\\\?\\usb#1", "Cam B", "\\\\?\\usb#1"));
-        assert!(!dshow_entry_matches("Cam A", "\\\\?\\usb#2", "Cam A", "\\\\?\\usb#1"));
+        assert!(dshow_entry_matches(
+            "Cam A",
+            "\\\\?\\usb#1",
+            "Cam B",
+            "\\\\?\\usb#1"
+        ));
+        assert!(!dshow_entry_matches(
+            "Cam A",
+            "\\\\?\\usb#2",
+            "Cam A",
+            "\\\\?\\usb#1"
+        ));
         assert!(!dshow_entry_matches("Cam A", "", "Cam A", "\\\\?\\usb#1"));
         // Empty entry path: fall back to friendly name.
         assert!(dshow_entry_matches("Cam A", "\\\\?\\usb#2", "Cam A", ""));

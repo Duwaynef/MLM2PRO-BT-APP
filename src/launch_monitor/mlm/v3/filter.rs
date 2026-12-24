@@ -23,7 +23,6 @@ pub const REQUIRED: [Uuid; 3] = crate::launch_monitor::mlm::gatt_table::v3::REQU
 /// MLM2PRO driver runs on this driver's V3 engine (`mlm::v3::takeover`).
 pub const MARKER: Uuid = protocol::MARKER;
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,7 +47,9 @@ mod tests {
         // refused. Unpair stays optional, as it always was.
         let without_marker = [protocol::COMMAND, protocol::EVENT, protocol::HEARTBEAT];
         assert!(
-            filter("").missing_characteristics(without_marker).is_empty(),
+            filter("")
+                .missing_characteristics(without_marker)
+                .is_empty(),
             "a unit without the marker must pass"
         );
         // The full V3 set, marker and unpair included, passes as well.

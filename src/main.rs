@@ -15,12 +15,12 @@ mod logger;
 mod measurement;
 #[cfg(test)]
 mod offline_integration_tests;
-#[cfg(test)]
-mod testdirs;
 mod open_connect;
+mod pureplay;
 mod putting;
 mod putting_tracker;
-mod pureplay;
+#[cfg(test)]
+mod testdirs;
 // The hotkey remote core: part 2 (the web Remote tab) and part 3 (the PC
 // editor) wire it into the backend and the UI; until they do, part of its
 // API is unused inside this crate. The allow is scoped to the module and
@@ -28,23 +28,23 @@ mod pureplay;
 #[allow(dead_code)]
 mod remote;
 mod sequence;
-mod transform;
-mod tray;
 mod settings;
 mod settings_upgrade;
 mod shot_details;
+mod shot_optimizer;
 mod shot_store;
+mod single_instance;
 mod state;
 mod status;
 mod sysinfo;
+mod transform;
+mod tray;
 mod ui;
-mod shot_optimizer;
-mod single_instance;
 mod update_marker;
 mod update_restart;
 mod updates;
-mod web;
 mod video;
+mod web;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -355,16 +355,15 @@ where
             }
             "--remote-test" => {
                 collecting_keys = true;
-                opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
+                opts.remote_test
+                    .get_or_insert_with(remote::RemoteTestOpts::default);
             }
             "--hold-ms" | "--repeat" | "--gap-ms" | "--front-pid" | "--max-hold-ms" => {
                 let rt = opts
                     .remote_test
                     .as_mut()
                     .ok_or_else(|| format!("{a} requires --remote-test"))?;
-                let value = iter
-                    .next()
-                    .ok_or_else(|| format!("{a} requires a value"))?;
+                let value = iter.next().ok_or_else(|| format!("{a} requires a value"))?;
                 let value = value.as_ref();
                 let parsed = value
                     .parse::<u64>()
@@ -374,7 +373,10 @@ where
                     "--repeat" => rt.repeat = parsed.max(1),
                     "--gap-ms" => rt.gap_ms = parsed,
                     "--front-pid" => {
-                        rt.front_pid = Some(u32::try_from(parsed).map_err(|_| format!("invalid {a} value: {value}"))?)
+                        rt.front_pid = Some(
+                            u32::try_from(parsed)
+                                .map_err(|_| format!("invalid {a} value: {value}"))?,
+                        )
                     }
                     "--max-hold-ms" => rt.max_hold_ms = Some(parsed),
                     _ => {}
@@ -391,7 +393,9 @@ where
         return Err("--step-timeout requires --sequence".to_string());
     }
     if opts.sequence.is_some() && (opts.disconnect_only || opts.arm || opts.disarm) {
-        return Err("--sequence cannot be combined with --disconnect-only, --arm, or --disarm".to_string());
+        return Err(
+            "--sequence cannot be combined with --disconnect-only, --arm, or --disarm".to_string(),
+        );
     }
     if opts.sequence.is_some() && !timeout_specified {
         opts.timeout_secs = sequence::DEFAULT_SEQUENCE_TIMEOUT_SECS;
@@ -400,7 +404,13 @@ where
         if rt.keys.is_empty() {
             return Err("--remote-test needs at least one key".to_string());
         }
-        if opts.headless || opts.arm || opts.disarm || timeout_specified || opts.sequence.is_some() || opts.step_timeout_secs.is_some() {
+        if opts.headless
+            || opts.arm
+            || opts.disarm
+            || timeout_specified
+            || opts.sequence.is_some()
+            || opts.step_timeout_secs.is_some()
+        {
             return Err("--remote-test is a standalone command; it does not combine with the headless flags".to_string());
         }
     }
@@ -543,8 +553,7 @@ fn run_headless(
 
             let config = sequence::SequenceConfig::for_cli(opts.step_timeout_secs);
             let mut driver = sequence::SharedContextDriver::new(ctx.clone(), &config);
-            let records =
-                sequence::run_sequence(&mut driver, &plan, config, &mut cancel_rx).await;
+            let records = sequence::run_sequence(&mut driver, &plan, config, &mut cancel_rx).await;
             watcher.abort();
 
             let cancelled = cancel_rx.borrow().is_some();
@@ -640,8 +649,9 @@ async fn join_backend_shutdown(
             // Stop the task: left running it would go on driving the device
             // while the process exits.
             handle.abort();
-            ctx.logger
-                .error(format!("{prefix}: backend shutdown join timed out - backend aborted"));
+            ctx.logger.error(format!(
+                "{prefix}: backend shutdown join timed out - backend aborted"
+            ));
             false
         }
     }
@@ -866,7 +876,10 @@ mod tests {
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "0"]).is_err());
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "601"]).is_err());
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--headless"]).is_err());
-        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--putting-eval", "/tmp/y"]).is_err());
+        assert!(
+            parse_cli_args_from(["--putting-record", "/tmp/x", "--putting-eval", "/tmp/y"])
+                .is_err()
+        );
     }
 
     /// `--seconds <s>` records at the camera's full rate: 1 to 120 seconds,
@@ -886,10 +899,22 @@ mod tests {
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "x"]).is_err());
         assert!(parse_cli_args_from(["--seconds", "5"]).is_err());
         assert!(parse_cli_args_from([
-            "--putting-record", "/tmp/x", "--seconds", "5", "--frames", "30"
+            "--putting-record",
+            "/tmp/x",
+            "--seconds",
+            "5",
+            "--frames",
+            "30"
         ])
         .is_err());
-        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "5", "--headless"]).is_err());
+        assert!(parse_cli_args_from([
+            "--putting-record",
+            "/tmp/x",
+            "--seconds",
+            "5",
+            "--headless"
+        ])
+        .is_err());
         assert!(USAGE.contains("--seconds") && USAGE.contains("--putting-replay"));
     }
 
@@ -902,8 +927,14 @@ mod tests {
         assert_eq!(opts.putting_replay_dir, Some(PathBuf::from("/tmp/x")));
         assert!(parse_cli_args_from(["--putting-replay"]).is_err());
         assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--headless"]).is_err());
-        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-record", "/tmp/y"]).is_err());
-        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-eval", "/tmp/y"]).is_err());
+        assert!(
+            parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-record", "/tmp/y"])
+                .is_err()
+        );
+        assert!(
+            parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-eval", "/tmp/y"])
+                .is_err()
+        );
         assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--frames", "30"]).is_err());
     }
 
@@ -927,7 +958,10 @@ mod tests {
     #[test]
     fn the_bond_policy_flag_beats_the_environment() {
         use ble::bond_policy::{resolve, BondPolicy};
-        assert_eq!(resolve(Some("no-trust"), Some("no-bond")), Ok(BondPolicy::NoTrust));
+        assert_eq!(
+            resolve(Some("no-trust"), Some("no-bond")),
+            Ok(BondPolicy::NoTrust)
+        );
         assert_eq!(resolve(None, Some("undo-after")), Ok(BondPolicy::UndoAfter));
     }
 
@@ -986,14 +1020,22 @@ mod tests {
         assert_eq!(seq_custom.step_timeout_secs, Some(15));
         assert_eq!(seq_custom.timeout_secs, 180);
 
-        let after = parse_cli_args_from(["--after-update", "v1.2.3"]).unwrap().unwrap();
+        let after = parse_cli_args_from(["--after-update", "v1.2.3"])
+            .unwrap()
+            .unwrap();
         assert_eq!(after.after_update.as_deref(), Some("v1.2.3"));
         assert!(!after.headless);
         let both = parse_cli_args_from(["--headless", "--after-update", "v1", "--arm"])
             .unwrap()
             .unwrap();
         assert!(both.headless && both.arm && both.after_update.is_some());
-        assert_eq!(parse_cli_args_from(["--headless"]).unwrap().unwrap().after_update, None);
+        assert_eq!(
+            parse_cli_args_from(["--headless"])
+                .unwrap()
+                .unwrap()
+                .after_update,
+            None
+        );
         assert!(parse_cli_args_from(["--after-update"]).is_err());
         assert!(USAGE.contains("--after-update"));
 
@@ -1005,21 +1047,15 @@ mod tests {
 
     #[test]
     fn the_openapi_scenario_flag_parses_and_stands_alone() {
-        let opts =
-            parse_cli_args_from(["--openapi-scenario", "fw6-normal", "--out", "/tmp/x"])
-                .unwrap()
-                .unwrap();
+        let opts = parse_cli_args_from(["--openapi-scenario", "fw6-normal", "--out", "/tmp/x"])
+            .unwrap()
+            .unwrap();
         assert_eq!(opts.openapi_scenario.as_deref(), Some("fw6-normal"));
         assert_eq!(opts.scenario_out, Some(PathBuf::from("/tmp/x")));
         assert!(parse_cli_args_from(["--openapi-scenario"]).is_err());
         assert!(parse_cli_args_from(["--openapi-scenario", "nope"]).is_err());
         assert!(parse_cli_args_from(["--out", "/tmp/x"]).is_err());
-        assert!(parse_cli_args_from([
-            "--openapi-scenario",
-            "fw6-normal",
-            "--headless"
-        ])
-        .is_err());
+        assert!(parse_cli_args_from(["--openapi-scenario", "fw6-normal", "--headless"]).is_err());
         assert!(USAGE.contains("--openapi-scenario"));
     }
 }

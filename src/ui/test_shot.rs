@@ -133,10 +133,7 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
                 ui.horizontal_wrapped(|ui| {
                     for (name, spec) in CLUB_SPECS {
                         if ui
-                            .add_enabled(
-                                !tournament_on && !pureplay,
-                                egui::Button::new(*name),
-                            )
+                            .add_enabled(!tournament_on && !pureplay, egui::Button::new(*name))
                             .clicked()
                         {
                             app.adv_test_shot.apply_preset(*spec);
@@ -153,10 +150,7 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
                 ui.horizontal_wrapped(|ui| {
                     for (name, spec) in DISTANCE_SPECS {
                         if ui
-                            .add_enabled(
-                                !tournament_on && !pureplay,
-                                egui::Button::new(*name),
-                            )
+                            .add_enabled(!tournament_on && !pureplay, egui::Button::new(*name))
                             .clicked()
                         {
                             app.adv_test_shot.apply_preset(*spec);

@@ -1,7 +1,9 @@
 //! MLM2XPRO settings, stored as `Monitors.Mlm2xPro` in `Settings.json`.
 
 use super::mode::ConnectionMode;
-use crate::launch_monitor::mlm::profile::{link_cache_coded_values_mut, scramble_values, unscramble_values};
+use crate::launch_monitor::mlm::profile::{
+    link_cache_coded_values_mut, scramble_values, unscramble_values,
+};
 use crate::launch_monitor::mlm2pro::settings::{
     close_delay_or_default, DEFAULT_BALL_VIDEO_CLOSE_DELAY, MAX_BALL_VIDEO_CLOSE_DELAY,
 };
@@ -80,7 +82,11 @@ pub struct Mlm2xProSettings {
     // The Wi-Fi network the unit joins is the MLM2PRO's saved one, shared
     // through `mlm::wifi_credentials`; there are no XPRO copies.
     /// Per-serial link data for the LAN modes, maintained by the driver.
-    #[serde(rename = "KmsCache", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "KmsCache",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub link_cache: BTreeMap<String, LinkProfile>,
 }
 
@@ -109,7 +115,8 @@ impl Mlm2xProSettings {
     /// The close delay within its range, whatever the file says.
     pub fn ball_video_close_delay(&self) -> f64 {
         if self.ball_video_close_delay.is_finite() {
-            self.ball_video_close_delay.clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
+            self.ball_video_close_delay
+                .clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
         } else {
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
         }
@@ -223,8 +230,7 @@ mod tests {
     #[test]
     fn merge_draft_keeps_the_link_cache() {
         let mut live = Mlm2xProSettings::default();
-        live.link_cache
-            .insert("S1".into(), LinkProfile::default());
+        live.link_cache.insert("S1".into(), LinkProfile::default());
         let mut draft = live.clone();
         draft.device_name_filter = "NewName".into();
         live.merge_draft(&draft);
@@ -272,7 +278,10 @@ mod tests {
     fn ball_video_keys_round_trip_merge_and_restore() {
         let mut live = Mlm2xProSettings::default();
         assert!(!live.show_ball_position_video);
-        assert_eq!(live.ball_video_close_delay(), DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert_eq!(
+            live.ball_video_close_delay(),
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        );
         assert!(!live.ball_video_stay_open);
 
         let mut draft = live.clone();
@@ -304,7 +313,10 @@ mod tests {
 
         let restored = live.restored_defaults();
         assert!(!restored.show_ball_position_video);
-        assert_eq!(restored.ball_video_close_delay, DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert_eq!(
+            restored.ball_video_close_delay,
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        );
         assert!(!restored.ball_video_stay_open);
     }
 }

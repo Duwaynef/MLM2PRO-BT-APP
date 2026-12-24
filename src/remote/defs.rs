@@ -67,7 +67,9 @@ impl Template {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.id().eq_ignore_ascii_case(text.trim()))
+        Self::ALL
+            .into_iter()
+            .find(|t| t.id().eq_ignore_ascii_case(text.trim()))
     }
 }
 
@@ -223,7 +225,10 @@ impl SimDef {
     /// The key this simulator's map gives an action (`None`: it publishes
     /// none, so the button is shown disabled).
     pub fn key_for(&self, action: &str) -> Option<KeyCombo> {
-        self.keys.iter().find(|b| b.action == action).and_then(|b| b.key)
+        self.keys
+            .iter()
+            .find(|b| b.action == action)
+            .and_then(|b| b.key)
     }
 
     /// The hold an action defaults to on this simulator.
@@ -242,7 +247,10 @@ impl SimDef {
     }
 
     /// The buttons of one template, grouped, in definition order.
-    pub fn buttons_for(&self, template: Template) -> Vec<(&'static GroupDef, Vec<&'static ButtonDef>)> {
+    pub fn buttons_for(
+        &self,
+        template: Template,
+    ) -> Vec<(&'static GroupDef, Vec<&'static ButtonDef>)> {
         CATALOGUE
             .iter()
             .map(|g| {
@@ -295,7 +303,14 @@ impl SimDef {
 }
 
 /// Every definition, in the order the UI offers them.
-pub const SIM_DEFS: &[&SimDef] = &[&GS_PRO, &PUREPLAY, &MAXBOGEY, &MUNI_GOLF, &INFINITE_TEES, &GENERIC];
+pub const SIM_DEFS: &[&SimDef] = &[
+    &GS_PRO,
+    &PUREPLAY,
+    &MAXBOGEY,
+    &MUNI_GOLF,
+    &INFINITE_TEES,
+    &GENERIC,
+];
 
 pub fn gspro() -> &'static SimDef {
     &GS_PRO
@@ -318,10 +333,16 @@ pub fn generic() -> &'static SimDef {
 
 // Key constructors: const, and only the allow-listed tokens.
 const fn k(key: KeyTok) -> Option<KeyCombo> {
-    Some(KeyCombo { mods: [None, None, None], key })
+    Some(KeyCombo {
+        mods: [None, None, None],
+        key,
+    })
 }
 const fn ctrl(key: KeyTok) -> Option<KeyCombo> {
-    Some(KeyCombo { mods: [Some(Mod::Control), None, None], key })
+    Some(KeyCombo {
+        mods: [Some(Mod::Control), None, None],
+        key,
+    })
 }
 
 /// The one set of buttons every simulator shares, grouped: the layout does
@@ -331,171 +352,717 @@ pub static CATALOGUE: &[GroupDef] = &[
         id: "clubs",
         label: "Clubs",
         buttons: &[
-            ButtonDef { action: "club_up", label: "Club up", icon: "club_up", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "club_down", label: "Club down", icon: "club_down", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "putter", label: "Putter", icon: "putter", hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Putting] },
+            ButtonDef {
+                action: "club_up",
+                label: "Club up",
+                icon: "club_up",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "club_down",
+                label: "Club down",
+                icon: "club_down",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "putter",
+                label: "Putter",
+                icon: "putter",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Wide,
+                templates: &[Template::Putting],
+            },
         ],
     },
     GroupDef {
         id: "shot",
         label: "Shot",
         buttons: &[
-            ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
-            ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Minimal] },
-            ButtonDef { action: "skip", label: "Skip", icon: "skip", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "hit_shot", label: "Hit shot", icon: "hit_shot", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal, Template::Putting] },
-            ButtonDef { action: "unplayable", label: "Unplayable", icon: "unplayable", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "replay", label: "Replay", icon: "replay", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "shot_preview", label: "Shot preview", icon: "shot_preview", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
+            ButtonDef {
+                action: "mulligan",
+                label: "Mulligan",
+                icon: "mulligan",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Wide,
+                templates: &[Template::Minimal],
+            },
+            ButtonDef {
+                action: "fast_forward",
+                label: "Fast forward",
+                icon: "fast_forward",
+                hold_default: HoldDefault::KeepDown,
+                default_size: CardSize::Wide,
+                templates: &[Template::Minimal],
+            },
+            ButtonDef {
+                action: "skip",
+                label: "Skip",
+                icon: "skip",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "hit_shot",
+                label: "Hit shot",
+                icon: "hit_shot",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[Template::Minimal, Template::Putting],
+            },
+            ButtonDef {
+                action: "unplayable",
+                label: "Unplayable",
+                icon: "unplayable",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "replay",
+                label: "Replay",
+                icon: "replay",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "shot_preview",
+                label: "Shot preview",
+                icon: "shot_preview",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
         ],
     },
     GroupDef {
         id: "camera",
         label: "Camera",
         buttons: &[
-            ButtonDef { action: "aim_point", label: "Aim point", icon: "aim_point", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "cam_to_ball", label: "Camera to ball", icon: "cam_to_ball", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "fly_to_aim", label: "Fly to aim point", icon: "fly_to_aim", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "first_person", label: "First person", icon: "first_person", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "camera_address", label: "Address view", icon: "camera_address", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "camera_behind", label: "Behind view", icon: "camera_behind", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "camera_green", label: "Green view", icon: "camera_green", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "camera_overhead", label: "Overhead view", icon: "camera_overhead", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "look_target", label: "Look at target", icon: "look_target", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
+            ButtonDef {
+                action: "aim_point",
+                label: "Aim point",
+                icon: "aim_point",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "cam_to_ball",
+                label: "Camera to ball",
+                icon: "cam_to_ball",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "fly_to_aim",
+                label: "Fly to aim point",
+                icon: "fly_to_aim",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "first_person",
+                label: "First person",
+                icon: "first_person",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "camera_address",
+                label: "Address view",
+                icon: "camera_address",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "camera_behind",
+                label: "Behind view",
+                icon: "camera_behind",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "camera_green",
+                label: "Green view",
+                icon: "camera_green",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "camera_overhead",
+                label: "Overhead view",
+                icon: "camera_overhead",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "look_target",
+                label: "Look at target",
+                icon: "look_target",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
         ],
     },
     GroupDef {
         id: "view",
         label: "View",
         buttons: &[
-            ButtonDef { action: "flyover", label: "Flyover", icon: "flyover", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "heat_map", label: "Heat map", icon: "heat_map", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
-            ButtonDef { action: "green_grid", label: "Green grid", icon: "green_grid", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
-            ButtonDef { action: "rangefinder", label: "Rangefinder", icon: "rangefinder", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "contours", label: "Green contours", icon: "contours", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
-            ButtonDef { action: "trails", label: "Ball trails", icon: "trails", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "weather", label: "Weather", icon: "weather", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "free_camera", label: "Free camera", icon: "free_camera", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
+            ButtonDef {
+                action: "flyover",
+                label: "Flyover",
+                icon: "flyover",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "heat_map",
+                label: "Heat map",
+                icon: "heat_map",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "green_grid",
+                label: "Green grid",
+                icon: "green_grid",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "rangefinder",
+                label: "Rangefinder",
+                icon: "rangefinder",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "contours",
+                label: "Green contours",
+                icon: "contours",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "trails",
+                label: "Ball trails",
+                icon: "trails",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "weather",
+                label: "Weather",
+                icon: "weather",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "free_camera",
+                label: "Free camera",
+                icon: "free_camera",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
         ],
     },
     GroupDef {
         id: "menus",
         label: "Menus",
         buttons: &[
-            ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
-            ButtonDef { action: "hide_ui", label: "Hide UI", icon: "hide_ui", hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
-            ButtonDef { action: "tee_mode", label: "Tee move mode", icon: "tee_mode", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
+            ButtonDef {
+                action: "scorecard",
+                label: "Scorecard",
+                icon: "scorecard",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Wide,
+                templates: &[Template::Minimal],
+            },
+            ButtonDef {
+                action: "hide_ui",
+                label: "Hide UI",
+                icon: "hide_ui",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Wide,
+                templates: &[Template::Minimal],
+            },
+            ButtonDef {
+                action: "tee_mode",
+                label: "Tee move mode",
+                icon: "tee_mode",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
         ],
     },
     GroupDef {
         id: "aim",
         label: "Aim",
         buttons: &[
-            ButtonDef { action: "aim_left", label: "Aim left", icon: "aim_left", hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Putting] },
-            ButtonDef { action: "aim_right", label: "Aim right", icon: "aim_right", hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Putting] },
-            ButtonDef { action: "aim_up", label: "Aim forward", icon: "aim_up", hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Putting] },
-            ButtonDef { action: "aim_down", label: "Aim back", icon: "aim_down", hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Putting] },
-            ButtonDef { action: "aim_reset", label: "Reset aim", icon: "aim_reset", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
+            ButtonDef {
+                action: "aim_left",
+                label: "Aim left",
+                icon: "aim_left",
+                hold_default: HoldDefault::KeepDown,
+                default_size: CardSize::Wide,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "aim_right",
+                label: "Aim right",
+                icon: "aim_right",
+                hold_default: HoldDefault::KeepDown,
+                default_size: CardSize::Wide,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "aim_up",
+                label: "Aim forward",
+                icon: "aim_up",
+                hold_default: HoldDefault::KeepDown,
+                default_size: CardSize::Wide,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "aim_down",
+                label: "Aim back",
+                icon: "aim_down",
+                hold_default: HoldDefault::KeepDown,
+                default_size: CardSize::Wide,
+                templates: &[Template::Putting],
+            },
+            ButtonDef {
+                action: "aim_reset",
+                label: "Reset aim",
+                icon: "aim_reset",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[Template::Putting],
+            },
         ],
     },
     GroupDef {
         id: "other",
         label: "Other",
         buttons: &[
-            ButtonDef { action: "switch_hand", label: "Switch hand", icon: "switch_hand", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "fullscreen", label: "Full screen", icon: "fullscreen", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-            ButtonDef { action: "skip_flyover", label: "Skip flyover", icon: "skip_flyover", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
+            ButtonDef {
+                action: "switch_hand",
+                label: "Switch hand",
+                icon: "switch_hand",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "fullscreen",
+                label: "Full screen",
+                icon: "fullscreen",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
+            ButtonDef {
+                action: "skip_flyover",
+                label: "Skip flyover",
+                icon: "skip_flyover",
+                hold_default: HoldDefault::Off,
+                default_size: CardSize::Small,
+                templates: &[],
+            },
         ],
     },
     GroupDef {
         id: "monitor",
         label: "Launch monitor",
-        buttons: &[
-            ButtonDef { action: "rearm", label: "Re-arm monitor", icon: "rearm", hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-        ],
+        buttons: &[ButtonDef {
+            action: "rearm",
+            label: "Re-arm monitor",
+            icon: "rearm",
+            hold_default: HoldDefault::Off,
+            default_size: CardSize::Small,
+            templates: &[],
+        }],
     },
 ];
 
-
 static KEYS_GS_PRO: &[KeyBinding] = &[
-    KeyBinding { action: "club_up", key: k(KeyTok::I), hold: HoldDefault::Off },
-    KeyBinding { action: "club_down", key: k(KeyTok::K), hold: HoldDefault::Off },
-    KeyBinding { action: "putter", key: k(KeyTok::U), hold: HoldDefault::Off },
-    KeyBinding { action: "mulligan", key: ctrl(KeyTok::M), hold: HoldDefault::Off },
-    KeyBinding { action: "fast_forward", key: k(KeyTok::Space), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "flyover", key: k(KeyTok::O), hold: HoldDefault::Off },
-    KeyBinding { action: "heat_map", key: k(KeyTok::Y), hold: HoldDefault::Off },
-    KeyBinding { action: "green_grid", key: k(KeyTok::G), hold: HoldDefault::Off },
-    KeyBinding { action: "rangefinder", key: k(KeyTok::R), hold: HoldDefault::Off },
-    KeyBinding { action: "scorecard", key: k(KeyTok::T), hold: HoldDefault::Off },
-    KeyBinding { action: "hide_ui", key: k(KeyTok::H), hold: HoldDefault::Off },
-    KeyBinding { action: "aim_left", key: k(KeyTok::Left), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_right", key: k(KeyTok::Right), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_up", key: k(KeyTok::Up), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_down", key: k(KeyTok::Down), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_reset", key: k(KeyTok::A), hold: HoldDefault::Off },
+    KeyBinding {
+        action: "club_up",
+        key: k(KeyTok::I),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "club_down",
+        key: k(KeyTok::K),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "putter",
+        key: k(KeyTok::U),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "mulligan",
+        key: ctrl(KeyTok::M),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fast_forward",
+        key: k(KeyTok::Space),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "flyover",
+        key: k(KeyTok::O),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "heat_map",
+        key: k(KeyTok::Y),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "green_grid",
+        key: k(KeyTok::G),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "rangefinder",
+        key: k(KeyTok::R),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "scorecard",
+        key: k(KeyTok::T),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "hide_ui",
+        key: k(KeyTok::H),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "aim_left",
+        key: k(KeyTok::Left),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_right",
+        key: k(KeyTok::Right),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_up",
+        key: k(KeyTok::Up),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_down",
+        key: k(KeyTok::Down),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_reset",
+        key: k(KeyTok::A),
+        hold: HoldDefault::Off,
+    },
 ];
 
 static KEYS_PUREPLAY: &[KeyBinding] = &[
-    KeyBinding { action: "club_up", key: k(KeyTok::I), hold: HoldDefault::Off },
-    KeyBinding { action: "club_down", key: k(KeyTok::K), hold: HoldDefault::Off },
-    KeyBinding { action: "putter", key: k(KeyTok::U), hold: HoldDefault::Off },
-    KeyBinding { action: "fast_forward", key: k(KeyTok::Space), hold: HoldDefault::Off },
-    KeyBinding { action: "mulligan", key: ctrl(KeyTok::M), hold: HoldDefault::Off },
-    KeyBinding { action: "skip", key: k(KeyTok::F7), hold: HoldDefault::Off },
-    KeyBinding { action: "aim_point", key: k(KeyTok::F3), hold: HoldDefault::Off },
-    KeyBinding { action: "cam_to_ball", key: k(KeyTok::Num6), hold: HoldDefault::Off },
-    KeyBinding { action: "fly_to_aim", key: k(KeyTok::J), hold: HoldDefault::Off },
-    KeyBinding { action: "first_person", key: k(KeyTok::F6), hold: HoldDefault::Off },
-    KeyBinding { action: "flyover", key: k(KeyTok::O), hold: HoldDefault::Off },
-    KeyBinding { action: "heat_map", key: k(KeyTok::Y), hold: HoldDefault::Off },
-    KeyBinding { action: "green_grid", key: k(KeyTok::G), hold: HoldDefault::Off },
-    KeyBinding { action: "contours", key: k(KeyTok::E), hold: HoldDefault::Off },
-    KeyBinding { action: "trails", key: k(KeyTok::F1), hold: HoldDefault::Off },
-    KeyBinding { action: "weather", key: k(KeyTok::L), hold: HoldDefault::Off },
-    KeyBinding { action: "scorecard", key: k(KeyTok::T), hold: HoldDefault::Off },
-    KeyBinding { action: "hide_ui", key: k(KeyTok::H), hold: HoldDefault::Off },
-    KeyBinding { action: "aim_reset", key: k(KeyTok::A), hold: HoldDefault::Off },
-    KeyBinding { action: "switch_hand", key: k(KeyTok::N), hold: HoldDefault::Off },
-    KeyBinding { action: "fullscreen", key: k(KeyTok::F11), hold: HoldDefault::Off },
+    KeyBinding {
+        action: "club_up",
+        key: k(KeyTok::I),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "club_down",
+        key: k(KeyTok::K),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "putter",
+        key: k(KeyTok::U),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fast_forward",
+        key: k(KeyTok::Space),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "mulligan",
+        key: ctrl(KeyTok::M),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "skip",
+        key: k(KeyTok::F7),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "aim_point",
+        key: k(KeyTok::F3),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "cam_to_ball",
+        key: k(KeyTok::Num6),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fly_to_aim",
+        key: k(KeyTok::J),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "first_person",
+        key: k(KeyTok::F6),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "flyover",
+        key: k(KeyTok::O),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "heat_map",
+        key: k(KeyTok::Y),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "green_grid",
+        key: k(KeyTok::G),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "contours",
+        key: k(KeyTok::E),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "trails",
+        key: k(KeyTok::F1),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "weather",
+        key: k(KeyTok::L),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "scorecard",
+        key: k(KeyTok::T),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "hide_ui",
+        key: k(KeyTok::H),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "aim_reset",
+        key: k(KeyTok::A),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "switch_hand",
+        key: k(KeyTok::N),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fullscreen",
+        key: k(KeyTok::F11),
+        hold: HoldDefault::Off,
+    },
 ];
 
 static KEYS_MAXBOGEY: &[KeyBinding] = &[
-    KeyBinding { action: "hit_shot", key: k(KeyTok::Space), hold: HoldDefault::Off },
-    KeyBinding { action: "mulligan", key: k(KeyTok::M), hold: HoldDefault::Off },
-    KeyBinding { action: "unplayable", key: k(KeyTok::U), hold: HoldDefault::Off },
-    KeyBinding { action: "camera_address", key: k(KeyTok::Num1), hold: HoldDefault::Off },
-    KeyBinding { action: "camera_behind", key: k(KeyTok::Num2), hold: HoldDefault::Off },
-    KeyBinding { action: "camera_green", key: k(KeyTok::Num3), hold: HoldDefault::Off },
-    KeyBinding { action: "camera_overhead", key: k(KeyTok::Num4), hold: HoldDefault::Off },
-    KeyBinding { action: "look_target", key: k(KeyTok::T), hold: HoldDefault::Off },
-    KeyBinding { action: "replay", key: k(KeyTok::R), hold: HoldDefault::Off },
-    KeyBinding { action: "aim_left", key: k(KeyTok::Left), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_right", key: k(KeyTok::Right), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "hide_ui", key: k(KeyTok::H), hold: HoldDefault::Off },
-    KeyBinding { action: "fullscreen", key: k(KeyTok::F11), hold: HoldDefault::Off },
-    KeyBinding { action: "rearm", key: k(KeyTok::K), hold: HoldDefault::Off },
+    KeyBinding {
+        action: "hit_shot",
+        key: k(KeyTok::Space),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "mulligan",
+        key: k(KeyTok::M),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "unplayable",
+        key: k(KeyTok::U),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "camera_address",
+        key: k(KeyTok::Num1),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "camera_behind",
+        key: k(KeyTok::Num2),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "camera_green",
+        key: k(KeyTok::Num3),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "camera_overhead",
+        key: k(KeyTok::Num4),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "look_target",
+        key: k(KeyTok::T),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "replay",
+        key: k(KeyTok::R),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "aim_left",
+        key: k(KeyTok::Left),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_right",
+        key: k(KeyTok::Right),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "hide_ui",
+        key: k(KeyTok::H),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fullscreen",
+        key: k(KeyTok::F11),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "rearm",
+        key: k(KeyTok::K),
+        hold: HoldDefault::Off,
+    },
 ];
 
 static KEYS_MUNI_GOLF: &[KeyBinding] = &[
-    KeyBinding { action: "club_up", key: k(KeyTok::I), hold: HoldDefault::Off },
-    KeyBinding { action: "club_down", key: k(KeyTok::K), hold: HoldDefault::Off },
-    KeyBinding { action: "fast_forward", key: k(KeyTok::Space), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "mulligan", key: k(KeyTok::M), hold: HoldDefault::Off },
-    KeyBinding { action: "shot_preview", key: k(KeyTok::P), hold: HoldDefault::Off },
-    KeyBinding { action: "replay", key: k(KeyTok::V), hold: HoldDefault::Off },
-    KeyBinding { action: "heat_map", key: k(KeyTok::G), hold: HoldDefault::Off },
-    KeyBinding { action: "flyover", key: k(KeyTok::H), hold: HoldDefault::Off },
-    KeyBinding { action: "free_camera", key: k(KeyTok::F), hold: HoldDefault::Off },
-    KeyBinding { action: "scorecard", key: k(KeyTok::S), hold: HoldDefault::Off },
-    KeyBinding { action: "tee_mode", key: k(KeyTok::T), hold: HoldDefault::Off },
-    KeyBinding { action: "aim_left", key: k(KeyTok::Left), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_right", key: k(KeyTok::Right), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_up", key: k(KeyTok::Up), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_down", key: k(KeyTok::Down), hold: HoldDefault::KeepDown },
-    KeyBinding { action: "aim_reset", key: k(KeyTok::R), hold: HoldDefault::Off },
-    KeyBinding { action: "skip_flyover", key: k(KeyTok::Enter), hold: HoldDefault::Off },
-    KeyBinding { action: "fullscreen", key: k(KeyTok::F11), hold: HoldDefault::Off },
+    KeyBinding {
+        action: "club_up",
+        key: k(KeyTok::I),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "club_down",
+        key: k(KeyTok::K),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fast_forward",
+        key: k(KeyTok::Space),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "mulligan",
+        key: k(KeyTok::M),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "shot_preview",
+        key: k(KeyTok::P),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "replay",
+        key: k(KeyTok::V),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "heat_map",
+        key: k(KeyTok::G),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "flyover",
+        key: k(KeyTok::H),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "free_camera",
+        key: k(KeyTok::F),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "scorecard",
+        key: k(KeyTok::S),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "tee_mode",
+        key: k(KeyTok::T),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "aim_left",
+        key: k(KeyTok::Left),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_right",
+        key: k(KeyTok::Right),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_up",
+        key: k(KeyTok::Up),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_down",
+        key: k(KeyTok::Down),
+        hold: HoldDefault::KeepDown,
+    },
+    KeyBinding {
+        action: "aim_reset",
+        key: k(KeyTok::R),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "skip_flyover",
+        key: k(KeyTok::Enter),
+        hold: HoldDefault::Off,
+    },
+    KeyBinding {
+        action: "fullscreen",
+        key: k(KeyTok::F11),
+        hold: HoldDefault::Off,
+    },
 ];
 
 // "Control + M: Mulligan", "Spacebar: Fast forward. Holding the spacebar
@@ -503,7 +1070,8 @@ static KEYS_MUNI_GOLF: &[KeyBinding] = &[
 static GS_PRO: SimDef = SimDef {
     id: "gspro",
     label: "GSPro",
-    source_url: "https://gspro.gitbook.io/gspro-knowledge-base/in-game-information/keyboard-shortcuts",
+    source_url:
+        "https://gspro.gitbook.io/gspro-knowledge-base/in-game-information/keyboard-shortcuts",
     source_date: "2026-12-19",
     verified: true,
     auto_repeat: false,
@@ -516,7 +1084,8 @@ static GS_PRO: SimDef = SimDef {
 static PUREPLAY: SimDef = SimDef {
     id: "pureplay",
     label: "Pureplay",
-    source_url: "https://support.pureplaygolf.com/hc/en-us/articles/18272069758351-Keyboard-shortcuts",
+    source_url:
+        "https://support.pureplaygolf.com/hc/en-us/articles/18272069758351-Keyboard-shortcuts",
     source_date: "2026-12-19",
     verified: true,
     auto_repeat: false,
@@ -635,24 +1204,49 @@ mod tests {
         for group in CATALOGUE {
             assert!(!group.buttons.is_empty(), "empty group {}", group.id);
             for button in group.buttons {
-                assert!(ICONS.contains(&button.icon), "icon {} is not built in", button.icon);
+                assert!(
+                    ICONS.contains(&button.icon),
+                    "icon {} is not built in",
+                    button.icon
+                );
                 assert!(button.hold_default.hold_mode().is_valid());
                 assert!(CardSize::ALL.contains(&button.default_size));
                 for t in button.templates {
                     assert!(Template::ALL.contains(t));
                 }
-                assert!(!actions.contains(&button.action), "action {} twice", button.action);
+                assert!(
+                    !actions.contains(&button.action),
+                    "action {} twice",
+                    button.action
+                );
                 actions.push(button.action);
             }
         }
         for def in SIM_DEFS {
             let mut seen: Vec<&str> = Vec::new();
             for binding in def.keys {
-                assert!(actions.contains(&binding.action), "{}: unknown action {}", def.id, binding.action);
-                assert!(!seen.contains(&binding.action), "{}: {} twice", def.id, binding.action);
+                assert!(
+                    actions.contains(&binding.action),
+                    "{}: unknown action {}",
+                    def.id,
+                    binding.action
+                );
+                assert!(
+                    !seen.contains(&binding.action),
+                    "{}: {} twice",
+                    def.id,
+                    binding.action
+                );
                 seen.push(binding.action);
-                let key = binding.key.expect("a key map lists only actions with a key");
-                assert!(key.is_allowed(), "{}: key of {} not allowed", def.id, binding.action);
+                let key = binding
+                    .key
+                    .expect("a key map lists only actions with a key");
+                assert!(
+                    key.is_allowed(),
+                    "{}: key of {} not allowed",
+                    def.id,
+                    binding.action
+                );
                 assert_eq!(KeyCombo::parse(&key.spec()).expect("spec parses"), key);
                 assert!(binding.hold.hold_mode().is_valid());
             }
@@ -686,8 +1280,15 @@ mod tests {
             assert_eq!(shape(def), first, "{}", def.id);
             for template in Template::ALL {
                 assert_eq!(
-                    def.buttons_for(template).iter().map(|(_, b)| b.len()).sum::<usize>(),
-                    SIM_DEFS[0].buttons_for(template).iter().map(|(_, b)| b.len()).sum::<usize>(),
+                    def.buttons_for(template)
+                        .iter()
+                        .map(|(_, b)| b.len())
+                        .sum::<usize>(),
+                    SIM_DEFS[0]
+                        .buttons_for(template)
+                        .iter()
+                        .map(|(_, b)| b.len())
+                        .sum::<usize>(),
                     "{} {template:?}",
                     def.id
                 );
@@ -739,7 +1340,16 @@ mod tests {
             .filter(|b| def.key_for(b.action).is_some() && def.hold_for(b) == HoldDefault::KeepDown)
             .map(|b| b.action)
             .collect();
-        assert_eq!(held, ["fast_forward", "aim_left", "aim_right", "aim_up", "aim_down"]);
+        assert_eq!(
+            held,
+            [
+                "fast_forward",
+                "aim_left",
+                "aim_right",
+                "aim_up",
+                "aim_down"
+            ]
+        );
         // Pureplay taps fast forward (its article says nothing of a hold).
         let pp = pureplay();
         let ff = pp.buttons().find(|b| b.action == "fast_forward").unwrap();
@@ -752,7 +1362,12 @@ mod tests {
     fn templates_select_sensible_subsets() {
         let def = gspro();
         let all = def.buttons().count();
-        let count = |t: Template| def.buttons_for(t).iter().map(|(_, b)| b.len()).sum::<usize>();
+        let count = |t: Template| {
+            def.buttons_for(t)
+                .iter()
+                .map(|(_, b)| b.len())
+                .sum::<usize>()
+        };
         assert_eq!(count(Template::General), all);
         assert!(count(Template::Putting) < all && count(Template::Putting) > 0);
         assert!(count(Template::Minimal) < all && count(Template::Minimal) > 0);
@@ -851,11 +1466,20 @@ mod tests {
                     button.action
                 );
                 if let Some((_, _, _, hold)) = before {
-                    assert_eq!(format!("{:?}", def.hold_for(button)), *hold, "{} {} hold", def.id, button.action);
+                    assert_eq!(
+                        format!("{:?}", def.hold_for(button)),
+                        *hold,
+                        "{} {} hold",
+                        def.id,
+                        button.action
+                    );
                 }
             }
             // No stray binding for an action that has none.
-            let bound = BINDINGS_BEFORE.iter().filter(|(sim, ..)| *sim == def.id).count();
+            let bound = BINDINGS_BEFORE
+                .iter()
+                .filter(|(sim, ..)| *sim == def.id)
+                .count();
             assert_eq!(def.keys.len(), bound, "{}", def.id);
         }
     }

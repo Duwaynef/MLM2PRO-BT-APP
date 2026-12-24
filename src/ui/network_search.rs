@@ -46,7 +46,9 @@ pub fn panel(ctx: &SharedContext, state: &UiState, ui: &mut egui::Ui) {
         let text = format!("{} — {}", row.display, row.label);
         if ui
             .add(egui::Button::new(egui::RichText::new(text.clone())).truncate())
-            .on_hover_text("Connect on the connection the search kept and store it as the fixed address")
+            .on_hover_text(
+                "Connect on the connection the search kept and store it as the fixed address",
+            )
             .clicked()
         {
             ctx.send(BackendCommand::SearchNetworkChoose {

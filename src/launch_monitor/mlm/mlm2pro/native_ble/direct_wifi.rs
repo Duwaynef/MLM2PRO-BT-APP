@@ -91,8 +91,7 @@ fn find_slice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() || from >= haystack.len() {
         return None;
     }
-    (from..=haystack.len() - needle.len())
-        .find(|&i| &haystack[i..i + needle.len()] == needle)
+    (from..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
 }
 
 /// Escape `text` for use as XML character data in a `netsh wlan` profile.
@@ -185,10 +184,8 @@ static TEMP_PROFILE_SEQ: AtomicUsize = AtomicUsize::new(0);
 impl TempWlanProfile {
     pub(crate) fn create(ssid: &str, phrase: &str) -> std::io::Result<Self> {
         let seq = TEMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "mlm2pro-hotspot-{}-{seq}.xml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("mlm2pro-hotspot-{}-{seq}.xml", std::process::id()));
         // Owned before it is written, so a half-written file is deleted too.
         let profile = Self(path);
         std::fs::write(&profile.0, build_wlan_profile_xml(ssid, phrase))?;
@@ -262,7 +259,9 @@ pub(crate) fn parse_netsh_interfaces(output: &str) -> Vec<WifiAdapter> {
             continue;
         };
         let find = |matches: &dyn Fn(&str) -> bool| {
-            let field = fields.iter().find(|(key, value)| matches(key) && !value.is_empty());
+            let field = fields
+                .iter()
+                .find(|(key, value)| matches(key) && !value.is_empty());
             field.map(|(_, value)| value.to_string())
         };
         let ssid = find(&|key| key == "SSID");
@@ -273,7 +272,10 @@ pub(crate) fn parse_netsh_interfaces(output: &str) -> Vec<WifiAdapter> {
         });
         adapters.push(WifiAdapter {
             // netsh writes the OEM code page: a name it garbled is no use.
-            name: Some(name.1).filter(|n| !n.contains('\u{fffd}')).unwrap_or_default().to_string(),
+            name: Some(name.1)
+                .filter(|n| !n.contains('\u{fffd}'))
+                .unwrap_or_default()
+                .to_string(),
             connection: ssid.as_ref().and(profile.or_else(|| ssid.clone())),
             ssid,
         });
@@ -370,7 +372,10 @@ pub(crate) fn parse_airport_device(output: &str) -> Option<String> {
             _ => {}
         }
     }
-    port.as_deref().is_some_and(is_wifi).then_some(device).flatten()
+    port.as_deref()
+        .is_some_and(is_wifi)
+        .then_some(device)
+        .flatten()
 }
 
 /// What [`join_hotspot`] changed on this computer.
@@ -580,7 +585,16 @@ async fn list_adapters() -> Vec<WifiAdapter> {
     let Ok(devices) = run("nmcli", &["-t", "-f", fields, "dev", "status"]).await else {
         return Vec::new();
     };
-    let list = ["-t", "-f", "ACTIVE,SSID,DEVICE", "dev", "wifi", "list", "--rescan", "no"];
+    let list = [
+        "-t",
+        "-f",
+        "ACTIVE,SSID,DEVICE",
+        "dev",
+        "wifi",
+        "list",
+        "--rescan",
+        "no",
+    ];
     let networks = run("nmcli", &list).await.unwrap_or_default();
     parse_nmcli_adapters(&devices, &networks)
 }
@@ -614,7 +628,14 @@ async fn join_platform(ssid: &str, phrase: &str, adapter: &str) -> Result<(), Ru
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let mut args = vec!["--wait", NMCLI_JOIN_WAIT_SECS, "dev", "wifi", "connect", ssid];
+    let mut args = vec![
+        "--wait",
+        NMCLI_JOIN_WAIT_SECS,
+        "dev",
+        "wifi",
+        "connect",
+        ssid,
+    ];
     if !phrase.is_empty() {
         args.extend(["password", phrase]);
     }
@@ -932,7 +953,10 @@ mod tests {
             Some("192.168.35.77")
         );
         // A nearby network must not match, nor may a longer octet.
-        assert_eq!(find_direct_ap_address("inet 192.168.0.14 netmask ffffff00"), None);
+        assert_eq!(
+            find_direct_ap_address("inet 192.168.0.14 netmask ffffff00"),
+            None
+        );
         assert_eq!(find_direct_ap_address("inet 192.168.350.14"), None);
         assert_eq!(find_direct_ap_address(""), None);
         assert_eq!(
@@ -957,10 +981,15 @@ mod tests {
             xml.contains("<keyMaterial>p&amp;ss&lt;&quot;w&apos;ord</keyMaterial>"),
             "{xml}"
         );
-        assert!(xml.contains("<authentication>WPA2PSK</authentication>"), "{xml}");
+        assert!(
+            xml.contains("<authentication>WPA2PSK</authentication>"),
+            "{xml}"
+        );
         assert!(xml.contains("<encryption>AES</encryption>"), "{xml}");
         assert!(
-            xml.contains("<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"),
+            xml.contains(
+                "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+            ),
             "{xml}"
         );
 
@@ -977,15 +1006,24 @@ mod tests {
             "<sharedKey>",
         ];
         let at: Vec<_> = order.iter().map(|tag| xml.find(tag)).collect();
-        assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{at:?} {xml}");
+        assert!(
+            at.iter().all(Option::is_some) && at.is_sorted(),
+            "{at:?} {xml}"
+        );
         assert_eq!(xml.matches("Rapsod&lt;o").count(), 2, "{xml}");
         assert!(xml.contains("<keyType>passPhrase</keyType>"), "{xml}");
         let raw_hex = build_wlan_profile_xml("AP", &"0aF9".repeat(16));
-        assert!(raw_hex.contains("<keyType>networkKey</keyType>"), "{raw_hex}");
+        assert!(
+            raw_hex.contains("<keyType>networkKey</keyType>"),
+            "{raw_hex}"
+        );
 
         // An open hotspot carries no key material at all.
         let open = build_wlan_profile_xml("OpenAP", "");
-        assert!(open.contains("<authentication>open</authentication>"), "{open}");
+        assert!(
+            open.contains("<authentication>open</authentication>"),
+            "{open}"
+        );
         assert!(!open.contains("keyMaterial"), "{open}");
     }
 
@@ -1004,10 +1042,7 @@ mod tests {
             assert!(profile.arg().starts_with("filename="));
             profile.0.clone()
         };
-        assert!(
-            !path.exists(),
-            "the temp XML must not outlive its use"
-        );
+        assert!(!path.exists(), "the temp XML must not outlive its use");
     }
 
     fn adapter(name: &str, ssid: Option<&str>, connection: Option<&str>) -> WifiAdapter {
@@ -1072,8 +1107,14 @@ mod tests {
 
     #[test]
     fn a_spare_adapter_is_preferred_over_the_one_in_use() {
-        let (busy, spare) = (adapter("a", Some("Home"), Some("u")), adapter("b", None, None));
-        assert_eq!(by_preference(vec![busy.clone(), spare.clone()]), [spare, busy]);
+        let (busy, spare) = (
+            adapter("a", Some("Home"), Some("u")),
+            adapter("b", None, None),
+        );
+        assert_eq!(
+            by_preference(vec![busy.clone(), spare.clone()]),
+            [spare, busy]
+        );
         assert_eq!(by_preference(vec![]), [WifiAdapter::default()]);
     }
 
@@ -1112,7 +1153,10 @@ mod tests {
             parse_airport_device("Hardware Port: AirPort\nDevice: en3\n").as_deref(),
             Some("en3")
         );
-        assert_eq!(parse_airport_device("Hardware Port: Thunderbolt\nDevice: en4\n"), None);
+        assert_eq!(
+            parse_airport_device("Hardware Port: Thunderbolt\nDevice: en4\n"),
+            None
+        );
         assert_eq!(parse_airport_device(""), None);
     }
 

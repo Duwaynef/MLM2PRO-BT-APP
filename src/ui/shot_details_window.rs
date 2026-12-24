@@ -21,11 +21,9 @@
 //! the colours and the geometry are the overlay system's, not a second
 //! copy of them.
 
-use crate::impact_overlay::{
-    self, BallDot, ClubPose, ImpactOverlay, OverlayFrame, Toggles,
-};
+use crate::impact_overlay::{self, BallDot, ClubPose, ImpactOverlay, OverlayFrame, Toggles};
 use crate::launch_monitor::mlm2pro::riff::IMPACT_VIDEO_FPS;
-use crate::measurement::{M_TO_YD, MS_TO_MPH};
+use crate::measurement::{MS_TO_MPH, M_TO_YD};
 use crate::settings::PreloadMode;
 use crate::shot_details::ShotDetails;
 use crate::shot_store::StoredShot;
@@ -281,9 +279,7 @@ impl ShotDetailsWindow {
             let max = total.saturating_sub(1);
             self.frame = self.frame.min(max);
             let slider = ui
-                .add(
-                    egui::Slider::new(&mut self.frame, 0..=max.max(1)).max_decimals(0),
-                )
+                .add(egui::Slider::new(&mut self.frame, 0..=max.max(1)).max_decimals(0))
                 .on_hover_text("Step through the Impact Vision burst");
             // The marker: a tick under the track at the impact frame's spot.
             if let Some(gs) = details
@@ -299,10 +295,7 @@ impl ShotDetailsWindow {
                 let t = gs / (max.max(1) as f32);
                 let x = r.min.x + 8.0 + (t * span).min(span);
                 ui.painter().line_segment(
-                    [
-                        egui::pos2(x, r.max.y - 7.0),
-                        egui::pos2(x, r.max.y - 1.0),
-                    ],
+                    [egui::pos2(x, r.max.y - 7.0), egui::pos2(x, r.max.y - 1.0)],
                     egui::Stroke::new(2.0_f32, palette.accent),
                 );
             }
@@ -315,10 +308,8 @@ impl ShotDetailsWindow {
                 .map(|i| i.fps as f64)
                 .or(shot.angle2_clip_fps.map(|f| f as f64))
                 .unwrap_or(IMPACT_VIDEO_FPS as f64);
-            let secs = crate::launch_monitor::mlm2pro::riff::impact_vision_secs(
-                gs as f64,
-                clip_fps,
-            );
+            let secs =
+                crate::launch_monitor::mlm2pro::riff::impact_vision_secs(gs as f64, clip_fps);
             ui.label(
                 egui::RichText::new(format!(
                     "Impact at frame {gs:.2} of the burst — {secs:.2} s into the clip"
@@ -327,7 +318,6 @@ impl ShotDetailsWindow {
             );
         }
     }
-
 }
 
 /// Uploads and paints the frame at `frame_index` into `rect`; the
@@ -351,8 +341,7 @@ fn draw_picture(
     let [w, h] = tex.size();
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
     let fit = video_tiles::fit_aspect_inside(rect, w as f32 / h.max(1) as f32);
-    ui.painter()
-        .image(tex.id(), fit, uv, theme::image_tint());
+    ui.painter().image(tex.id(), fit, uv, theme::image_tint());
     Some(fit)
 }
 
@@ -368,10 +357,7 @@ fn overlay_from(details: &ShotDetails) -> Option<ImpactOverlay> {
     let mut by_frame: BTreeMap<u32, OverlayFrame> = BTreeMap::new();
     for d in &quality.gs_detections {
         let [u, v] = impact_overlay::logical_to_video(d.x as f64, d.y as f64);
-        by_frame
-            .entry(d.frame)
-            .or_default()
-            .ball = Some(BallDot { u, v, r: d.r });
+        by_frame.entry(d.frame).or_default().ball = Some(BallDot { u, v, r: d.r });
     }
     for d in &quality.club_detections {
         let pose = ClubPose {
@@ -385,10 +371,7 @@ fn overlay_from(details: &ShotDetails) -> Option<ImpactOverlay> {
         if pose.head.is_none() && pose.toe.is_none() && pose.joint.is_none() {
             continue;
         }
-        by_frame
-            .entry(d.frame)
-            .or_default()
-            .club = Some(pose);
+        by_frame.entry(d.frame).or_default().club = Some(pose);
     }
     // The map's key is the frame; the value's own field starts at zero and
     // must carry it — draw_tile filters its trail by it.
@@ -435,7 +418,9 @@ fn yards(v: Option<f32>) -> String {
 }
 
 fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
-    let grid = egui::Grid::new("details_ball").num_columns(2).spacing([16.0, 4.0]);
+    let grid = egui::Grid::new("details_ball")
+        .num_columns(2)
+        .spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let b = details.ball.as_ref();
         // The vector's length is the ball speed (the struct's own note).
@@ -446,7 +431,10 @@ fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
         row(
             ui,
             "Ball speed",
-            speed.map_or_else(|| "—".into(), |v| format!("{:.1} mph", v as f64 * MS_TO_MPH)),
+            speed.map_or_else(
+                || "—".into(),
+                |v| format!("{:.1} mph", v as f64 * MS_TO_MPH),
+            ),
         );
         row(ui, "Lateral (x)", mph(b.and_then(|b| b.vx)));
         row(ui, "Vertical (y)", mph(b.and_then(|b| b.vy)));
@@ -460,14 +448,15 @@ fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
                 None => "—".into(),
             },
         );
-        row(ui, "Distance to ball", yards(b.and_then(|b| b.golf_init_dist)));
+        row(
+            ui,
+            "Distance to ball",
+            yards(b.and_then(|b| b.golf_init_dist)),
+        );
         row(
             ui,
             "Ball at address",
-            match (
-                b.and_then(|b| b.init_ball_x),
-                b.and_then(|b| b.init_ball_y),
-            ) {
+            match (b.and_then(|b| b.init_ball_x), b.and_then(|b| b.init_ball_y)) {
                 (Some(x), Some(y)) => format!("{x:.0}, {y:.0} px"),
                 _ => "—".into(),
             },
@@ -476,7 +465,11 @@ fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
             ui,
             "Landing point",
             match b.and_then(|b| b.roll_start_xz_end_xz) {
-                Some(r) => format!("{:.2}, {:.2} yd", r[0] as f64 * M_TO_YD, r[1] as f64 * M_TO_YD),
+                Some(r) => format!(
+                    "{:.2}, {:.2} yd",
+                    r[0] as f64 * M_TO_YD,
+                    r[1] as f64 * M_TO_YD
+                ),
                 None => "—".into(),
             },
         );
@@ -484,23 +477,28 @@ fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
             ui,
             "Roll end",
             match b.and_then(|b| b.roll_start_xz_end_xz) {
-                Some(r) => format!("{:.2}, {:.2} yd", r[2] as f64 * M_TO_YD, r[3] as f64 * M_TO_YD),
+                Some(r) => format!(
+                    "{:.2}, {:.2} yd",
+                    r[2] as f64 * M_TO_YD,
+                    r[3] as f64 * M_TO_YD
+                ),
                 None => "—".into(),
             },
         );
         row(
             ui,
             "Launch direction offset",
-            opt_f32(
-                b.and_then(|b| b.zero_launch_direction_angle),
-                |v| format!("{v:.1}°"),
-            ),
+            opt_f32(b.and_then(|b| b.zero_launch_direction_angle), |v| {
+                format!("{v:.1}°")
+            }),
         );
     });
 }
 
 fn club_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
-    let grid = egui::Grid::new("details_club").num_columns(2).spacing([16.0, 4.0]);
+    let grid = egui::Grid::new("details_club")
+        .num_columns(2)
+        .spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let dets: &[crate::shot_details::DetailsClubDetection] = details
             .quality
@@ -516,11 +514,7 @@ fn club_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
         if n > 0 {
             let first = dets.first().unwrap().frame;
             let last = dets.last().unwrap().frame;
-            row(
-                ui,
-                "Frames covered",
-                format!("{first}–{last} of the burst"),
-            );
+            row(ui, "Frames covered", format!("{first}–{last} of the burst"));
             let head = dets.iter().filter(|d| d.head_x.is_some()).count();
             let toe = dets.iter().filter(|d| d.toe_x.is_some()).count();
             let joint = dets.iter().filter(|d| d.joint_x.is_some()).count();
@@ -534,26 +528,25 @@ fn club_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
 }
 
 fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32>) {
-    let grid = egui::Grid::new("details_timing").num_columns(2).spacing([16.0, 4.0]);
+    let grid = egui::Grid::new("details_timing")
+        .num_columns(2)
+        .spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let t = details.timing.as_ref();
         row(
             ui,
             "Impact frame (unit)",
-            opt_f32(
-                t.and_then(|t| t.gs_impact_frame),
-                |v| {
-                    // What the number is: a frame of the burst the clip
-                    // plays, on the camera's own rate — not a rate of the
-                    // clip, which the row below turns into seconds.
-                    let n = t
-                        .map(|t| t.gs_frame_ts_us.len())
-                        .filter(|n| *n > 0)
-                        .unwrap_or(30);
-                    let fps = t.and_then(|t| t.gs_fps).unwrap_or(240.0);
-                    format!("frame {v:.2} of {n} ({fps:.0} fps camera)")
-                },
-            ),
+            opt_f32(t.and_then(|t| t.gs_impact_frame), |v| {
+                // What the number is: a frame of the burst the clip
+                // plays, on the camera's own rate — not a rate of the
+                // clip, which the row below turns into seconds.
+                let n = t
+                    .map(|t| t.gs_frame_ts_us.len())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(30);
+                let fps = t.and_then(|t| t.gs_fps).unwrap_or(240.0);
+                format!("frame {v:.2} of {n} ({fps:.0} fps camera)")
+            }),
         );
         row(
             ui,
@@ -563,7 +556,9 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32
                 |v| {
                     // The clip's stored rate, the generation rate standing in
                     // while nothing is known — the one helper.
-                    let fps = clip_fps.map(|f| f as f64).unwrap_or(IMPACT_VIDEO_FPS as f64);
+                    let fps = clip_fps
+                        .map(|f| f as f64)
+                        .unwrap_or(IMPACT_VIDEO_FPS as f64);
                     format!(
                         "{:.2} s into the clip",
                         crate::launch_monitor::mlm2pro::riff::impact_vision_secs(v as f64, fps)
@@ -589,7 +584,12 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32
                 "—".into()
             } else {
                 let ms = |us: i32| format!("{:.2} ms", us as f64 / 1000.0);
-                format!("{} frames, {} – {}", ts.len(), ms(ts[0]), ms(*ts.last().unwrap()))
+                format!(
+                    "{} frames, {} – {}",
+                    ts.len(),
+                    ms(ts[0]),
+                    ms(*ts.last().unwrap())
+                )
             },
         );
         row(
@@ -618,7 +618,10 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32
         );
         if let Some(p) = t.and_then(|t| t.pipeline.as_ref()) {
             let ms = |v: Option<i64>| {
-                v.map_or_else(|| "—".to_string(), |v| format!("{:+.2} ms", v as f64 / 1000.0))
+                v.map_or_else(
+                    || "—".to_string(),
+                    |v| format!("{:+.2} ms", v as f64 / 1000.0),
+                )
             };
             row(ui, "GS camera start", ms(p.start_gs_cam));
             row(ui, "Capture began", ms(p.before_capture));
@@ -635,19 +638,24 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32
 }
 
 fn quality_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
-    let grid = egui::Grid::new("details_quality").num_columns(2).spacing([16.0, 4.0]);
+    let grid = egui::Grid::new("details_quality")
+        .num_columns(2)
+        .spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let q = details.quality.as_ref();
         row(
             ui,
             "Ball detections",
-            q.map_or_else(|| "—".into(), |q| {
-                if q.gs_detections.is_empty() {
-                    "—".into()
-                } else {
-                    q.gs_detections.len().to_string()
-                }
-            }),
+            q.map_or_else(
+                || "—".into(),
+                |q| {
+                    if q.gs_detections.is_empty() {
+                        "—".into()
+                    } else {
+                        q.gs_detections.len().to_string()
+                    }
+                },
+            ),
         );
         let e = q.and_then(|q| q.exposure.as_ref());
         row(
@@ -664,10 +672,7 @@ fn quality_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u
         row(
             ui,
             "RS exposure / gain",
-            match (
-                e.and_then(|e| e.rs_exposure_s),
-                e.and_then(|e| e.rs_gain),
-            ) {
+            match (e.and_then(|e| e.rs_exposure_s), e.and_then(|e| e.rs_gain)) {
                 (Some(x), Some(g)) => format!("{:.1} ms / {g:.1}", x * 1000.0),
                 _ => "—".into(),
             },
@@ -675,12 +680,16 @@ fn quality_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u
         row(
             ui,
             "Club observations",
-            opt_f32(q.and_then(|q| q.club_data_num_gs_obs), |v| format!("{v:.0}")),
+            opt_f32(q.and_then(|q| q.club_data_num_gs_obs), |v| {
+                format!("{v:.0}")
+            }),
         );
         row(
             ui,
             "Club fit error",
-            opt_f32(q.and_then(|q| q.club_data_proj_error), |v| format!("{v:.3}")),
+            opt_f32(q.and_then(|q| q.club_data_proj_error), |v| {
+                format!("{v:.3}")
+            }),
         );
         let temp = |v: Option<f32>| opt_f32(v, |v| format!("{v:.1} °C"));
         row(ui, "Battery temp", temp(q.and_then(|q| q.battery_temp_c)));
@@ -703,8 +712,18 @@ mod tests {
         let d = ShotDetails {
             quality: Some(DetailsQuality {
                 gs_detections: vec![
-                    DetailsBallDetection { frame: 3, x: 300.0, y: 240.0, r: 6.0 },
-                    DetailsBallDetection { frame: 9, x: 320.0, y: 250.0, r: 5.0 },
+                    DetailsBallDetection {
+                        frame: 3,
+                        x: 300.0,
+                        y: 240.0,
+                        r: 6.0,
+                    },
+                    DetailsBallDetection {
+                        frame: 9,
+                        x: 320.0,
+                        y: 250.0,
+                        r: 5.0,
+                    },
                 ],
                 club_detections: vec![DetailsClubDetection {
                     frame: 4,

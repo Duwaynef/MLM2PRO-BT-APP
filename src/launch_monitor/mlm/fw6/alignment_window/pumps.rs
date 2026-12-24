@@ -127,7 +127,11 @@ pub(crate) fn stream_dims(
     reduce: bool,
 ) -> (u32, u32, u32) {
     let (sent_w, sent_h, sent_fps) = match camera_id {
-        CAMERA_GS => (GS_SENSOR_W as u32, GS_SENSOR_H as u32, info.map_or(0, |i| i.fps)),
+        CAMERA_GS => (
+            GS_SENSOR_W as u32,
+            GS_SENSOR_H as u32,
+            info.map_or(0, |i| i.fps),
+        ),
         _ => match info {
             Some(i) if i.width > 0 && i.height > 0 => (i.width, i.height, i.fps),
             _ => (768, 720, 0),
@@ -141,7 +145,11 @@ pub(crate) fn stream_dims(
         20
     };
     if !reduce {
-        return (even(sent_w as f32).max(16), even(sent_h as f32).max(16), fps);
+        return (
+            even(sent_w as f32).max(16),
+            even(sent_h as f32).max(16),
+            fps,
+        );
     }
     let aspect = sent_w as f32 / sent_h as f32;
     let (w, h) = if 640.0 / 360.0 > aspect {
@@ -591,7 +599,10 @@ mod tests {
             height: 721,
             ..rs.clone()
         };
-        assert_eq!(stream_dims(CAMERA_RS, Some(&odd_dims), false), (768, 720, 30));
+        assert_eq!(
+            stream_dims(CAMERA_RS, Some(&odd_dims), false),
+            (768, 720, 30)
+        );
     }
 
     #[test]

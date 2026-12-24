@@ -88,14 +88,15 @@ pub fn draw(painter: &egui::Painter, ctx: &egui::Context, area: egui::Rect, line
     let galleys: Vec<std::sync::Arc<egui::Galley>> = lines
         .iter()
         .map(|l| {
-            let color = if l.warning { palette.warning } else { palette.text };
+            let color = if l.warning {
+                palette.warning
+            } else {
+                palette.text
+            };
             painter.layout_no_wrap(l.text.clone(), font.clone(), color)
         })
         .collect();
-    let text_w = galleys
-        .iter()
-        .map(|g| g.size().x)
-        .fold(0.0_f32, f32::max);
+    let text_w = galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
     let text_h: f32 = galleys.iter().map(|g| g.size().y).sum::<f32>()
         + LINE_GAP * lines.len().saturating_sub(1) as f32;
     // The card's own stripe width, as in `last_shot_window::cards`.
@@ -183,7 +184,11 @@ mod tests {
     fn any_other_estimation_type_reads_as_estimated() {
         for est in [1, 3, 5, 8] {
             let lines = lines(&record(Some(est), None), None);
-            assert_eq!(lines, vec![BadgeLine::new("Club data: estimated")], "est {est}");
+            assert_eq!(
+                lines,
+                vec![BadgeLine::new("Club data: estimated")],
+                "est {est}"
+            );
         }
     }
 
@@ -191,10 +196,7 @@ mod tests {
     fn the_zip_flags_only_warn_when_they_say_so() {
         let clean = lines(&record(None, None), Some(&overlay(Some(false), Some(true))));
         assert!(clean.is_empty());
-        let flagged = lines(
-            &record(None, None),
-            Some(&overlay(Some(true), Some(false))),
-        );
+        let flagged = lines(&record(None, None), Some(&overlay(Some(true), Some(false))));
         assert_eq!(
             flagged,
             vec![

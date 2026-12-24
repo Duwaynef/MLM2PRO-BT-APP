@@ -2,7 +2,7 @@
 //! launch monitor drivers add to it.
 
 use crate::settings::{
-    setting_label, settings_document, write_path, ReplayLayout, SettingsJsonCache, AppSettings,
+    setting_label, settings_document, write_path, AppSettings, ReplayLayout, SettingsJsonCache,
 };
 use crate::state::SharedContext;
 use crate::ui::replay_player::ReplayAngle;
@@ -77,12 +77,8 @@ pub fn columns<P, R>(
     let y0 = ui.cursor().min.y;
     let bottom = ui.max_rect().max.y;
     let item_x = ui.spacing().item_spacing.x;
-    let layout = |x: f32| {
-        egui::Rect::from_min_max(
-            egui::pos2(x, y0),
-            egui::pos2(x + col_w, bottom),
-        )
-    };
+    let layout =
+        |x: f32| egui::Rect::from_min_max(egui::pos2(x, y0), egui::pos2(x + col_w, bottom));
     let mut left_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(layout(ui.cursor().min.x))
@@ -278,8 +274,10 @@ pub fn u64_drag(
     if !suffix.is_empty() {
         drag = drag.suffix(suffix);
     }
-    let response = ui
-        .add_sized(egui::vec2(NUMBER_WIDTH, ROW_HEIGHT), drag.update_while_editing(false));
+    let response = ui.add_sized(
+        egui::vec2(NUMBER_WIDTH, ROW_HEIGHT),
+        drag.update_while_editing(false),
+    );
     if response.changed() {
         *dirty = true;
     }
@@ -328,7 +326,10 @@ pub fn i32_drag(
         drag = drag.suffix(suffix);
     }
     if ui
-        .add_sized(egui::vec2(NUMBER_WIDTH, ROW_HEIGHT), drag.update_while_editing(false))
+        .add_sized(
+            egui::vec2(NUMBER_WIDTH, ROW_HEIGHT),
+            drag.update_while_editing(false),
+        )
         .changed()
     {
         *dirty = true;
@@ -362,11 +363,7 @@ impl UndoRecord {
 
 /// Record what `before` and `after` changed, replacing the Undo bar's record.
 /// Nothing is recorded when no covered path changed.
-pub fn record_undo(
-    undo: &mut Option<UndoRecord>,
-    before: &AppSettings,
-    after: &AppSettings,
-) {
+pub fn record_undo(undo: &mut Option<UndoRecord>, before: &AppSettings, after: &AppSettings) {
     let entries = crate::settings::undo_diff(&settings_document(before), &settings_document(after));
     if entries.is_empty() {
         return;
@@ -529,8 +526,13 @@ impl TextEdits {
     /// touching the settings.
     pub fn fill(&mut self, id: &str, text: &str) {
         let id = Self::id(id);
-        self.edits
-            .insert(id, Edit { text: text.to_string(), focused: false });
+        self.edits.insert(
+            id,
+            Edit {
+                text: text.to_string(),
+                focused: false,
+            },
+        );
     }
 
     /// Forget what is being edited in one field, after it was saved or sent.
@@ -589,10 +591,8 @@ impl TextEdits {
     pub fn prune_undrawn_except(&mut self, kept: impl Fn(TextSection) -> bool) {
         self.fields
             .retain(|id, field| self.drawn.contains(id) || kept(field.section));
-        self.edits
-            .retain(|id, _| self.fields.contains_key(id));
-        self.saved
-            .retain(|id, _| self.fields.contains_key(id));
+        self.edits.retain(|id, _| self.fields.contains_key(id));
+        self.saved.retain(|id, _| self.fields.contains_key(id));
     }
 
     /// Forget the fields and the texts of the sections matching `gone`, as
@@ -724,71 +724,80 @@ impl TextEdits {
             egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-            if let Some(trailing) = &mut trailing {
-                trailing(ui);
-            }
-            if enabled && browse && ui
-                .button("Browse...")
-                .on_hover_text("Choose the program on this computer")
-                .clicked()
-            {
-                browse_clicked = true;
-            }
-            if unsaved {
-                if ui.button("Cancel").clicked() {
-                    pressed = Some(false);
+                if let Some(trailing) = &mut trailing {
+                    trailing(ui);
                 }
-                let save = ui.add_enabled(problem.is_none(), egui::Button::new("Save"));
-                let save = if let Some(problem) = problem {
-                    save.on_hover_text(problem)
-                } else {
-                    save
-                };
-                if save.clicked() {
-                    pressed = Some(true);
+                if enabled
+                    && browse
+                    && ui
+                        .button("Browse...")
+                        .on_hover_text("Choose the program on this computer")
+                        .clicked()
+                {
+                    browse_clicked = true;
                 }
-            }
-            // The explicit id keeps the field's focus when the Save and
-            // Cancel buttons appear and shift it.
-            let response = ui.add_enabled(
-                enabled,
-                theme::text_input(&mut shown)
-                    .password(password)
-                    .desired_width(f32::INFINITY)
-                    .id(id),
-            );
-            let response = match hover {
-                Some(hover) => response.on_hover_text(hover),
-                None => response,
-            };
-            if enabled && response.changed() {
-                self.edits.insert(id, Edit { text: shown.clone(), focused: false });
-            }
-            // Enter saves, but never an unusable value; Esc cancels. Losing
-            // focus keeps the text and the buttons.
-            if enabled {
-                let text = self.edits.get(&id).map(|edit| edit.text.clone());
-                if let Some(text) = text {
-                    if text == live {
-                        // Typed back to the stored value: nothing is unsaved.
-                        self.edits.remove(&id);
-                    } else if problem.is_none()
-                        && response.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
+                if unsaved {
+                    if ui.button("Cancel").clicked() {
+                        pressed = Some(false);
+                    }
+                    let save = ui.add_enabled(problem.is_none(), egui::Button::new("Save"));
+                    let save = if let Some(problem) = problem {
+                        save.on_hover_text(problem)
+                    } else {
+                        save
+                    };
+                    if save.clicked() {
                         pressed = Some(true);
                     }
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    && self.edits.get(&id).is_some_and(|edit| edit.focused)
-                {
-                    pressed = Some(false);
+                // The explicit id keeps the field's focus when the Save and
+                // Cancel buttons appear and shift it.
+                let response = ui.add_enabled(
+                    enabled,
+                    theme::text_input(&mut shown)
+                        .password(password)
+                        .desired_width(f32::INFINITY)
+                        .id(id),
+                );
+                let response = match hover {
+                    Some(hover) => response.on_hover_text(hover),
+                    None => response,
+                };
+                if enabled && response.changed() {
+                    self.edits.insert(
+                        id,
+                        Edit {
+                            text: shown.clone(),
+                            focused: false,
+                        },
+                    );
                 }
-                if let Some(edit) = self.edits.get_mut(&id) {
-                    edit.focused = response.has_focus();
+                // Enter saves, but never an unusable value; Esc cancels. Losing
+                // focus keeps the text and the buttons.
+                if enabled {
+                    let text = self.edits.get(&id).map(|edit| edit.text.clone());
+                    if let Some(text) = text {
+                        if text == live {
+                            // Typed back to the stored value: nothing is unsaved.
+                            self.edits.remove(&id);
+                        } else if problem.is_none()
+                            && response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            pressed = Some(true);
+                        }
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        && self.edits.get(&id).is_some_and(|edit| edit.focused)
+                    {
+                        pressed = Some(false);
+                    }
+                    if let Some(edit) = self.edits.get_mut(&id) {
+                        edit.focused = response.has_focus();
+                    }
                 }
-            }
-            });
+            },
+        );
         // The reason and the weak "Saved" on their own line below: a long
         // reason must not squeeze the box at the smallest window. Only the
         // box with the unusable text shows the reason.
@@ -830,12 +839,7 @@ impl TextEdits {
     /// the draft, and mark it dirty. The page's own commit saves them, so a
     /// group is saved in one go. A value that cannot be saved stays unsaved,
     /// like the field's disabled Save button.
-    fn save_group(
-        &mut self,
-        draft: &mut AppSettings,
-        dirty: &mut bool,
-        members: &[egui::Id],
-    ) {
+    fn save_group(&mut self, draft: &mut AppSettings, dirty: &mut bool, members: &[egui::Id]) {
         let draft_json = settings_document(draft);
         let members: Vec<(egui::Id, &'static str, String)> = members
             .iter()
@@ -1085,11 +1089,7 @@ pub fn restore_in(
         ui.painter()
             .rect_filled(rect, theme::CORNER_RADIUS, palette.hover);
     }
-    theme::draw_restore_icon(
-        ui.painter(),
-        rect,
-        palette.readable(theme::MUTED),
-    );
+    theme::draw_restore_icon(ui.painter(), rect, palette.readable(theme::MUTED));
     if response.clicked() {
         // The very path the rows' revert icon takes, so the Undo bar and the
         // driver-write rule stay the one set.
@@ -1222,8 +1222,7 @@ mod tests {
 
     impl Harness {
         fn new(tag: &str) -> Self {
-            let temp_keep =
-                crate::testdirs::TempDirGuard::new(&format!("form-{tag}"));
+            let temp_keep = crate::testdirs::TempDirGuard::new(&format!("form-{tag}"));
             let dir = temp_keep.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1273,9 +1272,7 @@ mod tests {
                 egui::CentralPanel::default().show(egui_ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Control:");
-                        let _ = restore(
-                            ui, ctx, &live, cache, draft, undo, paths, "",
-                        );
+                        let _ = restore(ui, ctx, &live, cache, draft, undo, paths, "");
                     });
                 });
             });
@@ -1430,9 +1427,7 @@ mod tests {
         fn text_rects(&self, output: &egui::FullOutput, text: &str) -> Option<Vec<egui::Rect>> {
             fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
                 match shape {
-                    egui::Shape::Vec(shapes) => {
-                        shapes.iter().for_each(|s| walk(s, text, out))
-                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
                     egui::Shape::Text(t) if t.galley.text() == text => {
                         out.push(t.visual_bounding_rect())
                     }
@@ -1500,9 +1495,7 @@ mod tests {
         h.draft = h.ctx.get_settings();
 
         // Nothing is drawn while the value equals its default.
-        assert!(h
-            .restore_button(&["/OpenConnect/SplitPackets"])
-            .is_none());
+        assert!(h.restore_button(&["/OpenConnect/SplitPackets"]).is_none());
 
         // The button is drawn while the port differs.
         let pos = h
@@ -1517,7 +1510,10 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::default(),
         };
-        h.restore_frame(vec![egui::Event::PointerMoved(pos)], &["/OpenConnect/GsProPort"]);
+        h.restore_frame(
+            vec![egui::Event::PointerMoved(pos)],
+            &["/OpenConnect/GsProPort"],
+        );
         h.restore_frame(vec![button(true)], &["/OpenConnect/GsProPort"]);
         h.restore_frame(vec![button(false)], &["/OpenConnect/GsProPort"]);
 
@@ -1529,9 +1525,7 @@ mod tests {
             AppSettings::default().open_connect.gs_pro_port
         );
         assert_eq!(settings.open_connect.gs_pro_ip, "192.0.2.55");
-        assert!(h
-            .restore_button(&["/OpenConnect/GsProPort"])
-            .is_none());
+        assert!(h.restore_button(&["/OpenConnect/GsProPort"]).is_none());
         // The Undo bar remembers the restore.
         assert!(h.undo.is_some());
     }
@@ -1543,7 +1537,10 @@ mod tests {
     fn restore_un_picks_the_update_channel() {
         const PATH: &[&str] = &["/ApplicationSettings/UpdateChannel"];
         let mut h = Harness::new("channel-restore");
-        assert!(h.restore_button(PATH).is_none(), "unset: nothing to restore");
+        assert!(
+            h.restore_button(PATH).is_none(),
+            "unset: nothing to restore"
+        );
         h.ctx.update_settings(|s| {
             s.application_settings.update_channel = Some(crate::settings::UpdateChannel::Stable)
         });
@@ -1558,7 +1555,10 @@ mod tests {
         h.restore_frame(vec![egui::Event::PointerMoved(pos)], PATH);
         h.restore_frame(vec![button(true)], PATH);
         h.restore_frame(vec![button(false)], PATH);
-        assert_eq!(h.ctx.get_settings().application_settings.update_channel, None);
+        assert_eq!(
+            h.ctx.get_settings().application_settings.update_channel,
+            None
+        );
         assert!(h.restore_button(PATH).is_none());
         assert_eq!(
             readable_value(PATH[0], &Value::Null, ""),
@@ -1622,10 +1622,15 @@ mod tests {
         h.press(egui::Key::Enter);
         assert_eq!(h.draft.open_connect.gs_pro_ip, "192.0.2.55");
         assert!(h.dirty);
-        assert!(h.edits.unsaved(&settings_document(&h.ctx.get_settings())).is_empty() || {
-            // The draft holds the new text; the settings do not yet.
-            h.draft.open_connect.gs_pro_ip == "192.0.2.55"
-        });
+        assert!(
+            h.edits
+                .unsaved(&settings_document(&h.ctx.get_settings()))
+                .is_empty()
+                || {
+                    // The draft holds the new text; the settings do not yet.
+                    h.draft.open_connect.gs_pro_ip == "192.0.2.55"
+                }
+        );
     }
 
     #[test]
@@ -1708,7 +1713,10 @@ mod tests {
         h.type_text("typed away");
         h.press(egui::Key::Escape);
         assert_eq!(h.draft.open_connect.gs_pro_ip, "192.0.2.55");
-        assert!(h.edits.unsaved(&settings_document(&h.ctx.get_settings())).is_empty());
+        assert!(h
+            .edits
+            .unsaved(&settings_document(&h.ctx.get_settings()))
+            .is_empty());
     }
 
     /// A frame with two ungrouped fields: the relay port and the export
@@ -1863,14 +1871,12 @@ mod tests {
         }
         let shown = |path: &str, default: &Value| -> String {
             match path {
-                "/Video/ReplayAsPopup" => {
-                    if default.as_bool() == Some(true) {
-                        "Video Popup"
-                    } else {
-                        "Shot Replay Window"
-                    }
-                    .to_string()
+                "/Video/ReplayAsPopup" => if default.as_bool() == Some(true) {
+                    "Video Popup"
+                } else {
+                    "Shot Replay Window"
                 }
+                .to_string(),
                 "/Monitors/Mlm2Pro/BallType" => {
                     crate::launch_monitor::mlm2pro::settings::BallType::default()
                         .label()
@@ -1891,14 +1897,7 @@ mod tests {
                 }
                 "/Video/PopupLayout" => ReplayLayout::default().label().to_string(),
                 _ => match default {
-                    Value::Bool(on) => {
-                        if *on {
-                            "On"
-                        } else {
-                            "Off"
-                        }
-                        .to_string()
-                    }
+                    Value::Bool(on) => if *on { "On" } else { "Off" }.to_string(),
                     Value::Number(number) => number.to_string(),
                     Value::String(text) => text.clone(),
                     Value::Object(_) => "its default place and size".to_string(),
@@ -1983,7 +1982,10 @@ mod tests {
         // Near the bottom: not enough room below for the combo's own choice
         // of side, so the menu opens above with the room there.
         let near_bottom = height_at(560.0);
-        assert!(near_bottom >= 8.0 * row, "{near_bottom} shows fewer than eight");
+        assert!(
+            near_bottom >= 8.0 * row,
+            "{near_bottom} shows fewer than eight"
+        );
         // A window too small for eight entries gives what it has, and the
         // list scrolls.
         let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 140.0));

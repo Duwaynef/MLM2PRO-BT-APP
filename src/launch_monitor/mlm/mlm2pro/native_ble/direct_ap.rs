@@ -11,7 +11,7 @@
 //! copied, and never written to the log or to `Settings.json`.
 
 use crate::launch_monitor::mlm2pro::native_format::{
-    encode_connection_mode, native_unscramble_bytes, native_scramble_bytes, parse_ap_mode,
+    encode_connection_mode, native_scramble_bytes, native_unscramble_bytes, parse_ap_mode,
     parse_dev_conn, ApModeInfo, ConnectionType,
 };
 use crate::launch_monitor::mlm2pro::{Mlm2ProContext, WifiMode};
@@ -150,9 +150,9 @@ impl NativeWifiManager {
         let enc = match gatt_read(p, ap_mode_c).await {
             Ok(enc) => enc,
             Err(e) => {
-                self.ctx.logger.warn(format!(
-                    "Native BLE: AP_MODE (0x003d) read failed: {e}"
-                ));
+                self.ctx
+                    .logger
+                    .warn(format!("Native BLE: AP_MODE (0x003d) read failed: {e}"));
                 return None;
             }
         };
@@ -169,9 +169,9 @@ impl NativeWifiManager {
         match parse_ap_mode(&pt) {
             Ok(creds) => Some(creds),
             Err(e) => {
-                self.ctx.logger.warn(format!(
-                    "Native BLE: AP_MODE (0x003d) parse failed: {e}"
-                ));
+                self.ctx
+                    .logger
+                    .warn(format!("Native BLE: AP_MODE (0x003d) parse failed: {e}"));
                 None
             }
         }
@@ -209,7 +209,12 @@ impl NativeWifiManager {
             return;
         };
         let settings = self.ctx.get_settings();
-        let cached = settings.monitors.mlm2pro.native_wifi.link_cache.get(&serial);
+        let cached = settings
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .link_cache
+            .get(&serial);
         if cached.is_some_and(|c| c.is_complete()) {
             return;
         }
@@ -276,8 +281,7 @@ impl NativeWifiManager {
     /// Connect to the unit, now that this computer has the address `local` on
     /// its hotspot.
     async fn dial_direct_ap(&self, local: &str, session_seed: [u8; 32]) -> bool {
-        self.ctx
-            .set_direct_ap_status("Joined the hotspot.");
+        self.ctx.set_direct_ap_status("Joined the hotspot.");
         self.ctx.logger.info(format!(
             "Native BLE: Direct Connect - this computer has {local}; connecting to {DIRECT_AP_GATEWAY}..."
         ));
@@ -303,9 +307,9 @@ impl NativeWifiManager {
                 .set_lm_status("DIRECT CONNECT: STARTING HOTSPOT...");
             self.ctx
                 .set_direct_ap_status("Asking the MLM2PRO to start its hotspot...");
-            self.ctx.logger.info(
-                "Native BLE: Direct Connect - asking the MLM2PRO to run its access point.",
-            );
+            self.ctx
+                .logger
+                .info("Native BLE: Direct Connect - asking the MLM2PRO to run its access point.");
             let conn = self
                 .switch_to_ap_mode(p, chars, &session_seed, session_gen)
                 .await;
@@ -371,9 +375,9 @@ impl NativeWifiManager {
         match joined {
             Ok(local) => self.dial_direct_ap(&local, session_seed).await,
             Err(e) => {
-                self.ctx.logger.warn(format!(
-                    "Native BLE: Direct Connect auto-join failed: {e}"
-                ));
+                self.ctx
+                    .logger
+                    .warn(format!("Native BLE: Direct Connect auto-join failed: {e}"));
                 self.restore_previous_wifi().await;
                 if self.is_cancelled_for(session_gen) {
                     self.cleanup_ble_only().await;
@@ -438,10 +442,7 @@ mod tests {
             DirectApAction::SwitchToAp
         );
         assert_eq!(
-            direct_ap_action(
-                WifiMode::DirectAp,
-                Some(ConnectionType::Transitioning(2))
-            ),
+            direct_ap_action(WifiMode::DirectAp, Some(ConnectionType::Transitioning(2))),
             DirectApAction::SwitchToAp
         );
     }

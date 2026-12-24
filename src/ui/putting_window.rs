@@ -4,7 +4,9 @@ use crate::putting_tracker::ball_match::{
     auto_calibrate_sequence, auto_match_ball, BallMatchResult,
 };
 use crate::putting_tracker::calib::{display_to_tracking, CalibMode, CalibState};
-use crate::putting_tracker::{shrink_rgba_to, NativePuttingConfig, NativePuttingTracker, TrackerState};
+use crate::putting_tracker::{
+    shrink_rgba_to, NativePuttingConfig, NativePuttingTracker, TrackerState,
+};
 use crate::state::SharedContext;
 use crate::ui::ball_picker::BallPicker;
 use crate::ui::camera_controls::CameraControlsPanel;
@@ -26,14 +28,9 @@ const AUTO_CALIB_FRAMES: usize = 30;
 /// tracker had no decoded frames ready for auto-calibration; `NotFound` is a
 /// miss (or a panicked measurement, logged as such).
 enum BallJobOutcome {
-    Matched {
-        result: BallMatchResult,
-        auto: bool,
-    },
+    Matched { result: BallMatchResult, auto: bool },
     NoFrames,
-    NotFound {
-        auto: bool,
-    },
+    NotFound { auto: bool },
 }
 
 /// A running ball-calibration job's result slot: `None` while the worker runs.
@@ -197,11 +194,8 @@ impl PuttingPopup {
                 let area = vp_ctx.screen_rect();
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
                 ui.set_clip_rect(area);
-                ui.painter().rect_filled(
-                    area,
-                    0.0,
-                    theme::video_bg(&theme::Palette::of(vp_ctx)),
-                );
+                ui.painter()
+                    .rect_filled(area, 0.0, theme::video_bg(&theme::Palette::of(vp_ctx)));
                 let mut snap = tracker.snapshot();
                 snap.running |= tracker.is_running();
                 draw_camera_view(app_ctx, tracker, state, vp_ctx, &mut ui, &snap, false);
@@ -389,10 +383,8 @@ fn render_inner(
                         "No camera frames available yet — wait a moment and try again.",
                         4,
                     ),
-                    BallJobOutcome::NotFound { auto: true } => app_ctx.show_snackbar(
-                        "No ball found — place one ball in view and try again.",
-                        4,
-                    ),
+                    BallJobOutcome::NotFound { auto: true } => app_ctx
+                        .show_snackbar("No ball found — place one ball in view and try again.", 4),
                     BallJobOutcome::NotFound { auto: false } => app_ctx.show_snackbar(
                         "No ball found there — click the middle of the ball and try again.",
                         4,
@@ -507,8 +499,7 @@ fn render_inner(
     // The right-hand group at its widest: the toggle, the ball radius and
     // the rate ("r = 123.4 px" and "240 fps" together are under 150).
     let readout_group_w = toggle_w + 150.0;
-    let one_row =
-        hud_room >= 130.0 + readout_group_w + 48.0 + 2.0 * ui.spacing().item_spacing.x;
+    let one_row = hud_room >= 130.0 + readout_group_w + 48.0 + 2.0 * ui.spacing().item_spacing.x;
     let controls_row = hud_room >= 130.0 + toggle_w + 8.0;
     let hud_h = if one_row {
         46.0
@@ -537,7 +528,11 @@ fn render_inner(
             };
             let mut camera_clicked = false;
             let mut camera_button = |ui: &mut egui::Ui| {
-                let label = if running { "Stop Camera" } else { "Start Camera" };
+                let label = if running {
+                    "Stop Camera"
+                } else {
+                    "Start Camera"
+                };
                 let w = 130.0_f32.min(ui.available_width().max(60.0));
                 if ui
                     .add_sized(egui::vec2(w, 34.0), egui::Button::new(label))
@@ -571,8 +566,7 @@ fn render_inner(
                         ui.set_width(middle);
                         let mut text = state_badge(&snap.state, running).to_string();
                         if let Some((speed, hla)) = snap.last_putt {
-                            text
-                                .push_str(&format!("   Last: {speed:.1} mph  {hla:+.1}°"));
+                            text.push_str(&format!("   Last: {speed:.1} mph  {hla:+.1}°"));
                         }
                         ui.separator();
                         ui.add(egui::Label::new(text).truncate());
@@ -725,7 +719,8 @@ fn draw_camera_view(
             (rect.width() - 40.0).max(100.0),
         );
         let at = rect.center() - text.size() / 2.0;
-        ui.painter_at(rect).galley(at, text, theme::video_dim_text());
+        ui.painter_at(rect)
+            .galley(at, text, theme::video_dim_text());
     } else {
         // Upload to GPU only when a new frame sequence or dimension arrives.
         let needs_upload = state.texture.is_none()
@@ -945,10 +940,7 @@ fn draw_camera_view(
 /// started on: the camera runs and its `(generation, restarts)` stamp is the
 /// one stored when the job began. A stop or a camera restart in between makes
 /// the job's frames stale, and its result is dropped.
-fn ball_job_result_is_current(
-    tracker: &NativePuttingTracker,
-    state: &PuttingWindowState,
-) -> bool {
+fn ball_job_result_is_current(tracker: &NativePuttingTracker, state: &PuttingWindowState) -> bool {
     tracker.is_running() && tracker.session_stamp() == state.ball_job_stamp
 }
 
@@ -1156,7 +1148,9 @@ mod tests {
         state.cameras_loaded = true;
 
         let egui_ctx = egui::Context::default();
-        let run = |state: &mut PuttingWindowState, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+        let run = |state: &mut PuttingWindowState,
+                   events: Vec<egui::Event>|
+         -> Vec<(String, egui::Rect)> {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1196,7 +1190,10 @@ mod tests {
         let _ = run(&mut state, vec![egui::Event::PointerMoved(show_pos)]);
         let _ = run(&mut state, vec![button(true)]);
         let _ = run(&mut state, vec![button(false)]);
-        assert!(state.settings_visible, "clicking Show Settings opens the panel");
+        assert!(
+            state.settings_visible,
+            "clicking Show Settings opens the panel"
+        );
         // The release flips the flag mid-frame, so the frame after the click
         // is the first that paints the open panel and the toggle's new label.
         let texts = run(&mut state, Vec::new());
@@ -1314,9 +1311,10 @@ mod tests {
         let tracker = Arc::new(NativePuttingTracker::new());
         let mut state = PuttingWindowState::new(NativePuttingConfig::default());
         state.ball_job_stamp = tracker.session_stamp();
-        assert!(!ball_job_result_is_current(
-            &tracker, &state,
-        ), "a stopped camera drops the result");
+        assert!(
+            !ball_job_result_is_current(&tracker, &state,),
+            "a stopped camera drops the result"
+        );
         tracker.set_running_for_test(true);
         assert!(
             ball_job_result_is_current(&tracker, &state),
@@ -1366,10 +1364,7 @@ mod tests {
         tracker.stop_nonblocking();
         wait_for_ball_job(&app_ctx, &tracker, &mut state, &egui_ctx);
         assert_eq!(state.draft, initial, "a stale job must not apply");
-        let (msg, _, _) = app_ctx
-            .snapshot()
-            .snackbar
-            .expect("the drop hint is shown");
+        let (msg, _, _) = app_ctx.snapshot().snackbar.expect("the drop hint is shown");
         assert!(msg.contains("discarded"), "{msg}");
     }
 }

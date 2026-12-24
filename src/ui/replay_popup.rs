@@ -278,8 +278,7 @@ impl ReplayPopup {
         let shots_dir = ctx.shots_dir();
         still_open
             && !done
-            && (adjusting
-                || !self.is_over(linger, shot.as_ref(), &shots_dir, egui_ctx))
+            && (adjusting || !self.is_over(linger, shot.as_ref(), &shots_dir, egui_ctx))
     }
 
     /// Whether the popup is done with: the linger has run. The linger counts
@@ -321,9 +320,7 @@ impl ReplayPopup {
                 ));
             }
             return (self.touched && frozen)
-                || (!self.touched
-                    && idle
-                    && self.opened_at.elapsed() > MAX_OPEN + linger);
+                || (!self.touched && idle && self.opened_at.elapsed() > MAX_OPEN + linger);
         }
         egui_ctx.request_repaint_after(Duration::from_millis(100));
         if self.pointed_at {
@@ -470,7 +467,6 @@ impl ReplayPopup {
     }
 }
 
-
 /// Whether a press at `at` starts moving the window: anywhere in the window
 /// but on the Save/Cancel panel (the buttons need their release), the corner
 /// grip and the edge strips (which resize).
@@ -515,7 +511,10 @@ fn waiting_for_expected(
         return (None, false);
     }
     let since = *since.get_or_insert(now);
-    (Some(since), now.saturating_duration_since(since) < expected_wait())
+    (
+        Some(since),
+        now.saturating_duration_since(since) < expected_wait(),
+    )
 }
 
 #[cfg(test)]
@@ -529,9 +528,18 @@ mod tests {
         use crate::ui::window_chrome::Edge;
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0));
         let panel = egui::Rect::from_center_size(area.center(), egui::vec2(300.0, 64.0));
-        assert!(!press_moves_window(panel.center(), area, panel), "Save / Cancel");
-        assert!(press_moves_window(egui::pos2(100.0, 100.0), area, panel), "the video");
-        assert!(!press_moves_window(area.max - egui::vec2(3.0, 3.0), area, panel), "grip");
+        assert!(
+            !press_moves_window(panel.center(), area, panel),
+            "Save / Cancel"
+        );
+        assert!(
+            press_moves_window(egui::pos2(100.0, 100.0), area, panel),
+            "the video"
+        );
+        assert!(
+            !press_moves_window(area.max - egui::vec2(3.0, 3.0), area, panel),
+            "grip"
+        );
         for edge in Edge::ALL {
             let at = edge.rect(area).center();
             assert!(!press_moves_window(at, area, panel), "{edge:?} resizes");
@@ -605,7 +613,9 @@ mod tests {
         // The wait's length is process-wide overridable: the re-arm test
         // shortens it and must not run at the same time, or the five seconds
         // below would be past its wait.
-        let _wait = EXPECTED_WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _wait = EXPECTED_WAIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = crate::testdirs::TempDirGuard::new("popup-linger");
         let dir = guard.path();
         // The clips of a shot live in the shot's own folder.
@@ -675,7 +685,9 @@ mod tests {
     fn the_expected_wait_does_not_re_arm_and_the_popup_closes() {
         // The wait's length is process-wide overridable: the still-on-its-way
         // test relies on the full wait and must not run at the same time.
-        let _hold = EXPECTED_WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hold = EXPECTED_WAIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _wait = shorten_expected_wait_for_tests(Duration::from_millis(80));
         let guard = crate::testdirs::TempDirGuard::new("popup-rearm");
         let dir = guard.path();

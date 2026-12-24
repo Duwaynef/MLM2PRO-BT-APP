@@ -127,7 +127,12 @@ struct StorePlan {
     compress: bool,
 }
 
-fn store_plan(info: &ClipInfo, mode: PreloadMode, color: &ColorMeta, lossless: bool) -> Option<StorePlan> {
+fn store_plan(
+    info: &ClipInfo,
+    mode: PreloadMode,
+    color: &ColorMeta,
+    lossless: bool,
+) -> Option<StorePlan> {
     let frames = (info.duration * info.fps as f64).ceil() + 1.0;
     let full_bytes = info.width as f64 * info.height as f64 * 3.0 * frames;
     let short = full_bytes <= SMALL_CLIP_BYTES;
@@ -181,7 +186,11 @@ fn store_plan(info: &ClipInfo, mode: PreloadMode, color: &ColorMeta, lossless: b
             Some(StorePlan {
                 width,
                 height,
-                pix: if color.native_j { "yuvj420p" } else { "yuv420p" },
+                pix: if color.native_j {
+                    "yuvj420p"
+                } else {
+                    "yuv420p"
+                },
                 yuv: Some(YuvColor {
                     full: color.full,
                     bt709: color.bt709,
@@ -511,7 +520,10 @@ impl Drop for ClipFrames {
                         self.shared.stored_bytes(),
                         &format!(
                             "{}, mode \"{}\", lossless {}",
-                            key.0.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                            key.0
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
                             key.1.label(),
                             if key.2 { "on" } else { "off" }
                         ),
@@ -783,7 +795,10 @@ fn load(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let Some(exe) = exe_override.map(Path::to_path_buf).or_else(find_ffmpeg_for_host) else {
+    let Some(exe) = exe_override
+        .map(Path::to_path_buf)
+        .or_else(find_ffmpeg_for_host)
+    else {
         return;
     };
     // Replay work yields to audio, the UI and the shot path: this thread
@@ -1154,7 +1169,12 @@ At least one output file must be specified";
 
     #[test]
     fn unreadable_clips_report_nothing() {
-        let clip = ClipFrames::open(Path::new("/definitely/not/a/clip.mp4"), PreloadMode::Preload512, false, || {});
+        let clip = ClipFrames::open(
+            Path::new("/definitely/not/a/clip.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+        );
         assert_eq!(clip.wait_info(), None);
         wait_done(&clip);
         assert!(clip.frame(0).is_none() && !clip.is_sharp(1));
@@ -1220,7 +1240,13 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-hold");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 0, 150, 0, 0, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(
+            Path::new("/fake.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         // Held from the start, as a playing shot holds it.
         clip.set_decoding(false);
         std::thread::sleep(Duration::from_millis(300));
@@ -1332,7 +1358,13 @@ At least one output file must be specified";
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(
+            Path::new("/fake.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let alive = |pid: u32| {
             std::process::Command::new("kill")
                 .arg("-0")
@@ -1450,7 +1482,9 @@ At least one output file must be specified";
             drop(handle);
             let _ = done.send(());
         });
-        let finished = reply.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+        let finished = reply
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
         crate::crash::set_debug_for_tests(false);
         assert!(
             finished,
@@ -1471,8 +1505,20 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, false);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
+        let b = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let until = Instant::now() + Duration::from_secs(5);
         let pids = loop {
             let pids = stub_pids(&dir);
@@ -1522,8 +1568,20 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, true);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
+        let b = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let until = Instant::now() + Duration::from_secs(5);
         while a.frames_read() < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1585,7 +1643,13 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, false);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let until = Instant::now() + Duration::from_secs(5);
         while stub_pids(&dir).is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1603,13 +1667,23 @@ At least one output file must be specified";
             !pid_alive(first[0]),
             "the old reading outlived its last handle"
         );
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let until = Instant::now() + Duration::from_secs(5);
         while stub_pids(&dir).len() < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
         let pids = stub_pids(&dir);
-        assert_eq!(pids.len(), 2, "the new window did not start a fresh reading");
+        assert_eq!(
+            pids.len(),
+            2,
+            "the new window did not start a fresh reading"
+        );
         assert_ne!(pids[0], pids[1], "the fresh reading reused the old child");
         assert!(pid_alive(pids[1]), "the fresh reading is not running");
         drop(b);
@@ -1632,7 +1706,13 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-retry");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(
+            Path::new("/fake.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         let info = clip.wait_info().expect("probed");
         assert_eq!((info.width, info.height, info.fps), (2, 2, 10));
         wait_done(&clip);
@@ -1674,7 +1754,13 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-broken");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 0, 0, 1, 1, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(
+            Path::new("/fake.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
         clip.wait_info().expect("probed");
         wait_done(&clip);
         assert!(
@@ -1733,7 +1819,11 @@ At least one output file must be specified";
         }
         // The sizes themselves, in the mode's own words.
         let quarter = store_plan(&swing, PreloadMode::QuarterFull, &swing_color, false).unwrap();
-        assert_eq!((quarter.width, quarter.height), (384, 360), "a quarter of each side");
+        assert_eq!(
+            (quarter.width, quarter.height),
+            (384, 360),
+            "a quarter of each side"
+        );
         let quarter_mb = mb(384 * 360 * 3 * 241);
         assert!(
             (90.0..110.0).contains(&quarter_mb),
@@ -1757,7 +1847,10 @@ At least one output file must be specified";
         let full = store_plan(&swing, PreloadMode::FullFrame, &swing_color, false).unwrap();
         assert_eq!((full.width, full.height), (1536, 1440), "no cap at all");
         let full_mb = mb(1536 * 1440 * 3 * 241);
-        assert!(full_mb > 1500.0, "full frame is about 1.6 GB, got {full_mb:.0}");
+        assert!(
+            full_mb > 1500.0,
+            "full frame is about 1.6 GB, got {full_mb:.0}"
+        );
         // Short clips stay at their full size in every holding mode.
         for mode in [
             PreloadMode::QuarterFull,

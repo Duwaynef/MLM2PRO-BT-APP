@@ -14,7 +14,7 @@ use crate::launch_monitor::{
     BallState, BallWait, LaunchMonitorKind, MonitorLinkState, MonitorRegistry, MonitorStatus,
 };
 use crate::open_connect::FoundSimulator;
-use crate::state::{SharedContext, UiState, SimulatorPhase};
+use crate::state::{SharedContext, SimulatorPhase, UiState};
 use crate::status::PuttingBar;
 use serde_json::{json, Value};
 
@@ -66,11 +66,7 @@ fn simulator_json(state: &UiState) -> Value {
     json!({ "state": sim_state, "name": name })
 }
 
-fn launch_monitor_json(
-    state: &UiState,
-    status: Option<&MonitorStatus>,
-    wait: &BallWait,
-) -> Value {
+fn launch_monitor_json(state: &UiState, status: Option<&MonitorStatus>, wait: &BallWait) -> Value {
     let link = state
         .monitor_link
         .or_else(|| status.map(|status| status.link));
@@ -248,27 +244,64 @@ mod tests {
     fn the_monitor_state_table() {
         use MonitorLinkState::*;
         let state = |link, armed, processing, ball, setting_up: bool| {
-            let wait = BallWait { armed, processing, ball, spot: None };
-            let status = setting_up
-                .then(|| MonitorStatus { text: "CONNECTED, SETTING UP".into(), ..Default::default() });
+            let wait = BallWait {
+                armed,
+                processing,
+                ball,
+                spot: None,
+            };
+            let status = setting_up.then(|| MonitorStatus {
+                text: "CONNECTED, SETTING UP".into(),
+                ..Default::default()
+            });
             monitor_state(link, &wait, status.as_ref())
         };
         // No link at all, and a link that is down: disconnected.
-        assert_eq!(state(None, false, false, BallState::Unknown, false), "disconnected");
-        assert_eq!(state(Some(Disconnected), true, false, BallState::Locked, false), "disconnected");
+        assert_eq!(
+            state(None, false, false, BallState::Unknown, false),
+            "disconnected"
+        );
+        assert_eq!(
+            state(Some(Disconnected), true, false, BallState::Locked, false),
+            "disconnected"
+        );
         // A link on its way reads as connecting, whatever the readiness says.
-        assert_eq!(state(Some(Connecting), false, false, BallState::Unknown, false), "connecting");
+        assert_eq!(
+            state(Some(Connecting), false, false, BallState::Unknown, false),
+            "connecting"
+        );
         // Setting up outranks the shot flag: the unit is not shooting yet.
-        assert_eq!(state(Some(Connected), false, true, BallState::Unknown, true), "setting_up");
+        assert_eq!(
+            state(Some(Connected), false, true, BallState::Unknown, true),
+            "setting_up"
+        );
         // Connected: the shot flag, then the arm, then the ball.
-        assert_eq!(state(Some(Connected), true, true, BallState::Locked, false), "processing_shot");
-        assert_eq!(state(Some(Connected), false, false, BallState::Missing, false), "disarmed");
-        assert_eq!(state(Some(Connected), true, false, BallState::Missing, false), "waiting_for_ball");
-        assert_eq!(state(Some(Connected), true, false, BallState::Found, false), "ball_found");
-        assert_eq!(state(Some(Connected), true, false, BallState::Locked, false), "ready");
+        assert_eq!(
+            state(Some(Connected), true, true, BallState::Locked, false),
+            "processing_shot"
+        );
+        assert_eq!(
+            state(Some(Connected), false, false, BallState::Missing, false),
+            "disarmed"
+        );
+        assert_eq!(
+            state(Some(Connected), true, false, BallState::Missing, false),
+            "waiting_for_ball"
+        );
+        assert_eq!(
+            state(Some(Connected), true, false, BallState::Found, false),
+            "ball_found"
+        );
+        assert_eq!(
+            state(Some(Connected), true, false, BallState::Locked, false),
+            "ready"
+        );
         // FW 4.x: armed, no ball view at all — ready, and the ball key says
         // unknown.
-        assert_eq!(state(Some(Connected), true, false, BallState::Unknown, false), "ready");
+        assert_eq!(
+            state(Some(Connected), true, false, BallState::Unknown, false),
+            "ready"
+        );
     }
 
     /// The ball words, one per state the drivers can report.
@@ -302,8 +335,14 @@ mod tests {
         // the same.
         let bare = value(shot(|_| {}));
         for key in [
-            "ballSpeed", "launchAngle", "hla", "totalSpin", "spinAxis",
-            "backSpin", "sideSpin", "clubSpeed",
+            "ballSpeed",
+            "launchAngle",
+            "hla",
+            "totalSpin",
+            "spinAxis",
+            "backSpin",
+            "sideSpin",
+            "clubSpeed",
         ] {
             assert_eq!(bare[key], Value::Null, "{key} is not measured");
         }

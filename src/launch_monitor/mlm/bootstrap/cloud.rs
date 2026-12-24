@@ -41,7 +41,9 @@ fn partner_http_client() -> Result<&'static reqwest::Client> {
         .read_timeout(PARTNER_READ_TIMEOUT)
         .build()?;
     let _ = PARTNER_HTTP_CLIENT.set(client);
-    Ok(PARTNER_HTTP_CLIENT.get().expect("partner HTTP client initialized"))
+    Ok(PARTNER_HTTP_CLIENT
+        .get()
+        .expect("partner HTTP client initialized"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,7 +114,10 @@ pub async fn fetch_link_profile(serial: &str) -> Result<LinkProfile> {
 
     // --- Step 3: session material -------------------------------------------
     let session: SessionResponse = client
-        .post(format!("{}api/v1/kms/partner/device/session", partner_base_url()))
+        .post(format!(
+            "{}api/v1/kms/partner/device/session",
+            partner_base_url()
+        ))
         .bearer_auth(&sign_in.code)
         .json(&serde_json::json!({ "serialNumber": serial }))
         .send()

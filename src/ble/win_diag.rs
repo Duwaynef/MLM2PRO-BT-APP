@@ -75,7 +75,10 @@ pub struct FailureReport {
 /// Only a unit the probe reported as paired qualifies. Every bond policy
 /// allows it: removing a bond never adds one (like `remove_for_stale_bond`
 /// on Linux); `NoBond` forbids starting a pairing, not ending one.
-pub fn should_remove_pairing(_policy: super::bond_policy::BondPolicy, paired: Option<bool>) -> bool {
+pub fn should_remove_pairing(
+    _policy: super::bond_policy::BondPolicy,
+    paired: Option<bool>,
+) -> bool {
     paired == Some(true)
 }
 
@@ -102,7 +105,8 @@ pub struct Probe {
 }
 
 fn opt<T: std::fmt::Display>(v: &Option<T>) -> String {
-    v.as_ref().map_or_else(|| "?".to_string(), |v| v.to_string())
+    v.as_ref()
+        .map_or_else(|| "?".to_string(), |v| v.to_string())
 }
 
 /// The one log line for a failed connect attempt.
@@ -150,8 +154,8 @@ mod win {
     use super::{preflight_line, Probe, PROBE_LIMIT};
     use crate::ble::bond::windows_pair::wait;
     use std::time::Instant;
-    use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
     use windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus;
+    use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
     use windows::Devices::Radios::{Radio, RadioKind};
 
     fn gatt_text(s: GattCommunicationStatus) -> String {
@@ -169,9 +173,11 @@ mod win {
     pub fn probe_blocking(mac: [u8; 6]) -> Probe {
         let mut p = Probe::default();
         let deadline = Instant::now() + PROBE_LIMIT;
-        let device = match BluetoothLEDevice::FromBluetoothAddressAsync(super::super::bond::address_u64(mac))
-            .map_err(|e| format!("device lookup: {e}"))
-            .and_then(|op| wait(op, deadline, "device lookup"))
+        let device = match BluetoothLEDevice::FromBluetoothAddressAsync(
+            super::super::bond::address_u64(mac),
+        )
+        .map_err(|e| format!("device lookup: {e}"))
+        .and_then(|op| wait(op, deadline, "device lookup"))
         {
             Ok(d) => d,
             Err(e) => {
@@ -193,14 +199,8 @@ mod win {
         {
             Ok(result) => {
                 p.gatt_status = result.Status().ok().map(gatt_text);
-                p.protocol_error = result
-                    .ProtocolError()
-                    .and_then(|r| r.Value())
-                    .ok();
-                p.services = result
-                    .Services()
-                    .and_then(|s| s.Size())
-                    .ok();
+                p.protocol_error = result.ProtocolError().and_then(|r| r.Value()).ok();
+                p.services = result.Services().and_then(|s| s.Size()).ok();
             }
             Err(e) => p.note = Some(e),
         }
@@ -219,11 +219,10 @@ mod win {
             Ok(list) => {
                 for radio in list {
                     if radio.Kind().ok() == Some(RadioKind::Bluetooth) {
-                        radios.push(
-                            radio
-                                .State()
-                                .map_or_else(|e| format!("state unreadable ({e})"), |s| format!("{s:?}")),
-                        );
+                        radios.push(radio.State().map_or_else(
+                            |e| format!("state unreadable ({e})"),
+                            |s| format!("{s:?}"),
+                        ));
                     }
                 }
             }
@@ -284,7 +283,10 @@ mod tests {
     fn the_refused_hint_is_per_platform() {
         use Platform::*;
         // macOS: found by the scan and both attempts failed.
-        assert_eq!(refused_hint(MacOs, true, true, false), Some(MACOS_REFUSED_HINT));
+        assert_eq!(
+            refused_hint(MacOs, true, true, false),
+            Some(MACOS_REFUSED_HINT)
+        );
         assert!(MACOS_REFUSED_HINT.contains("Forget This Device"));
         // macOS: not found, or the first attempt worked.
         assert_eq!(refused_hint(MacOs, false, true, false), None);

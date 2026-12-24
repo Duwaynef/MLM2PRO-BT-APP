@@ -7,9 +7,9 @@
 
 pub mod ball_match;
 mod balls;
+pub mod calib;
 mod camera;
 mod capture;
-pub mod calib;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod controls;
 mod dshow;
@@ -27,8 +27,8 @@ pub use balls::suggested_radius;
 pub use camera::{
     NativePuttingTracker, PuttClip, PuttShot, ReplayCallback, ShotCallback, TrackerSnapshot,
 };
-pub use capture::{choose_mode, CameraMode};
 pub(crate) use capture::shrink_rgba_to;
+pub use capture::{choose_mode, CameraMode};
 #[cfg(test)]
 pub(crate) use controls::kiyo_controls;
 pub use controls::{
@@ -140,8 +140,16 @@ pub struct NativePuttingConfig {
     /// Resolution of the camera and the replays, 0 for automatic.
     pub camera_width: u32,
     pub camera_height: u32,
-    /// Frame rate of the camera and the replays, 0 for automatic.
+    /// Frame rate of the camera and the replays: 0 for automatic,
+    /// [`UNLIMITED_FPS`] for the highest rate the camera offers, else exactly
+    /// that rate.
     pub camera_fps: u32,
+    /// Process at most [`Self::processing_fps_limit`] frames a second, however
+    /// fast the camera runs. Does not change the camera.
+    pub limit_processing_fps: bool,
+    /// The limit, kept while the switch is off. Read through
+    /// [`Self::processing_limit`].
+    pub processing_fps_limit: u32,
     /// Keep the camera from slowing down in low light.
     pub keep_frame_rate: bool,
     /// Picture settings of each camera, by its [`ControlState::identity`].
@@ -185,6 +193,8 @@ impl Default for NativePuttingConfig {
             camera_width: 0,
             camera_height: 0,
             camera_fps: 0,
+            limit_processing_fps: false,
+            processing_fps_limit: DEFAULT_PROCESSING_FPS,
             keep_frame_rate: false,
             camera_profiles: Default::default(),
             color_preset: "yellow".to_string(),
@@ -211,7 +221,23 @@ impl Default for NativePuttingConfig {
     }
 }
 
+/// The `camera_fps` value for "Unlimited": the highest rate the camera offers
+/// at the chosen size. Old settings files never hold it.
+pub const UNLIMITED_FPS: u32 = u32::MAX;
+/// Range of the processing limit, in frames per second.
+pub const PROCESSING_FPS_RANGE: std::ops::RangeInclusive<u32> = 30..=240;
+pub const DEFAULT_PROCESSING_FPS: u32 = 60;
+
 impl NativePuttingConfig {
+    /// The most frames a second to process, `None` when not limited. A stored
+    /// value outside [`PROCESSING_FPS_RANGE`] counts as the nearest end.
+    pub fn processing_limit(&self) -> Option<u32> {
+        self.limit_processing_fps.then(|| {
+            self.processing_fps_limit
+                .clamp(*PROCESSING_FPS_RANGE.start(), *PROCESSING_FPS_RANGE.end())
+        })
+    }
+
     /// The speed multiplier the built-in tracker actually uses: **1.0 while a
     /// Pureplay simulator is active** — there the measured speed is the one
     /// that goes out and the putt counts as measured — and the user's saved
@@ -256,6 +282,39 @@ impl NativePuttingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_processing_limit_loads_leniently_and_round_trips() {
+        let old: NativePuttingConfig = serde_json::from_str(r#"{"camera_fps": 60}"#).unwrap();
+        assert_eq!(old.camera_fps, 60);
+        assert!(!old.limit_processing_fps);
+        assert_eq!(old.processing_fps_limit, DEFAULT_PROCESSING_FPS);
+        assert_eq!(old.processing_limit(), None);
+
+        let mut cfg = NativePuttingConfig {
+            camera_fps: UNLIMITED_FPS,
+            limit_processing_fps: true,
+            processing_fps_limit: 90,
+            ..Default::default()
+        };
+        let back: NativePuttingConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.processing_limit(), Some(90));
+        cfg.processing_fps_limit = 5;
+        assert_eq!(cfg.processing_limit(), Some(30));
+        cfg.processing_fps_limit = 9000;
+        assert_eq!(cfg.processing_limit(), Some(240));
+        // Switched off, the value stays and nothing is limited.
+        cfg.limit_processing_fps = false;
+        assert_eq!(cfg.processing_fps_limit, 9000);
+        assert_eq!(cfg.processing_limit(), None);
+        // The limit never reopens the camera.
+        let before = cfg.camera_settings();
+        cfg.limit_processing_fps = true;
+        cfg.processing_fps_limit = 45;
+        assert_eq!(cfg.camera_settings(), before);
+    }
 
     #[test]
     fn preset_ranges_resolve() {

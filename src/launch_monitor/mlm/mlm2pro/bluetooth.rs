@@ -2,17 +2,17 @@ use crate::ble::{
     format_bytes_dec, open_link_with, peripheral_name, write_characteristic_with_fallback,
     BleCentral, LinkSpec, Needed, ScanOptions, WriteOutcome,
 };
-use crate::launch_monitor::mlm::gatt_table::THIRD_PARTY_OR_V3;
-use crate::launch_monitor::mlm2pro::packets::{
-    build_handshake_request, build_initial_parameters, bytes_to_upper_hex, unscramble,
-    scramble, APP_SEED,
-};
-use crate::launch_monitor::mlm2pro::filter::{third_party_ble_filter, MLM2_SERVICE_UUID};
-use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
 use crate::launch_monitor::mlm::auto;
+use crate::launch_monitor::mlm::gatt_table::THIRD_PARTY_OR_V3;
+use crate::launch_monitor::mlm2pro::filter::{third_party_ble_filter, MLM2_SERVICE_UUID};
+use crate::launch_monitor::mlm2pro::packets::{
+    build_handshake_request, build_initial_parameters, bytes_to_upper_hex, scramble, unscramble,
+    APP_SEED,
+};
+use crate::launch_monitor::mlm2pro::settings::BallType;
+use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
 use crate::launch_monitor::mlm2pro::ConnectionMode;
 use crate::logger::{redact_value, LogLevel};
-use crate::launch_monitor::mlm2pro::settings::BallType;
 use crate::measurement::{parse_measurement_bytes, ParsedMeasurement};
 use crate::open_connect::{
     unit_angle_provenance, unit_spin_provenance, BallData, ClubData, OpenConnectApiMessage,
@@ -271,7 +271,10 @@ impl BluetoothManager {
     }
 
     /// Share the driver's V3 takeover request ([`mlm::v3::takeover`](crate::launch_monitor::mlm::v3::takeover)).
-    pub fn with_v3_takeover(mut self, takeover: Arc<crate::launch_monitor::mlm::v3::V3Takeover>) -> Self {
+    pub fn with_v3_takeover(
+        mut self,
+        takeover: Arc<crate::launch_monitor::mlm::v3::V3Takeover>,
+    ) -> Self {
         self.v3_takeover = takeover;
         self
     }
@@ -562,8 +565,7 @@ impl BluetoothManager {
         let filter = third_party_ble_filter(&self.ctx.get_settings().monitors.mlm2pro);
         // MLM Auto: the other model is detected and remembered, never
         // handshaked. The sightings track what the scan saw, by name.
-        let auto_scan =
-            self.ctx.get_settings().monitors.rapsodo_model == RapsodoModel::Auto;
+        let auto_scan = self.ctx.get_settings().monitors.rapsodo_model == RapsodoModel::Auto;
         let mut sightings = auto::Sightings::default();
 
         // 1. Check already-known/paired peripherals first
@@ -586,8 +588,7 @@ impl BluetoothManager {
             self.ctx
                 .logger
                 .info(format!("Bluetooth: Found known device: {name}"));
-            if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await
-            {
+            if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await {
                 continue;
             }
             if self.connect_and_setup(p).await {
@@ -622,7 +623,12 @@ impl BluetoothManager {
         };
         let best = self
             .central
-            .find_device_with(&filter, SCAN_WINDOW, || self.search_cancelled(), &mut options)
+            .find_device_with(
+                &filter,
+                SCAN_WINDOW,
+                || self.search_cancelled(),
+                &mut options,
+            )
             .await?;
 
         if self.search_cancelled() {
@@ -686,8 +692,7 @@ impl BluetoothManager {
         }
 
         let name = peripheral_name(&p).await;
-        self.ctx
-            .set_lm_status(format!("CONNECTING: {name}"));
+        self.ctx.set_lm_status(format!("CONNECTING: {name}"));
         self.ctx
             .logger
             .info(format!("Attempting to connect to {name}"));
@@ -761,7 +766,11 @@ impl BluetoothManager {
             // An MLM2PRO on the V3 firmware: nothing was written; this
             // driver runs its V3 engine for it.
             let discovered: Vec<_> = p.characteristics().into_iter().map(|c| c.uuid).collect();
-            if crate::launch_monitor::mlm::v3::adopt_v3_unit(&self.ctx, &discovered, &self.v3_takeover) {
+            if crate::launch_monitor::mlm::v3::adopt_v3_unit(
+                &self.ctx,
+                &discovered,
+                &self.v3_takeover,
+            ) {
                 crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
                 return true;
             }
@@ -788,7 +797,9 @@ impl BluetoothManager {
         }
 
         self.ctx.set_lm_status("CONNECTED");
-        self.ctx.logger.info("CONNECTED to device. sending handshake");
+        self.ctx
+            .logger
+            .info("CONNECTED to device. sending handshake");
         self.connection_attempts.store(0, Ordering::SeqCst);
 
         self.last_heartbeat_ms
@@ -1166,9 +1177,9 @@ impl BluetoothManager {
         let resp = fetch_user_code(&base_url, user_id, &self.ctx.logger).await;
 
         if !self.is_current_gen(conn_gen) {
-            self.ctx
-                .logger
-                .debug("Bluetooth: Ignoring WebAPI handshake response for stale connection generation.");
+            self.ctx.logger.debug(
+                "Bluetooth: Ignoring WebAPI handshake response for stale connection generation.",
+            );
             return;
         }
 
@@ -1247,7 +1258,9 @@ impl BluetoothManager {
                                     self.ctx.logger.error(
                                         "Bluetooth: Both InitialParameters CONFIG writes failed.",
                                     );
-                                    self.ctx.set_lm_status("SETUP FAILED, DISCONNECT AND CONNECT AGAIN");
+                                    self.ctx.set_lm_status(
+                                        "SETUP FAILED, DISCONNECT AND CONNECT AGAIN",
+                                    );
                                 } else if self.is_current_gen(conn_gen) {
                                     sleep(Duration::from_millis(500)).await;
                                 }
@@ -1257,7 +1270,9 @@ impl BluetoothManager {
                                     .logger
                                     .error(format!("Failed to build initial parameters: {e}"));
                                 if self.is_current_gen(conn_gen) {
-                                    self.ctx.set_lm_status("3RD PARTY TOKEN ERROR, REFRESH IN RAPSODO APP");
+                                    self.ctx.set_lm_status(
+                                        "3RD PARTY TOKEN ERROR, REFRESH IN RAPSODO APP",
+                                    );
                                 }
                             }
                         }
@@ -1489,7 +1504,8 @@ impl BluetoothManager {
     #[cfg(test)]
     pub fn set_link_state_for_test(&self, armed: bool, shot_processing: bool) {
         self.is_armed.store(armed, Ordering::SeqCst);
-        self.shot_processing.store(shot_processing, Ordering::SeqCst);
+        self.shot_processing
+            .store(shot_processing, Ordering::SeqCst);
     }
 
     pub async fn arm_device(&self) {
@@ -1648,8 +1664,10 @@ impl BluetoothManager {
         let settings = self.ctx.get_settings();
         let user_id = settings.monitors.mlm2pro.web_api.web_api_user_id;
         if user_id == 0 {
-            self.ctx
-                .show_snackbar("Token check: connect to your MLM2PRO over Bluetooth once first.", 6);
+            self.ctx.show_snackbar(
+                "Token check: connect to your MLM2PRO over Bluetooth once first.",
+                6,
+            );
             return;
         }
 
@@ -1914,7 +1932,8 @@ mod tests {
         // The user's disconnect still counts when its own writes fail.
         mgr.disconnect().await;
         mgr.ctx.set_lm_status("as it was");
-        mgr.drop_lost_link(mgr.connection_gen.load(Ordering::SeqCst)).await;
+        mgr.drop_lost_link(mgr.connection_gen.load(Ordering::SeqCst))
+            .await;
         assert_eq!(mgr.ctx.snapshot().lm_status, "as it was");
         assert!(!mgr.may_auto_connect(true));
     }
@@ -2206,7 +2225,8 @@ mod tests {
 
         // Handshake response for the STALE generation (type=2, status=0, user 42).
         let payload: Vec<u8> = vec![2, 0, 0x2a, 0x00, 0x00, 0x00];
-        mgr.handle_handshake_write_response(&payload, stale_gen).await;
+        mgr.handle_handshake_write_response(&payload, stale_gen)
+            .await;
 
         // Give a (wrongly) unguarded task time to attempt the fetch.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2263,7 +2283,8 @@ mod tests {
             let mgr = mgr.clone();
             let payload = payload.clone();
             tokio::spawn(async move {
-                mgr.handle_handshake_write_response(&payload, conn_gen).await;
+                mgr.handle_handshake_write_response(&payload, conn_gen)
+                    .await;
             })
         };
 
@@ -2422,8 +2443,10 @@ mod tests {
             "stale guard must not release a newer generation's slot"
         );
         mgr.release_handshake_slot(newer_gen);
-        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), HANDSHAKE_SLOT_IDLE);
-
+        assert_eq!(
+            mgr.handshake_inflight_gen.load(Ordering::SeqCst),
+            HANDSHAKE_SLOT_IDLE
+        );
     }
 
     /// M1: `[2, 1, ..]` must surface "3RD PARTY TOKEN EXPIRED" even while a handshake task
@@ -2453,7 +2476,6 @@ mod tests {
         ctx.set_lm_status("NEWER-GEN-STATUS");
         mgr.handle_write_response(&[2, 1, 0, 0, 0, 0], gen).await;
         assert_eq!(ctx.snapshot().lm_status, "NEWER-GEN-STATUS");
-
     }
 
     /// I1: an handshake task dropped before its first poll still frees the slot. On a
@@ -2474,7 +2496,10 @@ mod tests {
         rt.block_on(mgr.handle_write_response(&[2, 0, 0x2a, 0, 0, 0], gen));
         assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), gen);
         drop(rt);
-        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), HANDSHAKE_SLOT_IDLE);
+        assert_eq!(
+            mgr.handshake_inflight_gen.load(Ordering::SeqCst),
+            HANDSHAKE_SLOT_IDLE
+        );
     }
 
     /// A parsed measurement with every value present and non-zero, like the
@@ -2600,8 +2625,11 @@ mod tests {
         assert_ne!(ball.valid & wire::BALL_HLA, 0);
         assert_eq!(
             ball.valid,
-            wire::BALL_SPEED | wire::BALL_VLA | wire::BALL_HLA
-                | wire::BALL_TOTAL_SPIN | wire::BALL_SPIN_AXIS
+            wire::BALL_SPEED
+                | wire::BALL_VLA
+                | wire::BALL_HLA
+                | wire::BALL_TOTAL_SPIN
+                | wire::BALL_SPIN_AXIS
         );
     }
 
@@ -2627,8 +2655,11 @@ mod tests {
         // left out in favour of the measured total and axis pair.
         assert_eq!(
             ball.valid,
-            wire::BALL_SPEED | wire::BALL_VLA | wire::BALL_HLA
-                | wire::BALL_TOTAL_SPIN | wire::BALL_SPIN_AXIS
+            wire::BALL_SPEED
+                | wire::BALL_VLA
+                | wire::BALL_HLA
+                | wire::BALL_TOTAL_SPIN
+                | wire::BALL_SPIN_AXIS
         );
         assert_eq!(ball.estimated, None);
 
@@ -2671,10 +2702,18 @@ mod tests {
 
     #[test]
     fn discovery_recovery_matches_timeout_and_failure() {
-        assert!(should_recover_discovery_error("service discovery timed out after 15s"));
-        assert!(should_recover_discovery_error("service discovery failed: not connected"));
-        assert!(should_recover_discovery_error("BLE connect/discovery timed out after 30s"));
-        assert!(!should_recover_discovery_error("the device dropped the link"));
+        assert!(should_recover_discovery_error(
+            "service discovery timed out after 15s"
+        ));
+        assert!(should_recover_discovery_error(
+            "service discovery failed: not connected"
+        ));
+        assert!(should_recover_discovery_error(
+            "BLE connect/discovery timed out after 30s"
+        ));
+        assert!(!should_recover_discovery_error(
+            "the device dropped the link"
+        ));
         assert!(!should_recover_discovery_error("could not connect"));
     }
 }

@@ -4,7 +4,7 @@
 use crate::putting_tracker::calib::{auto_pixels_per_meter, CalibMode, CalibState, CalibUnit};
 use crate::putting_tracker::{
     choose_mode, suggested_radius, CameraMode, NativePuttingConfig, PuttingReplayQuality,
-    TrackerSnapshot,
+    TrackerSnapshot, PROCESSING_FPS_RANGE, UNLIMITED_FPS,
 };
 use crate::state::SharedContext;
 use crate::ui::ball_picker::{ball_label, BallPicker};
@@ -172,7 +172,14 @@ fn sections(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
     panel::group(ui, "Tracking");
     ball_detection(ui, input, out);
     zones(ui, input.cfg);
-    speed(ui, input.cfg, input.calib_auto, input.calib, input.ctx, input.snap);
+    speed(
+        ui,
+        input.cfg,
+        input.calib_auto,
+        input.calib,
+        input.ctx,
+        input.snap,
+    );
 
     panel::group(ui, "Recording");
     replay(ui, input.cfg, input.snap);
@@ -247,16 +254,18 @@ fn camera(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
         if size != (cfg.camera_width, cfg.camera_height) {
             (cfg.camera_width, cfg.camera_height) = size;
             // Not a rate this resolution does not have.
-            if !offered_rates(modes, size).contains(&cfg.camera_fps) {
+            if !frame_rate_options(modes, size).contains(&cfg.camera_fps) {
                 cfg.camera_fps = 0;
             }
         }
         let current = rate_label(cfg.camera_fps);
         Row::new("Frame Rate").combo(ui, "putting_fps_combo", &current, |ui| {
-            for fps in std::iter::once(0).chain(offered_rates(modes, size)) {
+            for fps in frame_rate_options(modes, size) {
                 ui.selectable_value(&mut cfg.camera_fps, fps, rate_label(fps));
             }
         });
+        processing_limit(ui, cfg);
+        panel::note(ui, rates_line(snap, cfg));
         if cfg!(target_os = "linux") {
             Row::new("Keep Frame Rate in Low Light")
                 .hover(
@@ -535,7 +544,10 @@ fn speed(
                 });
                 Row::new("Distance Unit").combo(ui, "calib_unit_combo", calib.unit.label(), |ui| {
                     for unit in [CalibUnit::Cm, CalibUnit::Inch] {
-                        if ui.selectable_label(calib.unit == unit, unit.label()).clicked() {
+                        if ui
+                            .selectable_label(calib.unit == unit, unit.label())
+                            .clicked()
+                        {
                             calib.unit = unit;
                         }
                     }
@@ -614,13 +626,17 @@ fn speed(
         };
         if pureplay {
             Row::new("Speed Multiplier")
-                .hover("Raise it if putts come up short in the simulator, lower it if they run long")
+                .hover(
+                    "Raise it if putts come up short in the simulator, lower it if they run long",
+                )
                 .enabled(false)
                 .slider(ui, &mut multiplier, &scale);
             ui.weak(crate::web::specs::PUREPLAY_LOCK_NOTE);
         } else {
             if Row::new("Speed Multiplier")
-                .hover("Raise it if putts come up short in the simulator, lower it if they run long")
+                .hover(
+                    "Raise it if putts come up short in the simulator, lower it if they run long",
+                )
                 .slider(ui, &mut multiplier, &scale)
             {
                 cfg.speed_multiplier = multiplier as f32;
@@ -830,9 +846,60 @@ fn size_label((width, height): (u32, u32), modes: &[CameraMode]) -> String {
     format!("{width} x {height}{name}{fastest}")
 }
 
+/// What the Frame Rate list offers: Automatic, Unlimited, then the rates the
+/// camera reports for the size, fastest first.
+fn frame_rate_options(modes: &[CameraMode], size: (u32, u32)) -> Vec<u32> {
+    let mut options = vec![0, UNLIMITED_FPS];
+    options.extend(offered_rates(modes, size));
+    options
+}
+
+/// The two rows of the processing limit: the switch, and the slider that only
+/// works while it is on. The value stays when the switch goes off.
+fn processing_limit(ui: &mut egui::Ui, cfg: &mut NativePuttingConfig) {
+    Row::new("Limit FPS for Processing")
+        .hover(
+            "Looks at no more than this many frames a second, however fast the camera runs. \
+             Saves processor time. The camera itself is not changed, and replays keep every frame.",
+        )
+        .toggle(ui, &mut cfg.limit_processing_fps);
+    let range = *PROCESSING_FPS_RANGE.start()..=*PROCESSING_FPS_RANGE.end();
+    let scale = Scale {
+        suffix: " fps",
+        ..Scale::new(f64::from(*range.start())..=f64::from(*range.end()), 1.0)
+    };
+    cfg.processing_fps_limit = cfg.processing_fps_limit.clamp(*range.start(), *range.end());
+    let mut value = f64::from(cfg.processing_fps_limit);
+    if Row::new("Processing Limit")
+        .enabled(cfg.limit_processing_fps)
+        .slider(ui, &mut value, &scale)
+    {
+        cfg.processing_fps_limit = value.round() as u32;
+    }
+}
+
+/// "Camera 120 fps" or "Camera 120 fps · processing 60 fps", from the live
+/// rates; only the settings while the camera is not running.
+fn rates_line(snap: &TrackerSnapshot, cfg: &NativePuttingConfig) -> String {
+    if !snap.running || snap.fps < 0.5 {
+        return match cfg.processing_limit() {
+            Some(limit) => format!("Processing is limited to {limit} fps."),
+            None => "Start the camera to see its live frame rate.".to_string(),
+        };
+    }
+    let camera = format!("Camera {:.0} fps", snap.fps);
+    if cfg.processing_limit().is_some() {
+        format!("{camera} · processing {:.0} fps", snap.tracked_fps)
+    } else {
+        camera
+    }
+}
+
 fn rate_label(fps: u32) -> String {
     if fps == 0 {
         "Automatic".to_string()
+    } else if fps == UNLIMITED_FPS {
+        "Unlimited".to_string()
     } else {
         format!("{fps} fps")
     }
@@ -883,6 +950,26 @@ mod tests {
 
     const fn mode(width: u32, height: u32, fps: u32) -> CameraMode {
         CameraMode { width, height, fps }
+    }
+
+    #[test]
+    fn the_frame_rate_list_is_automatic_unlimited_and_the_reported_rates() {
+        assert_eq!(
+            frame_rate_options(&MODES, (1920, 1080)),
+            [0, UNLIMITED_FPS, 120, 60]
+        );
+        assert_eq!(
+            frame_rate_options(&MODES, (3840, 2160)),
+            [0, UNLIMITED_FPS, 30]
+        );
+        // Automatic size: every rate once.
+        assert_eq!(
+            frame_rate_options(&MODES, (0, 0)),
+            [0, UNLIMITED_FPS, 120, 60, 30]
+        );
+        assert_eq!(frame_rate_options(&[], (0, 0)), [0, UNLIMITED_FPS]);
+        assert_eq!(rate_label(UNLIMITED_FPS), "Unlimited");
+        assert_eq!(rate_label(0), "Automatic");
     }
 
     #[test]
@@ -1152,7 +1239,7 @@ mod tests {
                             cfg: &mut cfg,
                             controls: &mut controls,
                             calib_auto: &mut true,
-                        calib: &mut calib_state,
+                            calib: &mut calib_state,
                             ball_picker: &mut BallPicker::default(),
                             pick_ball: &mut false,
                             ball_job_running: false,
@@ -1322,7 +1409,10 @@ mod tests {
         // Enabled when camera runs and no job runs.
         let (_, pos) = run(true, false, Vec::new());
         let (clicked, _) = run(true, false, click(pos).to_vec());
-        assert!(clicked, "clicking enabled Auto-Calibrate fires out.auto_calibrate");
+        assert!(
+            clicked,
+            "clicking enabled Auto-Calibrate fires out.auto_calibrate"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

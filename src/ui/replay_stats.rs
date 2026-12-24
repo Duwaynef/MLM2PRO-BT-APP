@@ -107,12 +107,7 @@ fn worst_spec(stat: &ReplayStat) -> (Option<MetricId>, &'static str, &'static st
     match stat {
         ReplayStat::Result => (None, "Result", "Good", ""),
         ReplayStat::Club => (None, "Club", "00000000", ""),
-        ReplayStat::Metric(id) => (
-            Some(*id),
-            shot_metrics::label_of(*id),
-            "999.9",
-            "rpm",
-        ),
+        ReplayStat::Metric(id) => (Some(*id), shot_metrics::label_of(*id), "999.9", "rpm"),
     }
 }
 
@@ -153,11 +148,7 @@ fn stat_cards(shot: &StoredShot, stats: &[ReplayStat]) -> Vec<StatCard> {
 }
 
 /// One turned-on stat's value of one shot, or `None` when the shot lacks it.
-fn stat_metric(
-    shot: &StoredShot,
-    tiles: &[ShotMetric],
-    stat: &ReplayStat,
-) -> Option<ShotMetric> {
+fn stat_metric(shot: &StoredShot, tiles: &[ShotMetric], stat: &ReplayStat) -> Option<ShotMetric> {
     match stat {
         ReplayStat::Result => Some(ShotMetric {
             id: None,
@@ -208,7 +199,11 @@ fn diff_of(a: &Option<ShotMetric>, b: &Option<ShotMetric>) -> Option<String> {
     Some(format!("{d:+.*}", places as usize))
 }
 
-fn compare_cards(a_shot: &StoredShot, b_shot: &StoredShot, stats: &[ReplayStat]) -> Vec<CompareCard> {
+fn compare_cards(
+    a_shot: &StoredShot,
+    b_shot: &StoredShot,
+    stats: &[ReplayStat],
+) -> Vec<CompareCard> {
     let tiles_a = shot_metrics::tiles(&a_shot.shot);
     let tiles_b = shot_metrics::tiles(&b_shot.shot);
     stats
@@ -233,12 +228,7 @@ fn compare_cards(a_shot: &StoredShot, b_shot: &StoredShot, stats: &[ReplayStat])
 /// both sides can carry, so the packing never depends on the shots being
 /// compared: the widest measurement's value and unit on both sides, and the
 /// widest difference a measurement can carry.
-fn compare_card_sizes(
-    ui: &mut egui::Ui,
-    card: &CompareCard,
-    slim: bool,
-    scale: f32,
-) -> (f32, f32) {
+fn compare_card_sizes(ui: &mut egui::Ui, card: &CompareCard, slim: bool, scale: f32) -> (f32, f32) {
     let (worst_value, worst_unit) = match card.id {
         Some(_) => ("999.9", "rpm"),
         None => match card.label {
@@ -247,7 +237,10 @@ fn compare_card_sizes(
         },
     };
     let worst_diff = card.id.map(|_| "+999.9");
-    let (a, b) = (Some((worst_value, worst_unit)), Some((worst_value, worst_unit)));
+    let (a, b) = (
+        Some((worst_value, worst_unit)),
+        Some((worst_value, worst_unit)),
+    );
     if slim {
         cards::compare_row_card_size(
             ui,
@@ -439,16 +432,9 @@ fn draw_compare_rows(
             ui.spacing_mut().item_spacing.x = gap;
             for (index, w) in row {
                 let card = &cards[*index];
-                let (rect, _) =
-                    ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
-                let a_side = card
-                    .a
-                    .as_ref()
-                    .map(|m| (m.value.as_str(), m.unit));
-                let b_side = card
-                    .b
-                    .as_ref()
-                    .map(|m| (m.value.as_str(), m.unit));
+                let (rect, _) = ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
+                let a_side = card.a.as_ref().map(|m| (m.value.as_str(), m.unit));
+                let b_side = card.b.as_ref().map(|m| (m.value.as_str(), m.unit));
                 let diff = card.diff.as_deref().unwrap_or("—");
                 let response = if slim {
                     cards::card_compare_row(
@@ -476,11 +462,7 @@ fn draw_compare_rows(
                     )
                 };
                 rects.push(rect);
-                let hover = card
-                    .a
-                    .as_ref()
-                    .or(card.b.as_ref())
-                    .and_then(|m| m.hover);
+                let hover = card.a.as_ref().or(card.b.as_ref()).and_then(|m| m.hover);
                 if let Some(hover) = hover {
                     response.on_hover_text(hover);
                 }
@@ -535,14 +517,8 @@ fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, sizing: Sizing) ->
     if slim {
         cards::row_card_size_styled(ui, card.id, label, card.worst_value, card.worst_unit, style)
     } else {
-        let (row_w, label_w, block) = cards::text_sizes_styled(
-            ui,
-            card.id,
-            label,
-            card.worst_value,
-            card.worst_unit,
-            style,
-        );
+        let (row_w, label_w, block) =
+            cards::text_sizes_styled(ui, card.id, label, card.worst_value, card.worst_unit, style);
         (
             row_w.max(label_w) + style.left() + style.right(),
             block + 2.0 * style.pad_y,
@@ -685,7 +661,15 @@ pub fn render_band(
         let cap = (avail_h - BELOW).max(row_h);
         if rows_h > cap {
             capped = true;
-            rows = pack(ui, &cards, slim, (cards_w - SCROLLBAR_W).max(40.0), false, Sizing::Scale(1.0)).0;
+            rows = pack(
+                ui,
+                &cards,
+                slim,
+                (cards_w - SCROLLBAR_W).max(40.0),
+                false,
+                Sizing::Scale(1.0),
+            )
+            .0;
             band_h = cap;
         }
     }
@@ -703,9 +687,29 @@ pub fn render_band(
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     )
-                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0), None));
+                    .show(ui, |ui| {
+                        draw_rows(
+                            ui,
+                            &cards,
+                            &rows,
+                            row_h,
+                            slim,
+                            &mut rects,
+                            Sizing::Scale(1.0),
+                            None,
+                        )
+                    });
             } else {
-                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0), None);
+                draw_rows(
+                    ui,
+                    &cards,
+                    &rows,
+                    row_h,
+                    slim,
+                    &mut rects,
+                    Sizing::Scale(1.0),
+                    None,
+                );
             }
         },
     );
@@ -783,9 +787,8 @@ pub fn render_controls(
         // The size toggle: the Home cards' state button's own toolbar
         // button and bars icon — click cycles Expanded -> Compact -> Slim ->
         // Expanded, right-click opens the menu of the three.
-        let resp = ui.add(
-            theme::toolbar_button("", None).min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
-        );
+        let resp = ui
+            .add(theme::toolbar_button("", None).min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)));
         crate::ui::draw_cards_icon(
             ui.painter(),
             resp.rect,
@@ -840,10 +843,7 @@ pub fn render_controls(
             // is clicked on release, a frame or two after its press. The same
             // rule the Compare menu follows.
             let outside = ui.ctx().input(|i| {
-                let pos = i
-                    .pointer
-                    .interact_pos()
-                    .unwrap_or(egui::pos2(-99.0, -99.0));
+                let pos = i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0));
                 i.key_pressed(egui::Key::Escape)
                     || (i.pointer.any_released()
                         && !anchor.contains(pos)
@@ -903,8 +903,7 @@ pub(crate) fn draw_rows(
             let used: f32 = rows
                 .first()
                 .map(|r| {
-                    r.iter().map(|(_, w)| *w).sum::<f32>()
-                        + (r.len() as f32 - 1.0).max(0.0) * gap
+                    r.iter().map(|(_, w)| *w).sum::<f32>() + (r.len() as f32 - 1.0).max(0.0) * gap
                 })
                 .unwrap_or(0.0);
             // The leftover goes into the gaps *between* the tiles: a row of
@@ -930,8 +929,7 @@ pub(crate) fn draw_rows(
             ui.spacing_mut().item_spacing.x = gap + extra;
             for (index, w) in row {
                 let card = &cards[*index];
-                let (rect, _) =
-                    ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
+                let (rect, _) = ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
                 let style = sizing.style(slim);
                 let response = if slim {
                     cards::card_row_styled(ui, card.metric.as_ref(), card.id, rect, style)
@@ -1052,14 +1050,33 @@ mod tests {
     /// card draws the dash.
     #[test]
     fn the_difference_reads_with_the_values_own_decimals_and_sign() {
-        assert_eq!(diff_of(&metric("113.0"), &metric("108.2")).as_deref(), Some("+4.8"));
-        assert_eq!(diff_of(&metric("108.2"), &metric("113.0")).as_deref(), Some("-4.8"));
-        assert_eq!(diff_of(&metric("113.0"), &metric("113.0")).as_deref(), Some("0"));
-        assert_eq!(diff_of(&metric("113"), &metric("108.24")).as_deref(), Some("+4.76"));
-        assert_eq!(diff_of(&metric("-2.5"), &metric("1.25")).as_deref(), Some("-3.75"));
+        assert_eq!(
+            diff_of(&metric("113.0"), &metric("108.2")).as_deref(),
+            Some("+4.8")
+        );
+        assert_eq!(
+            diff_of(&metric("108.2"), &metric("113.0")).as_deref(),
+            Some("-4.8")
+        );
+        assert_eq!(
+            diff_of(&metric("113.0"), &metric("113.0")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            diff_of(&metric("113"), &metric("108.24")).as_deref(),
+            Some("+4.76")
+        );
+        assert_eq!(
+            diff_of(&metric("-2.5"), &metric("1.25")).as_deref(),
+            Some("-3.75")
+        );
         assert_eq!(diff_of(&None, &metric("1")), None);
         assert_eq!(diff_of(&metric("1"), &None), None);
-        assert_eq!(diff_of(&metric("Good"), &metric("Fail")), None, "not numbers");
+        assert_eq!(
+            diff_of(&metric("Good"), &metric("Fail")),
+            None,
+            "not numbers"
+        );
     }
 
     /// The compare cards of the turned-on list, in the user's order: every
@@ -1088,9 +1105,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let stats = vec![ReplayStat::Result, ReplayStat::Metric(
-            crate::ui::shot_metrics::MetricId::BallSpeed,
-        )];
+        let stats = vec![
+            ReplayStat::Result,
+            ReplayStat::Metric(crate::ui::shot_metrics::MetricId::BallSpeed),
+        ];
         let cards = compare_cards(&a, &b, &stats);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].label, "Result");
@@ -1130,8 +1148,7 @@ mod tests {
             })
         };
         let menu_open = |ctx: &egui::Context| {
-            ctx.data(|d| d
-                .get_temp::<egui::Rect>(egui::Id::new("replay_stats_menu")))
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("replay_stats_menu")))
                 .is_some()
         };
         let button = |pressed, pos| egui::Event::PointerButton {

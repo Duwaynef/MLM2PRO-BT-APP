@@ -171,8 +171,8 @@ mod tests {
             0x08, 0x00, 0x00, 0x00, 0x00, // 8-bit grey
             0x3A, 0x7E, 0x9B, 0x55, // IHDR CRC
             0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, // IDAT, 10 bytes
-            0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01,
-            0x48, 0xAF, 0xA4, 0x71, // IDAT CRC
+            0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x48, 0xAF, 0xA4,
+            0x71, // IDAT CRC
             0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, // IEND
             0xAE, 0x42, 0x60, 0x82, // IEND CRC
         ]
@@ -198,7 +198,9 @@ mod tests {
     #[test]
     fn reserved_device_stems_are_not_icon_names() {
         // Windows device names resolve to a device, not a file: never icons.
-        for name in ["CON.png", "con.png", "NUL.svg", "PRN.png", "AUX.svg", "COM1.png", "lpt9.svg"] {
+        for name in [
+            "CON.png", "con.png", "NUL.svg", "PRN.png", "AUX.svg", "COM1.png", "lpt9.svg",
+        ] {
             assert!(!valid_name(name), "{name} must be refused");
         }
         // COM10 / LPT10 are not reserved (only 1-9), and ordinary names pass.

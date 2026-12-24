@@ -2,12 +2,12 @@
 //! against a unit that serves one client at a time like the real one.
 
 use super::*;
+use crate::launch_monitor::mlm2pro::bootstrap::serve_server_seed;
 use crate::launch_monitor::mlm2pro::curvezmq::tests::{
     accept_curve_handshake, read_client_message, send_message, AcceptedCurve,
 };
 use crate::launch_monitor::mlm2pro::curvezmq::z85_encode;
 use crate::launch_monitor::mlm2pro::file_transfer::{crc32, ZmqClipSource};
-use crate::launch_monitor::mlm2pro::bootstrap::serve_server_seed;
 use crate::measurement::ShotRecord;
 use crate::state::BackendCommand;
 use crate::video::{ShotClipAnnouncement, ShotClipDownload, ShotClipSource};
@@ -107,7 +107,13 @@ impl Unit {
             .collect();
         let requests = Requests::default();
         let tasks = vec![
-            tokio::spawn(run_unit(data, server_private, files, broken, requests.clone())),
+            tokio::spawn(run_unit(
+                data,
+                server_private,
+                files,
+                broken,
+                requests.clone(),
+            )),
             tokio::spawn(async move {
                 loop {
                     serve_server_seed(&keys, &server_z85).await;
@@ -206,7 +212,8 @@ async fn both_videos_of_a_shot_arrive_although_the_unit_serves_one_client() {
     let mut client = RdcZmqClient::new(ctx.clone());
     client.transfer_ports = unit.ports;
 
-    let event = |id: u64, name: &str| json!({ "EventID": id, "Data": { "FileName": name, "Fps": 40 } });
+    let event =
+        |id: u64, name: &str| json!({ "EventID": id, "Data": { "FileName": name, "Fps": 40 } });
     client.handle_file_ready(&event(9012, SWING), "127.0.0.1");
     while unit.requests().is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -217,18 +224,17 @@ async fn both_videos_of_a_shot_arrive_although_the_unit_serves_one_client() {
         let clip = next_clip(&mut rx).await;
         assert_eq!(clip.angle, Some(angle), "in the order they were announced");
         // As the backend does it.
-        let attached =
-            ctx.attach_shot_video(
-                clip.shot_id.as_deref(),
-                clip.fps,
-                &clip.path,
-                clip.angle,
-                clip.impact_frame,
-                crate::state::ClipExtras {
-                    overlay: clip.overlay.as_ref(),
-                    details: clip.details.as_deref(),
-                },
-            );
+        let attached = ctx.attach_shot_video(
+            clip.shot_id.as_deref(),
+            clip.fps,
+            &clip.path,
+            clip.angle,
+            clip.impact_frame,
+            crate::state::ClipExtras {
+                overlay: clip.overlay.as_ref(),
+                details: clip.details.as_deref(),
+            },
+        );
         let shot = ctx.snapshot().shot_store[0].clone();
         assert_eq!(attached.as_ref(), Some(&shot.id));
         assert_eq!(shot.video_count(), angle as usize);
@@ -270,7 +276,11 @@ async fn a_transfer_that_keeps_failing_is_given_up_without_leftovers() {
         .expect_err("never in step");
     let error = error.to_string();
     assert!(error.contains("expected 1, received 0"), "{error}");
-    assert_eq!(unit.requests(), [SWING, SWING, SWING, SWING], "four attempts");
+    assert_eq!(
+        unit.requests(),
+        [SWING, SWING, SWING, SWING],
+        "four attempts"
+    );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     // The logger and the shot-store worker write asynchronously: flush and
     // drain before the folder goes.

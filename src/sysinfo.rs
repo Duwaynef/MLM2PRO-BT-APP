@@ -50,7 +50,10 @@ fn format_bytes(bytes: u64) -> String {
     if gib >= 1.0 {
         format!("{gib:.1} GB")
     } else {
-        format!("{} MB", ((bytes as f64) / (1024.0 * 1024.0)).max(1.0) as u64)
+        format!(
+            "{} MB",
+            ((bytes as f64) / (1024.0 * 1024.0)).max(1.0) as u64
+        )
     }
 }
 
@@ -230,9 +233,7 @@ fn platform_total_ram_bytes() -> Option<u64> {
 #[cfg(windows)]
 fn platform_total_ram_bytes() -> Option<u64> {
     unsafe {
-        use windows_sys::Win32::System::SystemInformation::{
-            GlobalMemoryStatusEx, MEMORYSTATUSEX,
-        };
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut status) == 0 {
@@ -272,8 +273,11 @@ fn platform_physical_cores() -> Option<usize> {
             return None;
         }
         let mut buf = vec![0u8; len as usize];
-        if GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len)
-            == 0
+        if GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        ) == 0
         {
             return None;
         }
@@ -340,8 +344,7 @@ fn platform_os_name() -> String {
 #[cfg(windows)]
 fn platform_os_name() -> String {
     const BASE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-    let mut line =
-        win::read_string(BASE, "ProductName").unwrap_or_else(|| "Windows".to_string());
+    let mut line = win::read_string(BASE, "ProductName").unwrap_or_else(|| "Windows".to_string());
     if let Some(version) = win::read_string(BASE, "DisplayVersion") {
         line.push(' ');
         line.push_str(&version);
@@ -510,8 +513,13 @@ mod win {
         unsafe {
             let mut class_key: HKEY = 0;
             let key = wide(DISPLAY_CLASS_KEY);
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut class_key)
-                != ERROR_SUCCESS
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                0,
+                KEY_READ,
+                &mut class_key,
+            ) != ERROR_SUCCESS
             {
                 return Vec::new();
             }
@@ -618,7 +626,10 @@ mod tests {
         }
         assert_eq!(parse_cpuinfo_cores(&text), Some(8));
         // No core id at all: nothing to count.
-        assert_eq!(parse_cpuinfo_cores("processor\t: 0\nmodel name\t: X\n"), None);
+        assert_eq!(
+            parse_cpuinfo_cores("processor\t: 0\nmodel name\t: X\n"),
+            None
+        );
     }
 
     #[test]
@@ -643,7 +654,10 @@ mod tests {
     #[test]
     fn ram_formats_readably() {
         assert_eq!(format_bytes(16 * 1024 * 1024 * 1024), "16.0 GB");
-        assert_eq!(format_bytes(15 * 1024 * 1024 * 1024 + 512 * 1024 * 1024), "15.5 GB");
+        assert_eq!(
+            format_bytes(15 * 1024 * 1024 * 1024 + 512 * 1024 * 1024),
+            "15.5 GB"
+        );
         assert!(format_bytes(512 * 1024 * 1024).ends_with(" MB"));
     }
 
@@ -690,7 +704,10 @@ mod tests {
         assert!(line.contains("cores /"), "{line}");
         assert!(line.contains("threads"), "{line}");
         assert!(!line.contains("RAM: unknown"), "{line}");
-        assert!(!line.contains("GPU: unknown"), "the GPU name should be found: {line}");
+        assert!(
+            !line.contains("GPU: unknown"),
+            "the GPU name should be found: {line}"
+        );
         assert!(!line.contains('\\'), "no paths in the line: {line}");
         for var in ["COMPUTERNAME", "USERNAME"] {
             if let Ok(value) = std::env::var(var) {

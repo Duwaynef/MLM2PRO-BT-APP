@@ -169,17 +169,18 @@ pub fn load(shots: &Path, stored: &StoredShot) -> Option<Arc<ImpactOverlay>> {
 pub fn save(shots: &Path, stored: &StoredShot, overlay: &ImpactOverlay) -> Result<(), String> {
     let path = side_car_path(shots, stored);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let json =
-        serde_json::to_vec_pretty(overlay).map_err(|e| format!("cannot serialize: {e}"))?;
+    let json = serde_json::to_vec_pretty(overlay).map_err(|e| format!("cannot serialize: {e}"))?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| SIDE_CAR_FILE.to_string());
     let temp = path.with_file_name(format!("{file_name}.part"));
     std::fs::write(&temp, &json).map_err(|e| format!("cannot write {}: {e}", temp.display()))?;
-    std::fs::rename(&temp, &path).map_err(|e| format!("cannot rename into {}: {e}", path.display()))?;
+    std::fs::rename(&temp, &path)
+        .map_err(|e| format!("cannot rename into {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -257,8 +258,14 @@ pub fn draw_tile(
             painter.circle_stroke(c, r, stroke);
             // The crosshair arms mark the exact centre inside the circle.
             let arm = (r * 0.5).max(2.0);
-            painter.line_segment([c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
-            painter.line_segment([c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)], stroke);
+            painter.line_segment(
+                [c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)],
+                stroke,
+            );
         }
     }
     if toggles.clubhead {
@@ -268,8 +275,7 @@ pub fn draw_tile(
             if let Some(club) = &f.club {
                 let at_p = |p: [f32; 2]| at(p[0], p[1]);
                 if club.contour.len() > 2 {
-                    let mut pts: Vec<egui::Pos2> =
-                        club.contour.iter().map(|p| at_p(*p)).collect();
+                    let mut pts: Vec<egui::Pos2> = club.contour.iter().map(|p| at_p(*p)).collect();
                     pts.push(pts[0]); // closed
                     painter.add(egui::Shape::line(
                         pts,
@@ -415,10 +421,16 @@ mod tests {
     fn the_mappings_match_the_pixels() {
         // Mirrored logical -> video: u = 479 - y, v = x.
         let [u, v] = logical_to_video(494.5, 236.5);
-        assert!((u - 242.5).abs() < 0.01 && (v - 494.5).abs() < 0.01, "{u}, {v}");
+        assert!(
+            (u - 242.5).abs() < 0.01 && (v - 494.5).abs() < 0.01,
+            "{u}, {v}"
+        );
         // True image -> video: u = 479 - y, v = 639 - x.
         let [u, v] = image_to_video(10.0, 20.0);
-        assert!((u - 459.0).abs() < 0.01 && (v - 629.0).abs() < 0.01, "{u}, {v}");
+        assert!(
+            (u - 459.0).abs() < 0.01 && (v - 629.0).abs() < 0.01,
+            "{u}, {v}"
+        );
         // Every mapped corner of a full GS frame stays inside the video.
         for (x, y) in [(0.0, 0.0), (639.0, 0.0), (0.0, 479.0), (639.0, 479.0)] {
             for [u, v] in [logical_to_video(x, y), image_to_video(x, y)] {
@@ -442,12 +454,20 @@ mod tests {
             frames: vec![
                 OverlayFrame {
                     frame: 0,
-                    ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                    ball: Some(BallDot {
+                        u: 242.5,
+                        v: 494.5,
+                        r: 25.0,
+                    }),
                     club: None,
                 },
                 OverlayFrame {
                     frame: 11,
-                    ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                    ball: Some(BallDot {
+                        u: 240.0,
+                        v: 435.0,
+                        r: 25.0,
+                    }),
                     club: None,
                 },
             ],
@@ -512,12 +532,20 @@ mod tests {
             frames: vec![
                 OverlayFrame {
                     frame: 0,
-                    ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                    ball: Some(BallDot {
+                        u: 242.5,
+                        v: 494.5,
+                        r: 25.0,
+                    }),
                     club: None,
                 },
                 OverlayFrame {
                     frame: 11,
-                    ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                    ball: Some(BallDot {
+                        u: 240.0,
+                        v: 435.0,
+                        r: 25.0,
+                    }),
                     club: Some(ClubPose {
                         head: Some([159.8, 224.4]),
                         toe: Some([203.5, 260.1]),
@@ -533,10 +561,8 @@ mod tests {
             ],
         };
         let empty = ImpactOverlay::default();
-        let rect =
-            egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(240.0, 320.0));
-        let degenerate =
-            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(240.0, 320.0));
+        let degenerate = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let painter = ui.painter();
@@ -580,7 +606,11 @@ mod tests {
             spin_confident: None,
             frames: vec![OverlayFrame {
                 frame: 11,
-                ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                ball: Some(BallDot {
+                    u: 240.0,
+                    v: 435.0,
+                    r: 25.0,
+                }),
                 club: Some(ClubPose {
                     head: Some([159.8, 224.4]),
                     toe: Some([203.5, 260.1]),
@@ -614,9 +644,21 @@ mod tests {
             .shapes
             .len()
         };
-        let both_off = shape_count(Toggles { badge: false, ball_tracer: false, clubhead: false });
-        let tracer_only = shape_count(Toggles { badge: false, ball_tracer: true, clubhead: false });
-        let clubhead_only = shape_count(Toggles { badge: false, ball_tracer: false, clubhead: true });
+        let both_off = shape_count(Toggles {
+            badge: false,
+            ball_tracer: false,
+            clubhead: false,
+        });
+        let tracer_only = shape_count(Toggles {
+            badge: false,
+            ball_tracer: true,
+            clubhead: false,
+        });
+        let clubhead_only = shape_count(Toggles {
+            badge: false,
+            ball_tracer: false,
+            clubhead: true,
+        });
         assert!(tracer_only > both_off, "the ball tracer draws");
         assert!(
             clubhead_only > both_off,

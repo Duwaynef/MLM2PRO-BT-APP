@@ -225,8 +225,14 @@ fn classify(name: &str, ports: &[u16]) -> (FoundSimulator, String) {
 /// the OpenConnect simulators, never one of them by assumption.
 pub(crate) fn by_port(port: u16) -> (FoundSimulator, String) {
     match port {
-        PUREPLAY_CONNECT_PORT => (FoundSimulator::PureplayConnect, "Pureplay (port 9760)".into()),
-        INFINITE_TEES_PORT => (FoundSimulator::InfiniteTees, "Infinite Tees (port 999)".into()),
+        PUREPLAY_CONNECT_PORT => (
+            FoundSimulator::PureplayConnect,
+            "Pureplay (port 9760)".into(),
+        ),
+        INFINITE_TEES_PORT => (
+            FoundSimulator::InfiniteTees,
+            "Infinite Tees (port 999)".into(),
+        ),
         MUNI_GOLF_PORT => (FoundSimulator::MuniGolf, "Muni Golf (port 9210)".into()),
         other => (
             FoundSimulator::Generic,
@@ -402,7 +408,8 @@ fn probe(ports: &[u16]) -> Vec<RawListener> {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
             let addr = SocketAddr::new(ip, port);
-            let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+            let Ok(stream) =
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
             else {
                 continue;
             };
@@ -458,7 +465,9 @@ fn parse_lsof_listeners(text: &str, ports: &[u16]) -> Vec<RawListener> {
                 .trim_end_matches(']');
             match text {
                 "" => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                other => other.parse::<IpAddr>().unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
+                other => other
+                    .parse::<IpAddr>()
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
             }
         };
         out.push(RawListener {
@@ -594,7 +603,7 @@ fn set_is_new(open: &HashSet<u16>, last: &Option<HashSet<u16>>) -> bool {
 /// Everything platform specific lives here.
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{connect_addr, RawListener, HashSet};
+    use super::{connect_addr, HashSet, RawListener};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
@@ -626,7 +635,11 @@ mod platform {
     /// The owners become pids: one pass over `/proc/<pid>/fd` for all socket
     /// inodes at once, cached. Permission errors are ignored.
     pub fn resolve_owners(listeners: &[RawListener]) -> Vec<RawListener> {
-        let inodes: Vec<u64> = listeners.iter().filter(|l| l.owner != 0).map(|l| l.owner).collect();
+        let inodes: Vec<u64> = listeners
+            .iter()
+            .filter(|l| l.owner != 0)
+            .map(|l| l.owner)
+            .collect();
         if inodes.is_empty() {
             return listeners.to_vec();
         }
@@ -761,7 +774,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{RawListener, HashSet};
+    use super::{HashSet, RawListener};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -849,7 +862,9 @@ mod platform {
         for i in 0..entries {
             let row = &buffer[4 + i * row_size..4 + (i + 1) * row_size];
             if family == AF_INET {
-                let row = unsafe { std::ptr::read_unaligned(row.as_ptr().cast::<MIB_TCPROW_OWNER_PID>()) };
+                let row = unsafe {
+                    std::ptr::read_unaligned(row.as_ptr().cast::<MIB_TCPROW_OWNER_PID>())
+                };
                 if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
                     continue;
                 }
@@ -861,7 +876,9 @@ mod platform {
                     owner: u64::from(row.dwOwningPid),
                 });
             } else {
-                let row = unsafe { std::ptr::read_unaligned(row.as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>()) };
+                let row = unsafe {
+                    std::ptr::read_unaligned(row.as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>())
+                };
                 if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
                     continue;
                 }
@@ -924,7 +941,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{connect_addr, set_is_new, RawListener, HashSet};
+    use super::{connect_addr, set_is_new, HashSet, RawListener};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -1148,9 +1165,7 @@ pub fn searchable(oc: &crate::settings::OpenConnectSettings) -> bool {
     }
     let address = oc.gs_pro_ip.trim();
     address.eq_ignore_ascii_case("localhost")
-        || address
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || address.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The target the settings point at, for choices without a search. The wire
@@ -1204,16 +1219,13 @@ mod tests {
    3: 0100007F:0399 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 broken 1 100 0 0 10 0\n";
         let mut out = Vec::new();
         let read = parse_listener_table(text, false, &mut out);
-        assert_eq!(read, 4, "the header is not a row; the broken row was examined");
+        assert_eq!(
+            read, 4,
+            "the header is not a row; the broken row was examined"
+        );
         assert_eq!(out.len(), 2, "only listening rows with a usable inode");
-        assert_eq!(
-            out[0],
-            raw(921, IpAddr::V4(Ipv4Addr::LOCALHOST), 111)
-        );
-        assert_eq!(
-            out[1],
-            raw(9210, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 222)
-        );
+        assert_eq!(out[0], raw(921, IpAddr::V4(Ipv4Addr::LOCALHOST), 111));
+        assert_eq!(out[1], raw(9210, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 222));
     }
 
     #[test]
@@ -1226,14 +1238,8 @@ mod tests {
         let mut out = Vec::new();
         let read = parse_listener_table(text, true, &mut out);
         assert_eq!(read, 2);
-        assert_eq!(
-            out[0],
-            raw(9776, IpAddr::V6(Ipv6Addr::LOCALHOST), 444)
-        );
-        assert_eq!(
-            out[1],
-            raw(981, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 555)
-        );
+        assert_eq!(out[0], raw(9776, IpAddr::V6(Ipv6Addr::LOCALHOST), 444));
+        assert_eq!(out[1], raw(981, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 555));
     }
 
     #[test]
@@ -1251,11 +1257,17 @@ mod tests {
         // The real command line is NUL-separated: one argument per entry,
         // so a name with a space is one argument and keeps its space.
         assert_eq!(
-            program_file("wine", "/home/u/.wine/drive_c/GSPro/GSPro.exe\0--port 921\0"),
+            program_file(
+                "wine",
+                "/home/u/.wine/drive_c/GSPro/GSPro.exe\0--port 921\0"
+            ),
             "GSPro.exe"
         );
         assert_eq!(
-            program_file("wineserver", "wine\0/home/u/.wine/drive_c/GSPro/GS Pro.exe\0\0"),
+            program_file(
+                "wineserver",
+                "wine\0/home/u/.wine/drive_c/GSPro/GS Pro.exe\0\0"
+            ),
             "GS Pro.exe"
         );
         // No .exe argument: the comm name stands. Arguments never name the
@@ -1317,13 +1329,11 @@ mod tests {
         let wild = out.iter().find(|l| l.port == 999).unwrap();
         assert_eq!(wild.owner, 303);
         assert!(wild.address.is_unspecified());
-        assert!(
-            parse_lsof_listeners(
-                "COMMAND   PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME\n",
-                &[921]
-            )
-            .is_empty()
-        );
+        assert!(parse_lsof_listeners(
+            "COMMAND   PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME\n",
+            &[921]
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1348,11 +1358,17 @@ mod tests {
         // The weak names are left to the known port.
         assert_eq!(
             classify("server.exe", &[999]),
-            (FoundSimulator::InfiniteTees, "Infinite Tees (port 999)".to_string())
+            (
+                FoundSimulator::InfiniteTees,
+                "Infinite Tees (port 999)".to_string()
+            )
         );
         assert_eq!(
             classify("server.exe", &[9210]),
-            (FoundSimulator::MuniGolf, "Muni Golf (port 9210)".to_string())
+            (
+                FoundSimulator::MuniGolf,
+                "Muni Golf (port 9210)".to_string()
+            )
         );
         assert_eq!(
             classify("server.exe", &[921]),
@@ -1360,7 +1376,10 @@ mod tests {
         );
         assert_eq!(
             classify("server.exe", &[4321]),
-            (FoundSimulator::Generic, "Simulator on port 4321".to_string())
+            (
+                FoundSimulator::Generic,
+                "Simulator on port 4321".to_string()
+            )
         );
         // MaxBogey names its own program, in any case, on any port.
         assert_eq!(
@@ -1387,7 +1406,10 @@ mod tests {
         let targets = targets_from(listeners, &names, &HashMap::new(), 999_999, 0);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].simulator, FoundSimulator::PureplayConnect);
-        assert_eq!(targets[0].port, 9760, "the 9760 listener represents the group");
+        assert_eq!(
+            targets[0].port, 9760,
+            "the 9760 listener represents the group"
+        );
         assert_eq!(targets[0].addr, "127.0.0.1");
         assert_eq!(targets[0].label, "Pureplay");
     }
@@ -1434,7 +1456,10 @@ mod tests {
         lsof.insert(999u16, "InfiniteTees".to_string());
         let targets = targets_from(listeners.clone(), &none, &lsof, 999_999, 0);
         assert_eq!(targets[0].simulator, FoundSimulator::InfiniteTees);
-        assert_eq!(targets[0].addr, "127.0.0.1", "a wildcard connects via loopback");
+        assert_eq!(
+            targets[0].addr, "127.0.0.1",
+            "a wildcard connects via loopback"
+        );
         // Without the name the port labels it.
         let targets = targets_from(listeners, &none, &HashMap::new(), 999_999, 0);
         assert_eq!(targets[0].simulator, FoundSimulator::InfiniteTees);
@@ -1446,11 +1471,20 @@ mod tests {
     #[test]
     fn lsof_runs_only_on_a_new_port_set() {
         let open: HashSet<u16> = [921].into_iter().collect();
-        assert!(!set_is_new(&HashSet::new(), &None), "nothing open: nothing to run for");
+        assert!(
+            !set_is_new(&HashSet::new(), &None),
+            "nothing open: nothing to run for"
+        );
         assert!(set_is_new(&open, &None), "the first open set runs it");
-        assert!(!set_is_new(&open, &Some(open.clone())), "an unchanged set reuses the names");
+        assert!(
+            !set_is_new(&open, &Some(open.clone())),
+            "an unchanged set reuses the names"
+        );
         let other: HashSet<u16> = [921, 999].into_iter().collect();
-        assert!(set_is_new(&open, &Some(other)), "a changed set runs it again");
+        assert!(
+            set_is_new(&open, &Some(other)),
+            "a changed set runs it again"
+        );
     }
 
     // ---- The scan itself ----
@@ -1476,7 +1510,11 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let targets = scan(&[port]);
-        assert_eq!(targets.len(), 1, "our own listener must be found: {targets:?}");
+        assert_eq!(
+            targets.len(),
+            1,
+            "our own listener must be found: {targets:?}"
+        );
         assert_eq!(targets[0].port, port);
         assert_eq!(targets[0].addr, "127.0.0.1");
         // The test binary is not a known simulator: the port labels it, and
@@ -1526,7 +1564,11 @@ mod tests {
                 vec![5555],
                 "{sim:?} scans only the user port"
             );
-            assert_eq!(settings_target(&oc).port, 5555, "{sim:?} connects to the user port");
+            assert_eq!(
+                settings_target(&oc).port,
+                5555,
+                "{sim:?} connects to the user port"
+            );
         }
 
         // The relay's own port is never one of them.
@@ -1566,7 +1608,10 @@ mod tests {
             simulator_choice_for_port(INFINITE_TEES_PORT),
             Simulator::InfiniteTees
         );
-        assert_eq!(simulator_choice_for_port(MUNI_GOLF_PORT), Simulator::MuniGolf);
+        assert_eq!(
+            simulator_choice_for_port(MUNI_GOLF_PORT),
+            Simulator::MuniGolf
+        );
         // A port nobody knows is Custom; GSPro still names 921, which
         // MaxBogey and Pureplay OpenConnect share (same OpenConnect JSON).
         assert_eq!(simulator_choice_for_port(5555), Simulator::Custom);
@@ -1595,6 +1640,9 @@ mod tests {
         assert_eq!(out[19_999].port, 921);
         // Generous bound: debug builds are slow; the point is catching a
         // per-line allocation blow-up or an accidental quadratic behaviour.
-        assert!(elapsed < Duration::from_secs(5), "20k rows took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "20k rows took {elapsed:?}"
+        );
     }
 }

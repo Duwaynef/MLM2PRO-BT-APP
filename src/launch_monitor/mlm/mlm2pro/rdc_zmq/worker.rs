@@ -9,15 +9,15 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::launch_monitor::mlm2pro::curvezmq::{CurveClientPair, CurveDealer};
 use crate::launch_monitor::mlm2pro::bootstrap::LinkProfile;
+use crate::launch_monitor::mlm2pro::curvezmq::{CurveClientPair, CurveDealer};
 use crate::logger::LogLevel;
 use crate::measurement::map_gspro_club_to_mlm;
 
 use super::camera::CameraState;
 use super::chain::{
     apply_cancel_rearm, apply_power_off_event, apply_sleep_event, cancel_arm_retry,
-    session_sync_ready, HandshakeRepairFuture, ChainStage, RdcChain,
+    session_sync_ready, ChainStage, HandshakeRepairFuture, RdcChain,
 };
 use super::envelope::open_inbound_envelope;
 use super::protocol::{
@@ -68,7 +68,8 @@ impl RdcZmqClient {
                     "RDC: using pre-registered CurveZMQ client identity (pub len={} [REDACTED])",
                     keys.public_z85().len()
                 ));
-                CurveDealer::connect_with_keys(addr, &server_seed_z85, HANDSHAKE_TIMEOUT, keys).await
+                CurveDealer::connect_with_keys(addr, &server_seed_z85, HANDSHAKE_TIMEOUT, keys)
+                    .await
             }
             None => CurveDealer::connect(addr, &server_seed_z85, HANDSHAKE_TIMEOUT).await,
         }
@@ -294,7 +295,9 @@ impl RdcZmqClient {
                     _ = tick.tick() => heartbeat_due = true,
                 }
 
-                if handshake_repair.is_some() && (chain.halted || chain.stage != ChainStage::Handshake) {
+                if handshake_repair.is_some()
+                    && (chain.halted || chain.stage != ChainStage::Handshake)
+                {
                     // A late `9039` advanced the chain, or the device went away.
                     handshake_repair = None;
                     chain.handshake_repair_needed = false;
@@ -583,10 +586,18 @@ impl RdcZmqClient {
                     self.handle_power_off(chain, "DeviceDisconnected", &message);
                 }
                 Some(RdcEvent::LowBattery) => {
-                    self.handle_battery_warning("LowBattery", "BATTERY LOW, CHARGE THE MLM2PRO", &message);
+                    self.handle_battery_warning(
+                        "LowBattery",
+                        "BATTERY LOW, CHARGE THE MLM2PRO",
+                        &message,
+                    );
                 }
                 Some(RdcEvent::CriticalBattery) => {
-                    self.handle_battery_warning("CriticalBattery", "BATTERY ALMOST EMPTY, CHARGE THE MLM2PRO", &message);
+                    self.handle_battery_warning(
+                        "CriticalBattery",
+                        "BATTERY ALMOST EMPTY, CHARGE THE MLM2PRO",
+                        &message,
+                    );
                 }
                 Some(RdcEvent::HeatWarning) => {
                     self.handle_heat_warning(&message);
@@ -616,7 +627,13 @@ impl RdcZmqClient {
                     self.log_full(&format!("evt{other}"), &redact_value_to_string(&message));
                 }
                 None => {
-                    self.handle_command_reply(&message, creds, ble_session_seed, chain, &mut outbox);
+                    self.handle_command_reply(
+                        &message,
+                        creds,
+                        ble_session_seed,
+                        chain,
+                        &mut outbox,
+                    );
                 }
             }
         }

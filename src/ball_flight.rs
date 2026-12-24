@@ -43,8 +43,7 @@ pub struct Flight {
 ///
 /// `None` for putts, misreads and anything else that does not fly.
 pub fn estimate_carry_yards(ball_speed_mph: f64, vla_deg: f64, spin_rpm: f64) -> Option<f64> {
-    flight(ball_speed_mph, vla_deg, spin_rpm, 0.0)
-        .and_then(|f| f.path.last().map(|(x, _, _)| *x))
+    flight(ball_speed_mph, vla_deg, spin_rpm, 0.0).and_then(|f| f.path.last().map(|(x, _, _)| *x))
 }
 
 /// The flight in three dimensions from the launch conditions: ball speed,
@@ -111,7 +110,11 @@ pub fn flight(
         vx += ax * STEP_SECS;
         vy += ay * STEP_SECS;
         spin *= 1.0 - STEP_SECS / SPIN_DECAY_SECS;
-        path.push((x / METERS_PER_YARD, y / METERS_PER_YARD, z / METERS_PER_YARD));
+        path.push((
+            x / METERS_PER_YARD,
+            y / METERS_PER_YARD,
+            z / METERS_PER_YARD,
+        ));
     }
     None
 }
@@ -128,28 +131,196 @@ mod tests {
     /// averages, read from TrackMan's own tables: 12 PGA and 11 LPGA rows)
     /// plus the five published rows the carry estimate was first fitted to.
     const ROWS: [Row; 28] = [
-        ("PGA driver", 171.0, 10.4, 2545.0, 282.0, Some(35.0), Some(39.0)),
-        ("PGA 3-wood", 162.0, 9.3, 3663.0, 249.0, Some(32.0), Some(44.0)),
-        ("PGA 5-wood", 156.0, 9.7, 4322.0, 236.0, Some(33.0), Some(48.0)),
-        ("PGA hybrid", 149.0, 10.2, 4587.0, 231.0, Some(31.0), Some(49.0)),
-        ("PGA 3-iron", 145.0, 10.3, 4404.0, 218.0, Some(30.0), Some(48.0)),
-        ("PGA 4-iron", 140.0, 10.8, 4782.0, 209.0, Some(31.0), Some(49.0)),
-        ("PGA 5-iron", 135.0, 11.9, 5280.0, 199.0, Some(33.0), Some(50.0)),
-        ("PGA 6-iron", 130.0, 14.0, 6204.0, 188.0, Some(32.0), Some(50.0)),
-        ("PGA 7-iron", 123.0, 16.1, 7124.0, 176.0, Some(34.0), Some(51.0)),
-        ("PGA 8-iron", 118.0, 17.8, 8078.0, 164.0, Some(33.0), Some(51.0)),
-        ("PGA 9-iron", 112.0, 20.0, 8793.0, 152.0, Some(32.0), Some(52.0)),
+        (
+            "PGA driver",
+            171.0,
+            10.4,
+            2545.0,
+            282.0,
+            Some(35.0),
+            Some(39.0),
+        ),
+        (
+            "PGA 3-wood",
+            162.0,
+            9.3,
+            3663.0,
+            249.0,
+            Some(32.0),
+            Some(44.0),
+        ),
+        (
+            "PGA 5-wood",
+            156.0,
+            9.7,
+            4322.0,
+            236.0,
+            Some(33.0),
+            Some(48.0),
+        ),
+        (
+            "PGA hybrid",
+            149.0,
+            10.2,
+            4587.0,
+            231.0,
+            Some(31.0),
+            Some(49.0),
+        ),
+        (
+            "PGA 3-iron",
+            145.0,
+            10.3,
+            4404.0,
+            218.0,
+            Some(30.0),
+            Some(48.0),
+        ),
+        (
+            "PGA 4-iron",
+            140.0,
+            10.8,
+            4782.0,
+            209.0,
+            Some(31.0),
+            Some(49.0),
+        ),
+        (
+            "PGA 5-iron",
+            135.0,
+            11.9,
+            5280.0,
+            199.0,
+            Some(33.0),
+            Some(50.0),
+        ),
+        (
+            "PGA 6-iron",
+            130.0,
+            14.0,
+            6204.0,
+            188.0,
+            Some(32.0),
+            Some(50.0),
+        ),
+        (
+            "PGA 7-iron",
+            123.0,
+            16.1,
+            7124.0,
+            176.0,
+            Some(34.0),
+            Some(51.0),
+        ),
+        (
+            "PGA 8-iron",
+            118.0,
+            17.8,
+            8078.0,
+            164.0,
+            Some(33.0),
+            Some(51.0),
+        ),
+        (
+            "PGA 9-iron",
+            112.0,
+            20.0,
+            8793.0,
+            152.0,
+            Some(32.0),
+            Some(52.0),
+        ),
         ("PGA PW", 104.0, 23.7, 9316.0, 142.0, Some(32.0), Some(52.0)),
-        ("LPGA driver", 143.0, 12.6, 2506.0, 223.0, Some(26.0), Some(36.0)),
-        ("LPGA 3-wood", 135.0, 11.6, 2595.0, 200.0, Some(25.0), Some(38.0)),
-        ("LPGA 5-wood", 130.0, 12.3, 4320.0, 189.0, Some(25.0), Some(43.0)),
-        ("LPGA hybrid", 125.0, 13.9, 4504.0, 178.0, Some(25.0), Some(45.0)),
-        ("LPGA 4-iron", 118.0, 13.9, 4608.0, 175.0, Some(25.0), Some(43.0)),
-        ("LPGA 5-iron", 114.0, 14.6, 4966.0, 166.0, Some(25.0), Some(45.0)),
-        ("LPGA 6-iron", 111.0, 16.7, 5904.0, 155.0, Some(25.0), Some(46.0)),
-        ("LPGA 7-iron", 106.0, 18.5, 6630.0, 143.0, Some(26.0), Some(47.0)),
-        ("LPGA 8-iron", 102.0, 20.8, 7413.0, 133.0, Some(27.0), Some(47.0)),
-        ("LPGA 9-iron", 95.0, 23.5, 7605.0, 123.0, Some(27.0), Some(48.0)),
+        (
+            "LPGA driver",
+            143.0,
+            12.6,
+            2506.0,
+            223.0,
+            Some(26.0),
+            Some(36.0),
+        ),
+        (
+            "LPGA 3-wood",
+            135.0,
+            11.6,
+            2595.0,
+            200.0,
+            Some(25.0),
+            Some(38.0),
+        ),
+        (
+            "LPGA 5-wood",
+            130.0,
+            12.3,
+            4320.0,
+            189.0,
+            Some(25.0),
+            Some(43.0),
+        ),
+        (
+            "LPGA hybrid",
+            125.0,
+            13.9,
+            4504.0,
+            178.0,
+            Some(25.0),
+            Some(45.0),
+        ),
+        (
+            "LPGA 4-iron",
+            118.0,
+            13.9,
+            4608.0,
+            175.0,
+            Some(25.0),
+            Some(43.0),
+        ),
+        (
+            "LPGA 5-iron",
+            114.0,
+            14.6,
+            4966.0,
+            166.0,
+            Some(25.0),
+            Some(45.0),
+        ),
+        (
+            "LPGA 6-iron",
+            111.0,
+            16.7,
+            5904.0,
+            155.0,
+            Some(25.0),
+            Some(46.0),
+        ),
+        (
+            "LPGA 7-iron",
+            106.0,
+            18.5,
+            6630.0,
+            143.0,
+            Some(26.0),
+            Some(47.0),
+        ),
+        (
+            "LPGA 8-iron",
+            102.0,
+            20.8,
+            7413.0,
+            133.0,
+            Some(27.0),
+            Some(47.0),
+        ),
+        (
+            "LPGA 9-iron",
+            95.0,
+            23.5,
+            7605.0,
+            123.0,
+            Some(27.0),
+            Some(48.0),
+        ),
         ("LPGA PW", 88.0, 25.2, 8466.0, 111.0, Some(27.0), Some(48.0)),
         ("fitted 1", 167.0, 10.9, 2686.0, 275.0, None, None),
         ("fitted 2", 132.0, 12.1, 5361.0, 194.0, None, None),
@@ -163,7 +334,10 @@ mod tests {
     fn carry_matches_published_averages() {
         for &(name, speed, vla, spin, carry, _, _) in ROWS.iter() {
             let got = estimate_carry_yards(speed, vla, spin).unwrap();
-            assert!((got - carry).abs() / carry < 0.06, "{name}: {got} for {carry}");
+            assert!(
+                (got - carry).abs() / carry < 0.06,
+                "{name}: {got} for {carry}"
+            );
         }
     }
 
@@ -177,7 +351,10 @@ mod tests {
             let f = flight(speed, vla, spin, 0.0).unwrap();
             if let Some(apex) = apex {
                 let top = f.path.iter().fold(0.0f64, |t, &(_, y, _)| t.max(y));
-                assert!((top - apex).abs() <= 3.0, "{name}: apex {top:.1} for {apex}");
+                assert!(
+                    (top - apex).abs() <= 3.0,
+                    "{name}: apex {top:.1} for {apex}"
+                );
             }
             if let Some(want) = land {
                 assert!(
@@ -197,7 +374,11 @@ mod tests {
         let left = flight(150.0, 12.0, 2500.0, -10.0).unwrap();
         let straight = flight(150.0, 12.0, 2500.0, 0.0).unwrap();
         let end = |f: &Flight| f.path.last().unwrap().2;
-        assert!(end(&right) > 1.0, "a right axis curves right: {}", end(&right));
+        assert!(
+            end(&right) > 1.0,
+            "a right axis curves right: {}",
+            end(&right)
+        );
         assert!(end(&left) < -1.0, "a left axis curves left: {}", end(&left));
         assert!(end(&straight).abs() < 1e-9, "vertical stays straight");
         // The bend grows with the axis tilt, and the curve is progressive:
@@ -241,7 +422,7 @@ mod tests {
         let top = path
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
             .map(|(i, point)| (i, *point));
         let (top_i, (top_x, top_y)) = top.unwrap();
         assert!(top_y > 0.0 && top_i > 0 && top_i < path.len() - 1);
@@ -250,7 +431,10 @@ mod tests {
             .iter()
             .all(|&(_, y)| y < top_y));
         assert!(path.iter().all(|&(x, y)| x >= 0.0 && y >= 0.0));
-        assert!(top_x > 0.0 && top_x < end_x, "the apex is before the landing");
+        assert!(
+            top_x > 0.0 && top_x < end_x,
+            "the apex is before the landing"
+        );
         // The same gates: no flight, no path.
         assert!(flight(8.0, 0.0, 0.0, 0.0).is_none());
         assert!(flight(f64::NAN, 12.0, 3000.0, 0.0).is_none());
@@ -262,7 +446,11 @@ mod tests {
     fn the_landing_angle_steeper_with_spin() {
         let driver = flight(171.0, 10.4, 2545.0, 0.0).unwrap();
         let iron = flight(123.0, 16.1, 7124.0, 0.0).unwrap();
-        assert!(driver.landing_angle_deg > 20.0, "{}", driver.landing_angle_deg);
+        assert!(
+            driver.landing_angle_deg > 20.0,
+            "{}",
+            driver.landing_angle_deg
+        );
         assert!(
             iron.landing_angle_deg > driver.landing_angle_deg + 3.0,
             "the iron lands steeper: {} vs {}",

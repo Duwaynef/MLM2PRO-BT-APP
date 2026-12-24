@@ -1,8 +1,7 @@
 //! Known launch monitors and how to create a driver for each.
 
 use super::{
-    mlm2pro, mlm2xpro, sgo, MonitorCapabilities, MonitorHandle, MonitorServices,
-    MonitorUiPanel,
+    mlm2pro, mlm2xpro, sgo, MonitorCapabilities, MonitorHandle, MonitorServices, MonitorUiPanel,
 };
 use crate::settings::AppSettings;
 use serde::{Deserialize, Serialize};

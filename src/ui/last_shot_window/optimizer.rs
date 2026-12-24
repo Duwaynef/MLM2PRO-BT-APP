@@ -156,7 +156,10 @@ pub fn inputs_of(record: &ShotRecord, club: Club) -> Inputs {
         club_speed: pos(record.club_speed),
         launch_angle: pos(record.vla),
         spin_rate: pos(record.spin_rate),
-        attack: record.attack_angle.filter(|a| a.is_finite()).map(|a| a as f32),
+        attack: record
+            .attack_angle
+            .filter(|a| a.is_finite())
+            .map(|a| a as f32),
         dynamic_loft: record
             .dynamic_loft
             .filter(|l| l.is_finite())
@@ -234,8 +237,10 @@ fn marker_colors(p: &theme::Palette) -> (egui::Color32, egui::Color32) {
 /// The one reference line at the bottom of the area.
 fn reference_line(club: Club) -> &'static str {
     match club {
-        Club::Driver => "Targets: the 2010 carry-optimised fitting chart for the driver's \
-             ball speed and spin loft, the 2023 tour averages for the rest.",
+        Club::Driver => {
+            "Targets: the 2010 carry-optimised fitting chart for the driver's \
+             ball speed and spin loft, the 2023 tour averages for the rest."
+        }
         _ => "Targets: the 2023 tour averages, matched to your club speed.",
     }
 }
@@ -411,18 +416,17 @@ pub fn render_area(ui: &mut egui::Ui, ui_state: &UiState, shot: &StoredShot, mod
             // Even the densest layout would paint a half row in this slot:
             // the area says so instead of slicing one, and paints no row.
             ui.add_space(8.0);
-            ui.weak(egui::RichText::new(
-                "Make the Last Shot window larger to show all five rows.",
-            )
-            .size(12.0));
+            ui.weak(
+                egui::RichText::new("Make the Last Shot window larger to show all five rows.")
+                    .size(12.0),
+            );
             return;
         };
         egui::ScrollArea::vertical()
             .id_salt("optimizer_rows")
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (index, target) in crate::shot_optimizer::evaluate(&inputs).iter().enumerate()
-                {
+                for (index, target) in crate::shot_optimizer::evaluate(&inputs).iter().enumerate() {
                     render_row(ui, target, density, &palette, index == 0);
                 }
             });
@@ -442,12 +446,16 @@ pub fn render_area(ui: &mut egui::Ui, ui_state: &UiState, shot: &StoredShot, mod
 
 /// One half of the mode switch: a segment of the rounded pair.
 fn segment(ui: &mut egui::Ui, text: &str, on: bool, palette: &theme::Palette) -> egui::Response {
-    let button = egui::Button::new(
-        egui::RichText::new(text)
-            .size(12.5)
-            .color(if on { palette.on_accent } else { palette.muted }),
-    )
-    .fill(if on { palette.accent } else { theme::transparent() })
+    let button = egui::Button::new(egui::RichText::new(text).size(12.5).color(if on {
+        palette.on_accent
+    } else {
+        palette.muted
+    }))
+    .fill(if on {
+        palette.accent
+    } else {
+        theme::transparent()
+    })
     .corner_radius(egui::CornerRadius::same(6))
     .min_size(egui::vec2(0.0, 24.0));
     ui.add(button)
@@ -503,7 +511,11 @@ fn render_row(
         };
         ui.label(egui::RichText::new(current).strong().size(value_size));
         if !target.unit.is_empty() {
-            ui.label(egui::RichText::new(target.unit).color(palette.muted).size(12.0));
+            ui.label(
+                egui::RichText::new(target.unit)
+                    .color(palette.muted)
+                    .size(12.0),
+            );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let color = match target.state {
@@ -520,7 +532,10 @@ fn render_row(
                         .size(12.0),
                 );
             }
-            ui.colored_label(color, egui::RichText::new(target.state.word()).strong().size(13.0));
+            ui.colored_label(
+                color,
+                egui::RichText::new(target.state.word()).strong().size(13.0),
+            );
         });
     });
     #[cfg(test)]
@@ -528,13 +543,14 @@ fn render_row(
 
     // The track: slim and rounded, the green band inside it, the marker
     // standing a little above and below.
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), track_h), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), track_h),
+        egui::Sense::hover(),
+    );
     #[cfg(test)]
     {
         ROWS.with(|rows| rows.borrow_mut().push(rect));
-        ROW_LABELS
-            .with(|rows| rows.borrow_mut().push((label_rect, rect, label_clip)));
+        ROW_LABELS.with(|rows| rows.borrow_mut().push((label_rect, rect, label_clip)));
     }
     let painter = ui.painter();
     // The track is the recessive inner groove, not the border: the border is
@@ -574,7 +590,11 @@ fn render_row(
                 // Off the scale: an arrow at the end says which way it went.
                 if current < target.scale.0 || current > target.scale.1 {
                     let at_end = current > target.scale.1;
-                    let tip = if at_end { rect.max.x - 2.0 } else { rect.min.x + 2.0 };
+                    let tip = if at_end {
+                        rect.max.x - 2.0
+                    } else {
+                        rect.min.x + 2.0
+                    };
                     let dir = if at_end { -6.0 } else { 6.0 };
                     let mid = rect.center().y;
                     painter.add(egui::Shape::convex_polygon(
@@ -638,22 +658,30 @@ fn hover_text(target: &crate::shot_optimizer::Target) -> String {
              the swing; two degrees either side is good. No club but the driver has \
              a published reference."
         }
-        "Ball Speed" => "The reference ball speed for this swing: the 2010 \
+        "Ball Speed" => {
+            "The reference ball speed for this swing: the 2010 \
              carry-optimised fitting chart on the driver, the tour averages' \
              smash factor on every other club. Three percent under the \
              reference is the bottom of the good band; faster is never a \
-             fault. The tolerance is the app's own choice, not the source's.",
-        "Launch Angle" => "The PING optimal launch-and-spin chart for this \
+             fault. The tolerance is the app's own choice, not the source's."
+        }
+        "Launch Angle" => {
+            "The PING optimal launch-and-spin chart for this \
              ball speed and attack angle. The driver's chart gives an \
              optimum, so one degree either side is near optimal; the tour \
              averages are averages, so two degrees — the app's own choice, \
-             not the source's.",
-        "Spin Rate" => "The spin rate the same PING chart pairs with that \
+             not the source's."
+        }
+        "Spin Rate" => {
+            "The spin rate the same PING chart pairs with that \
              launch angle: three hundred rpm either side on the driver's \
              chart optimum, ten percent on the tour averages — the app's own \
-             choice, not the source's.",
-        _ => "The tour averages' maximum height for this club, between the \
-             two tours; four yards either side.",
+             choice, not the source's."
+        }
+        _ => {
+            "The tour averages' maximum height for this club, between the \
+             two tours; four yards either side."
+        }
     };
     match target.reason {
         "" => base.to_string(),
@@ -768,8 +796,11 @@ mod tests {
                         contrast(off, p.card),
                         contrast(p.muted, p.card),
                     );
-                    let (on_band, on_track, on_ring) =
-                        (contrast(mark, good), contrast(mark, track), contrast(mark, ring));
+                    let (on_band, on_track, on_ring) = (
+                        contrast(mark, good),
+                        contrast(mark, track),
+                        contrast(mark, ring),
+                    );
                     let (track_recessive, band_on_track) =
                         (contrast(track, p.card), contrast(good, track));
                     assert!(band >= 3.0, "{name}: band {band:.2}");
@@ -781,7 +812,10 @@ mod tests {
                         track_recessive <= 1.6,
                         "{name}: track not recessive {track_recessive:.2}"
                     );
-                    assert!(band_on_track >= 3.0, "{name}: band on track {band_on_track:.2}");
+                    assert!(
+                        band_on_track >= 3.0,
+                        "{name}: band on track {band_on_track:.2}"
+                    );
                     // The marker core must read on the band, on the track and
                     // on the card; the ring separates it from the band, so the
                     // core only has to stay distinguishable where it sits on

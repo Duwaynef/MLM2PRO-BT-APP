@@ -266,8 +266,7 @@ impl PuttingManager {
         if !settings.putting.use_native_putting && settings.putting.launch_ball_tracker {
             self.launch_process().await;
         }
-        self.ctx
-            .set_putting_bar(PuttingBar::Ready);
+        self.ctx.set_putting_bar(PuttingBar::Ready);
     }
 
     pub async fn stop_putting(&self, force: bool) {
@@ -945,12 +944,20 @@ mod tests {
         std::fs::write(&exe, "").unwrap();
         assert_eq!(save(true, false).await, (true, true), "external");
         assert_eq!(save(false, false).await, (false, false), "off");
-        assert_eq!(save(false, true).await, (true, false), "built-in auto-enables");
+        assert_eq!(
+            save(false, true).await,
+            (true, false),
+            "built-in auto-enables"
+        );
 
         // Turned on on the Home page: only a change of these settings matters.
         mgr.enable().await;
         assert_eq!(save(false, true).await, (true, false));
-        assert_eq!(save(false, false).await, (false, false), "leaving built-in follows setting");
+        assert_eq!(
+            save(false, false).await,
+            (false, false),
+            "leaving built-in follows setting"
+        );
         // And turned off there.
         assert_eq!(save(true, false).await, (true, true));
         mgr.disable().await;
@@ -1005,7 +1012,11 @@ mod tests {
         mgr.enable().await;
         mgr.disable().await;
         mgr.start_putting().await;
-        assert_eq!(shown(), (false, "TURNED OFF".to_string()), "turned off again");
+        assert_eq!(
+            shown(),
+            (false, "TURNED OFF".to_string()),
+            "turned off again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1107,8 +1118,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<BackendCommand>,
     ) {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("putt-{tag}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("putt-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         let ctx = crate::state::SharedContext::new_in_dir(dir, cmd_tx);
         (temp_guard, ctx, Arc::new(AtomicBool::new(true)), cmd_rx)
@@ -1146,7 +1156,10 @@ mod tests {
             .expect("the putt goes out")
             .unwrap();
         let speed = msg.ball_data.unwrap().speed;
-        assert!((speed - 0.3).abs() < 1e-6, "0.3 mph must not be raised: {speed}");
+        assert!(
+            (speed - 0.3).abs() < 1e-6,
+            "0.3 mph must not be raised: {speed}"
+        );
         // The built-in camera measured it: speed and direction are measured,
         // everything else a putt has, the camera does not measure.
         use crate::open_connect::Provenance;

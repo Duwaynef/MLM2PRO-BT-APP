@@ -32,7 +32,6 @@ pub static CAPS: MonitorCapabilities = MonitorCapabilities {
     remote_arm: true,
 };
 
-
 /// A driver without UI of its own: every [`MonitorUiPanel`] hook has a
 /// default, so this is the whole panel.
 #[derive(Debug, Default)]

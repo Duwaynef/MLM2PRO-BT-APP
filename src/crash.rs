@@ -14,8 +14,7 @@ static LOGGER: OnceLock<AppLogger> = OnceLock::new();
 /// app logger, so code that only measures with Debug on would never run its
 /// measuring path under a test.
 #[cfg(test)]
-static DEBUG_FOR_TESTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static DEBUG_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     /// Inside [`guard`], outside of [`unguarded`].

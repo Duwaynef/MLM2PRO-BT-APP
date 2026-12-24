@@ -312,7 +312,9 @@ impl RemoteSettings {
                 .retain(|action| !action.trim().is_empty());
             override_entry.hidden.sort();
             override_entry.hidden.dedup();
-            override_entry.order.retain(|action| !action.trim().is_empty());
+            override_entry
+                .order
+                .retain(|action| !action.trim().is_empty());
             override_entry.order.dedup();
             let mut cards: Vec<CardOverride> = std::mem::take(&mut override_entry.cards);
             cards.retain(|card| !card.action.trim().is_empty());
@@ -329,7 +331,10 @@ impl RemoteSettings {
                 }
             }
             override_entry.cards = deduped;
-            override_entry.cards.iter_mut().for_each(clamp_card_override);
+            override_entry
+                .cards
+                .iter_mut()
+                .for_each(clamp_card_override);
         }
         overrides.retain(|_, value| !value.is_empty());
         self.overrides = overrides;
@@ -426,10 +431,11 @@ impl RemoteSettings {
                 if override_entry.is_some_and(|o| o.hidden.iter().any(|a| a == button.action)) {
                     continue;
                 }
-                let change = override_entry.and_then(|o| {
-                    o.cards.iter().find(|c| c.action == button.action)
-                });
-                let key: Option<KeyCombo> = change.and_then(|c| c.key).or_else(|| def.key_for(button.action));
+                let change =
+                    override_entry.and_then(|o| o.cards.iter().find(|c| c.action == button.action));
+                let key: Option<KeyCombo> = change
+                    .and_then(|c| c.key)
+                    .or_else(|| def.key_for(button.action));
                 let icon = change
                     .and_then(|c| c.icon.as_deref())
                     .unwrap_or(button.icon)
@@ -440,12 +446,10 @@ impl RemoteSettings {
                     label: button.label.to_string(),
                     icon,
                     show_label: change.and_then(|c| c.show_label).unwrap_or(true),
-                    size: change
-                        .and_then(|c| c.size)
-                        .unwrap_or(button.default_size),
+                    size: change.and_then(|c| c.size).unwrap_or(button.default_size),
                     color: change
-                    .and_then(|c| c.color)
-                    .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
+                        .and_then(|c| c.color)
+                        .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
                     key,
                     double_tap: change.and_then(|c| c.double_tap),
                     hold: change
@@ -479,11 +483,7 @@ impl RemoteSettings {
     /// Resolve the active layout for a slot: the built-in or custom layout
     /// [`Self::active_layout`] names, with the connected simulator's keys.
     /// `""` and unknown ids fall back to the General built-in.
-    pub fn resolve_active(
-        &self,
-        def: &SimDef,
-        slot: DeviceSlot,
-    ) -> ResolvedLayout {
+    pub fn resolve_active(&self, def: &SimDef, slot: DeviceSlot) -> ResolvedLayout {
         let active = self.active_layout.trim();
         if let Some(template) = Template::parse(active) {
             return self.resolve_builtin(def, template);
@@ -491,7 +491,8 @@ impl RemoteSettings {
         if let Some((template_id, sim_id)) = active.split_once('/') {
             // An older built-in id (`general/gspro`): it names the template;
             // the simulator part no longer matters, the layout is one set.
-            if let (Some(template), Some(_)) = (Template::parse(template_id), SimDef::by_id(sim_id)) {
+            if let (Some(template), Some(_)) = (Template::parse(template_id), SimDef::by_id(sim_id))
+            {
                 return self.resolve_builtin(def, template);
             }
         }
@@ -533,19 +534,24 @@ impl CustomLayout {
     /// the definition, this layout's own per-card changes applied and the
     /// version's sizes. Actions the definition does not have are skipped —
     /// a clone of one simulator keeps the cards it shares with another.
-    pub fn resolve(&self, def: &SimDef, settings: &RemoteSettings, slot: DeviceSlot) -> ResolvedLayout {
+    pub fn resolve(
+        &self,
+        def: &SimDef,
+        settings: &RemoteSettings,
+        slot: DeviceSlot,
+    ) -> ResolvedLayout {
         let version = self.version_for(settings, slot);
         let mut cards: Vec<ResolvedCard> = Vec::new();
         for placement in &version.cards {
-            let found = super::defs::CATALOGUE
-                .iter()
-                .find_map(|g| {
-                    g.buttons
-                        .iter()
-                        .find(|b| b.action == placement.action)
-                        .map(|b| (g.id, b))
-                });
-            let Some((group_id, button)) = found else { continue };
+            let found = super::defs::CATALOGUE.iter().find_map(|g| {
+                g.buttons
+                    .iter()
+                    .find(|b| b.action == placement.action)
+                    .map(|b| (g.id, b))
+            });
+            let Some((group_id, button)) = found else {
+                continue;
+            };
             let change = self.cards.iter().find(|c| c.action == placement.action);
             cards.push(ResolvedCard {
                 action: button.action.to_string(),
@@ -560,7 +566,9 @@ impl CustomLayout {
                 color: change
                     .and_then(|c| c.color)
                     .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
-                key: change.and_then(|c| c.key).or_else(|| def.key_for(button.action)),
+                key: change
+                    .and_then(|c| c.key)
+                    .or_else(|| def.key_for(button.action)),
                 double_tap: change.and_then(|c| c.double_tap),
                 hold: change
                     .and_then(|c| c.hold)
@@ -630,8 +638,8 @@ impl ResolvedLayout {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::defs::{gspro, maxbogey};
+    use super::*;
 
     fn settings_with(mut f: impl FnMut(&mut RemoteSettings)) -> RemoteSettings {
         let mut settings = RemoteSettings::default();
@@ -662,17 +670,53 @@ mod tests {
         assert_eq!(
             actions,
             [
-                "club_up", "club_down", "putter", "mulligan", "fast_forward", "skip",
-                "hit_shot", "unplayable", "replay", "shot_preview", "aim_point", "cam_to_ball",
-                "fly_to_aim", "first_person", "camera_address", "camera_behind",
-                "camera_green", "camera_overhead", "look_target", "flyover", "heat_map",
-                "green_grid", "rangefinder", "contours", "trails", "weather", "free_camera",
-                "scorecard", "hide_ui", "tee_mode", "aim_left", "aim_right", "aim_up",
-                "aim_down", "aim_reset", "switch_hand", "fullscreen", "skip_flyover", "rearm",
+                "club_up",
+                "club_down",
+                "putter",
+                "mulligan",
+                "fast_forward",
+                "skip",
+                "hit_shot",
+                "unplayable",
+                "replay",
+                "shot_preview",
+                "aim_point",
+                "cam_to_ball",
+                "fly_to_aim",
+                "first_person",
+                "camera_address",
+                "camera_behind",
+                "camera_green",
+                "camera_overhead",
+                "look_target",
+                "flyover",
+                "heat_map",
+                "green_grid",
+                "rangefinder",
+                "contours",
+                "trails",
+                "weather",
+                "free_camera",
+                "scorecard",
+                "hide_ui",
+                "tee_mode",
+                "aim_left",
+                "aim_right",
+                "aim_up",
+                "aim_down",
+                "aim_reset",
+                "switch_hand",
+                "fullscreen",
+                "skip_flyover",
+                "rearm",
             ]
         );
         // The aim arrows keep their held default; the fast forward too.
-        let fast = layout.cards.iter().find(|c| c.action == "fast_forward").unwrap();
+        let fast = layout
+            .cards
+            .iter()
+            .find(|c| c.action == "fast_forward")
+            .unwrap();
         assert_eq!(fast.hold, HoldMode::KeepDown);
         assert!(!layout.changed);
 
@@ -695,7 +739,11 @@ mod tests {
         let layout = settings.resolve_builtin(def, Template::General);
         assert!(layout.changed);
         assert!(!layout.cards.iter().any(|c| c.action == "scorecard"));
-        let mulligan = layout.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        let mulligan = layout
+            .cards
+            .iter()
+            .find(|c| c.action == "mulligan")
+            .unwrap();
         assert_eq!(mulligan.color, CardColor::Danger);
         assert!(mulligan.changed);
         // The default key stays derivable from the definition.
@@ -729,8 +777,14 @@ mod tests {
             versions: vec![LayoutVersion {
                 slot: DeviceSlot::PhonePortrait,
                 cards: vec![
-                    CardPlacement { action: "mulligan".to_string(), size: CardSize::Large },
-                    CardPlacement { action: "club_up".to_string(), size: CardSize::Small },
+                    CardPlacement {
+                        action: "mulligan".to_string(),
+                        size: CardSize::Large,
+                    },
+                    CardPlacement {
+                        action: "club_up".to_string(),
+                        size: CardSize::Small,
+                    },
                 ],
             }],
         };
@@ -756,7 +810,10 @@ mod tests {
             cards: Vec::new(),
             versions: vec![LayoutVersion {
                 slot: DeviceSlot::TabletLandscape,
-                cards: vec![CardPlacement { action: "mulligan".to_string(), size: CardSize::Small }],
+                cards: vec![CardPlacement {
+                    action: "mulligan".to_string(),
+                    size: CardSize::Small,
+                }],
             }],
         };
         let settings = settings_with(|s| s.custom_layouts.push(layout.clone()));
@@ -794,8 +851,14 @@ mod tests {
             versions: vec![LayoutVersion {
                 slot: DeviceSlot::PhonePortrait,
                 cards: vec![
-                    CardPlacement { action: "mulligan".to_string(), size: CardSize::Small },
-                    CardPlacement { action: "club_up".to_string(), size: CardSize::Small },
+                    CardPlacement {
+                        action: "mulligan".to_string(),
+                        size: CardSize::Small,
+                    },
+                    CardPlacement {
+                        action: "club_up".to_string(),
+                        size: CardSize::Small,
+                    },
                 ],
             }],
         };
@@ -813,9 +876,15 @@ mod tests {
                 .collect()
         };
         let on_gspro = keys(gspro());
-        assert_eq!(on_gspro[0], ("mulligan".to_string(), Some("ctrl+m".to_string())));
+        assert_eq!(
+            on_gspro[0],
+            ("mulligan".to_string(), Some("ctrl+m".to_string()))
+        );
         let on_maxbogey = keys(maxbogey());
-        assert_eq!(on_maxbogey[0], ("mulligan".to_string(), Some("m".to_string())));
+        assert_eq!(
+            on_maxbogey[0],
+            ("mulligan".to_string(), Some("m".to_string()))
+        );
         // MaxBogey has no club keys: the same card, disabled.
         assert_eq!(on_maxbogey[1], ("club_up".to_string(), None));
         assert_eq!(on_gspro.len(), on_maxbogey.len());
@@ -827,7 +896,9 @@ mod tests {
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
         assert_eq!(resolved.builtin_id.as_deref(), Some("putting"));
         assert!(resolved.cards.iter().any(|c| c.action == "putter"));
-        assert!(resolved.cards.iter().all(|c| c.group == "aim" || ["putter", "hit_shot", "heat_map", "green_grid", "contours"].contains(&c.action.as_str())));
+        assert!(resolved.cards.iter().all(|c| c.group == "aim"
+            || ["putter", "hit_shot", "heat_map", "green_grid", "contours"]
+                .contains(&c.action.as_str())));
         // An unknown custom id falls back to General.
         let settings = settings_with(|s| s.active_layout = "cl-nope".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
@@ -875,9 +946,18 @@ mod tests {
             LayoutVersion {
                 slot: DeviceSlot::PhonePortrait,
                 cards: vec![
-                    CardPlacement { action: "mulligan".to_string(), size: CardSize::Small },
-                    CardPlacement { action: "mulligan".to_string(), size: CardSize::Large },
-                    CardPlacement { action: String::new(), size: CardSize::Small },
+                    CardPlacement {
+                        action: "mulligan".to_string(),
+                        size: CardSize::Small,
+                    },
+                    CardPlacement {
+                        action: "mulligan".to_string(),
+                        size: CardSize::Large,
+                    },
+                    CardPlacement {
+                        action: String::new(),
+                        size: CardSize::Small,
+                    },
                 ],
             },
             LayoutVersion {
@@ -905,7 +985,9 @@ mod tests {
         // A hand-edited file must not be able to park the worker with an
         // enormous interval or delay: normalize clamps both to their bounds.
         let mut settings = RemoteSettings::default();
-        let huge = DoubleTap { interval_ms: u64::MAX };
+        let huge = DoubleTap {
+            interval_ms: u64::MAX,
+        };
         let long_hold = HoldMode::SendAfter {
             delay_ms: u64::MAX,
             key: super::super::keys::KeyCombo::parse("m").unwrap(),
@@ -937,7 +1019,9 @@ mod tests {
                 show_label: None,
                 size: None,
                 color: None,
-                double_tap: Some(DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1 }),
+                double_tap: Some(DoubleTap {
+                    interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1,
+                }),
                 hold: None,
             }],
             versions: Vec::new(),
@@ -945,7 +1029,10 @@ mod tests {
         settings.normalize();
         let entry = settings.overrides.get("general/gspro").unwrap();
         let card = &entry.cards[0];
-        assert_eq!(card.double_tap.unwrap().interval_ms, MAX_DOUBLE_TAP_INTERVAL_MS);
+        assert_eq!(
+            card.double_tap.unwrap().interval_ms,
+            MAX_DOUBLE_TAP_INTERVAL_MS
+        );
         match card.hold.unwrap() {
             HoldMode::SendAfter { delay_ms, .. } => {
                 assert_eq!(delay_ms, MAX_HOLD_DELAY_MS);
@@ -953,7 +1040,10 @@ mod tests {
             other => panic!("expected SendAfter, got {other:?}"),
         }
         let custom_card = &settings.custom_layouts[0].cards[0];
-        assert_eq!(custom_card.double_tap.unwrap().interval_ms, MAX_DOUBLE_TAP_INTERVAL_MS);
+        assert_eq!(
+            custom_card.double_tap.unwrap().interval_ms,
+            MAX_DOUBLE_TAP_INTERVAL_MS
+        );
     }
 
     #[test]

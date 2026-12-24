@@ -169,7 +169,10 @@ mod tests {
         for url in [partner_base_url(), default_web_api_url()] {
             assert!(url.starts_with("https://"), "an embedded URL is not https");
             assert!(url.len() > "https://".len(), "an embedded URL is empty");
-            assert!(url.ends_with('/'), "an embedded URL lacks its trailing slash");
+            assert!(
+                url.ends_with('/'),
+                "an embedded URL lacks its trailing slash"
+            );
             assert!(
                 url.chars().all(|c| c.is_ascii_graphic()),
                 "an embedded URL contains unexpected characters"

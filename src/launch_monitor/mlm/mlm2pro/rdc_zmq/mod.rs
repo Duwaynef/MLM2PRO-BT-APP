@@ -103,7 +103,9 @@ pub(crate) use self::camera::{camera_slot, camera_start_plan, CameraStartPlan};
 #[allow(unused_imports)]
 pub(crate) use self::chain::HandshakePhase;
 #[allow(unused_imports)]
-pub(crate) use self::envelope::{open_inbound_envelope, unscramble_rdc_payload, scramble_rdc_payload};
+pub(crate) use self::envelope::{
+    open_inbound_envelope, scramble_rdc_payload, unscramble_rdc_payload,
+};
 #[allow(unused_imports)]
 pub use self::envelope::{rdc_offset, rdc_static_comm_seed, RDC_TS_FORMAT};
 #[allow(unused_imports)]

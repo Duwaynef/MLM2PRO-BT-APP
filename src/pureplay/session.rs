@@ -130,11 +130,7 @@ fn mph_to_mps(value: f64) -> f32 {
 /// The validity and estimation masks of a ball frame. A non-finite value
 /// never gets a bit; a total spin of 0 with no back or side clears every
 /// spin bit.
-fn ball_masks(
-    ball: &OcBallData,
-    provenance: &ShotProvenance,
-    tournament: bool,
-) -> (u16, u16) {
+fn ball_masks(ball: &OcBallData, provenance: &ShotProvenance, tournament: bool) -> (u16, u16) {
     let mut valid = 0u16;
     let mut estimated = 0u16;
     let mark = |valid: &mut u16, estimated: &mut u16, bit: u16, provenance: Provenance| {
@@ -149,7 +145,12 @@ fn ball_masks(
     };
 
     if ball.speed.is_finite() && ball.speed > 0.0 {
-        mark(&mut valid, &mut estimated, wire::BALL_SPEED, provenance.ball_speed);
+        mark(
+            &mut valid,
+            &mut estimated,
+            wire::BALL_SPEED,
+            provenance.ball_speed,
+        );
     }
     if ball.vla.is_finite() && provenance.vla != Provenance::Missing {
         mark(&mut valid, &mut estimated, wire::BALL_VLA, provenance.vla);
@@ -165,10 +166,13 @@ fn ball_masks(
     // means nothing was measured for it. An axis on its own is not a spin
     // measurement.
     let nonzero = |value: f64| value.is_finite() && value != 0.0;
-    let spin_real =
-        nonzero(ball.total_spin) || nonzero(ball.back_spin) || nonzero(ball.side_spin);
+    let spin_real = nonzero(ball.total_spin) || nonzero(ball.back_spin) || nonzero(ball.side_spin);
     for (bit, value, provenance) in [
-        (wire::BALL_TOTAL_SPIN, ball.total_spin, provenance.total_spin),
+        (
+            wire::BALL_TOTAL_SPIN,
+            ball.total_spin,
+            provenance.total_spin,
+        ),
         (wire::BALL_BACK_SPIN, ball.back_spin, provenance.back_spin),
         (wire::BALL_SIDE_SPIN, ball.side_spin, provenance.side_spin),
         (wire::BALL_SPIN_AXIS, ball.spin_axis, provenance.spin_axis),
@@ -222,11 +226,7 @@ fn ball_masks(
 }
 
 /// The club frame masks. Smash factor and impact are never sent.
-fn club_masks(
-    club: &OcClubData,
-    provenance: &ShotProvenance,
-    tournament: bool,
-) -> (u16, u16) {
+fn club_masks(club: &OcClubData, provenance: &ShotProvenance, tournament: bool) -> (u16, u16) {
     let mut valid = 0u16;
     let mut estimated = 0u16;
     let mark = |valid: &mut u16, estimated: &mut u16, bit: u16, provenance: Provenance| {
@@ -240,7 +240,12 @@ fn club_masks(
         }
     };
     if club.speed.is_finite() && club.speed > 0.0 && provenance.club_speed != Provenance::Missing {
-        mark(&mut valid, &mut estimated, wire::CLUB_SPEED, provenance.club_speed);
+        mark(
+            &mut valid,
+            &mut estimated,
+            wire::CLUB_SPEED,
+            provenance.club_speed,
+        );
     }
     if let Some(loft) = club.loft {
         if loft.is_finite() && provenance.loft != Provenance::Missing {
@@ -249,17 +254,32 @@ fn club_masks(
     }
     if let Some(face) = club.face_to_target {
         if face.is_finite() && provenance.face_angle != Provenance::Missing {
-            mark(&mut valid, &mut estimated, wire::CLUB_FACE, provenance.face_angle);
+            mark(
+                &mut valid,
+                &mut estimated,
+                wire::CLUB_FACE,
+                provenance.face_angle,
+            );
         }
     }
     if let Some(path) = club.path {
         if path.is_finite() && provenance.club_path != Provenance::Missing {
-            mark(&mut valid, &mut estimated, wire::CLUB_PATH, provenance.club_path);
+            mark(
+                &mut valid,
+                &mut estimated,
+                wire::CLUB_PATH,
+                provenance.club_path,
+            );
         }
     }
     if let Some(aoa) = club.angle_of_attack {
         if aoa.is_finite() && provenance.attack_angle != Provenance::Missing {
-            mark(&mut valid, &mut estimated, wire::CLUB_ATTACK, provenance.attack_angle);
+            mark(
+                &mut valid,
+                &mut estimated,
+                wire::CLUB_ATTACK,
+                provenance.attack_angle,
+            );
         }
     }
     if tournament {
@@ -299,18 +319,20 @@ fn ball_frame(msg: &OpenConnectApiMessage, shot_id: u32, tournament: bool) -> Op
     } else {
         Some(estimated)
     };
-    Some(wire::encode(&wire::Message::BallData(Box::new(wire::BallData {
-        shot_id,
-        valid,
-        estimated,
-        speed_ms: mph_to_mps(ball.speed),
-        vla: finite_or_zero(ball.vla),
-        hla: finite_or_zero(ball.hla),
-        total_spin: finite_or_zero(ball.total_spin),
-        back_spin: finite_or_zero(ball.back_spin),
-        side_spin: finite_or_zero(ball.side_spin),
-        spin_axis: finite_or_zero(ball.spin_axis),
-    }))))
+    Some(wire::encode(&wire::Message::BallData(Box::new(
+        wire::BallData {
+            shot_id,
+            valid,
+            estimated,
+            speed_ms: mph_to_mps(ball.speed),
+            vla: finite_or_zero(ball.vla),
+            hla: finite_or_zero(ball.hla),
+            total_spin: finite_or_zero(ball.total_spin),
+            back_spin: finite_or_zero(ball.back_spin),
+            side_spin: finite_or_zero(ball.side_spin),
+            spin_axis: finite_or_zero(ball.spin_axis),
+        },
+    ))))
 }
 
 fn club_frame(msg: &OpenConnectApiMessage, shot_id: u32, tournament: bool) -> Option<Vec<u8>> {
@@ -329,19 +351,21 @@ fn club_frame(msg: &OpenConnectApiMessage, shot_id: u32, tournament: bool) -> Op
     } else {
         Some(estimated)
     };
-    Some(wire::encode(&wire::Message::ClubData(Box::new(wire::ClubData {
-        shot_id,
-        valid,
-        estimated,
-        speed_ms: mph_to_mps(club.speed),
-        smash: 0.0, // Never sent; the host derives it.
-        dynamic_loft: club.loft.map(finite_or_zero).unwrap_or(0.0),
-        face_angle: club.face_to_target.map(finite_or_zero).unwrap_or(0.0),
-        club_path: club.path.map(finite_or_zero).unwrap_or(0.0),
-        attack_angle: club.angle_of_attack.map(finite_or_zero).unwrap_or(0.0),
-        impact_x: 0.0, // Never sent.
-        impact_y: 0.0, // Never sent.
-    }))))
+    Some(wire::encode(&wire::Message::ClubData(Box::new(
+        wire::ClubData {
+            shot_id,
+            valid,
+            estimated,
+            speed_ms: mph_to_mps(club.speed),
+            smash: 0.0, // Never sent; the host derives it.
+            dynamic_loft: club.loft.map(finite_or_zero).unwrap_or(0.0),
+            face_angle: club.face_to_target.map(finite_or_zero).unwrap_or(0.0),
+            club_path: club.path.map(finite_or_zero).unwrap_or(0.0),
+            attack_angle: club.angle_of_attack.map(finite_or_zero).unwrap_or(0.0),
+            impact_x: 0.0, // Never sent.
+            impact_y: 0.0, // Never sent.
+        },
+    ))))
 }
 
 /// The frames of one shot message. In a tournament round a shot without a
@@ -395,7 +419,11 @@ pub fn with_markerless_spin(msg: &OpenConnectApiMessage) -> OpenConnectApiMessag
 
 /// The club frame of a shot whose ball data went out earlier; `None` when
 /// nothing valid is left to send.
-pub fn encode_late_club(msg: &OpenConnectApiMessage, shot_id: u32, tournament: bool) -> Option<Vec<u8>> {
+pub fn encode_late_club(
+    msg: &OpenConnectApiMessage,
+    shot_id: u32,
+    tournament: bool,
+) -> Option<Vec<u8>> {
     if tournament && msg.provenance.made_up {
         return None;
     }
@@ -448,9 +476,10 @@ impl SessionState {
         self.connected.store(true, Ordering::SeqCst);
         self.ctx.set_simulator(Some(self.target.clone()));
         self.ctx.set_simulator_port(Some(self.target.port));
-        self.ctx
-            .logger
-            .info(format!("OpenConnectTCPClient: Connected to {}.", self.target.label));
+        self.ctx.logger.info(format!(
+            "OpenConnectTCPClient: Connected to {}.",
+            self.target.label
+        ));
         self.ctx.set_gspro_status("CONNECTED");
         self.ctx.set_simulator_link(SimulatorLink {
             phase: SimulatorPhase::Connected,
@@ -529,7 +558,8 @@ pub async fn run(
         None => return End::Closed,
         Some(Ok(AckRead::Acked)) => {}
         Some(Ok(AckRead::Closed)) => {
-            ctx.logger.warn("Pureplay: the host closed the link during the handshake");
+            ctx.logger
+                .warn("Pureplay: the host closed the link during the handshake");
             return End::Closed;
         }
         Some(Err(_)) => {
@@ -544,7 +574,10 @@ pub async fn run(
     ctx.logger.info("Pureplay: connected (handshake done).");
 
     let mut ready = monitor_ready(&ctx);
-    if !try_send(&tx, wire::encode(&wire::Message::ReadyState(ready_byte(ready)))) {
+    if !try_send(
+        &tx,
+        wire::encode(&wire::Message::ReadyState(ready_byte(ready))),
+    ) {
         return End::Closed;
     }
 
@@ -587,7 +620,10 @@ pub async fn run(
                         break 'session;
                     }
                 }
-                wire::Message::SetClubInfo { handed: hand, club: club_byte } => {
+                wire::Message::SetClubInfo {
+                    handed: hand,
+                    club: club_byte,
+                } => {
                     handed = if hand == wire::LEFT_HANDED {
                         "LEFT"
                     } else {
@@ -684,14 +720,10 @@ pub async fn run(
                     }
                 }
                 wire::Message::Error { code, message } => {
-                    ctx.logger.error(format!(
-                        "Pureplay: host error {code}: {message}"
-                    ));
+                    ctx.logger
+                        .error(format!("Pureplay: host error {code}: {message}"));
                     if code == wire::ERR_BRAND_REJECTED {
-                        ctx.show_snackbar(
-                            "Pureplay has another launch monitor selected.",
-                            8,
-                        );
+                        ctx.show_snackbar("Pureplay has another launch monitor selected.", 8);
                     } else {
                         ctx.show_snackbar(format!("Pureplay: {message}"), 8);
                     }
@@ -920,19 +952,31 @@ mod tests {
         let mut msg = shot(measured_spin);
         msg.ball_data.as_mut().unwrap().side_spin = 0.0;
         let (valid, _) = masks(&msg, false);
-        assert_ne!(valid & wire::BALL_SIDE_SPIN, 0, "side 0.0 is a measured value");
+        assert_ne!(
+            valid & wire::BALL_SIDE_SPIN,
+            0,
+            "side 0.0 is a measured value"
+        );
 
         // Back 0.0 while the total is measured.
         let mut msg = shot(measured_spin);
         msg.ball_data.as_mut().unwrap().back_spin = 0.0;
         let (valid, _) = masks(&msg, false);
-        assert_ne!(valid & wire::BALL_BACK_SPIN, 0, "back 0.0 is a measured value");
+        assert_ne!(
+            valid & wire::BALL_BACK_SPIN,
+            0,
+            "back 0.0 is a measured value"
+        );
 
         // The axis at 0.0 (on the target line) keeps its bit.
         let mut msg = shot(measured_spin);
         msg.ball_data.as_mut().unwrap().spin_axis = 0.0;
         let (valid, _) = masks(&msg, false);
-        assert_ne!(valid & wire::BALL_SPIN_AXIS, 0, "axis 0.0 is a measured value");
+        assert_ne!(
+            valid & wire::BALL_SPIN_AXIS,
+            0,
+            "axis 0.0 is a measured value"
+        );
 
         // A launch angle of 0.0 carries its bit when it is measured.
         let flat = ShotProvenance {
@@ -1033,8 +1077,7 @@ mod tests {
             hla: Provenance::Measured,
             ..ShotProvenance::default()
         };
-        let refused = encode_shot(&shot(provenance), 1, true)
-            .expect_err("not measured");
+        let refused = encode_shot(&shot(provenance), 1, true).expect_err("not measured");
         assert!(refused.0.contains("not measured"));
 
         let provenance = ShotProvenance {
@@ -1098,9 +1141,9 @@ mod tests {
     use crate::open_connect::protocol::{OpenConnectApiMessage, Provenance, ShotProvenance};
     use crate::open_connect::OpenConnectManager;
     use crate::state::{BackendCommand, RelayStatus};
-    use wire::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use wire::Message;
 
     /// The host side of the link: speaks the wire format, keeps what the
     /// device sent, and answers on command.
@@ -1308,7 +1351,10 @@ mod tests {
         // ready state.
         let (kind, payload) = host.next_frame("readystate").await;
         assert_eq!(kind, wire::READY_STATE);
-        assert_eq!(wire::decode(wire::READY_STATE, &payload).unwrap(), Message::ReadyState(wire::NOT_READY));
+        assert_eq!(
+            wire::decode(wire::READY_STATE, &payload).unwrap(),
+            Message::ReadyState(wire::NOT_READY)
+        );
 
         // A Ping is answered with a Heartbeat: connected, battery unknown.
         host.send(&wire::Message::Ping).await;
@@ -1528,7 +1574,8 @@ mod tests {
         assert_eq!(ctx.snapshot().shots[0].result, "Fail");
         // Nothing on the wire for it.
         let nothing =
-            tokio::time::timeout(Duration::from_millis(300), host.stream.read(&mut [0u8; 16])).await;
+            tokio::time::timeout(Duration::from_millis(300), host.stream.read(&mut [0u8; 16]))
+                .await;
         assert!(nothing.is_err(), "{nothing:?}");
 
         // The round ends.
@@ -1653,8 +1700,7 @@ mod tests {
         let mut late = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
         host.send(&wire::Message::SetDetect(0)).await;
         host.send(&wire::Message::SetDetect(1)).await;
-        let quiet_late =
-            tokio::time::timeout(Duration::from_secs(2), late.read(&mut buf)).await;
+        let quiet_late = tokio::time::timeout(Duration::from_secs(2), late.read(&mut buf)).await;
         assert!(
             quiet_late.is_err(),
             "the state leaked to a late-joining relay client"

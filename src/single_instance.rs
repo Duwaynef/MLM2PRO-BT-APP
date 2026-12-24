@@ -81,7 +81,10 @@ mod tests {
             Acquire::Acquired(lock) => lock,
             other => panic!("the first instance takes the lock: {other:?}"),
         };
-        assert!(dir.join(LOCK_FILE_NAME).is_file(), "the lock file is in the data folder");
+        assert!(
+            dir.join(LOCK_FILE_NAME).is_file(),
+            "the lock file is in the data folder"
+        );
 
         match acquire_in(dir, Duration::from_millis(150)) {
             Acquire::Busy(path) => assert_eq!(path, dir.join(LOCK_FILE_NAME)),
@@ -103,7 +106,10 @@ mod tests {
             Acquire::Acquired(lock) => lock,
             other => panic!("{other:?}"),
         };
-        assert!(matches!(acquire_in(b.path(), Duration::ZERO), Acquire::Acquired(_)));
+        assert!(matches!(
+            acquire_in(b.path(), Duration::ZERO),
+            Acquire::Acquired(_)
+        ));
     }
 
     #[test]

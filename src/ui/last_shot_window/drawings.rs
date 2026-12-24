@@ -145,14 +145,11 @@ fn plan_for(w: f32, h: f32, count: usize) -> Plan {
     };
     let better = |a: (f32, f32, Plan), b: Option<(f32, f32, Plan)>| -> bool {
         a.0 > b.map(|b| b.0).unwrap_or(f32::NEG_INFINITY)
-            || ((a.0 - b.map(|b| b.0).unwrap_or(0.0)).abs() < 0.5 && a.1 > b.map(|b| b.1).unwrap_or(0.0))
+            || ((a.0 - b.map(|b| b.0).unwrap_or(0.0)).abs() < 0.5
+                && a.1 > b.map(|b| b.1).unwrap_or(0.0))
     };
     let mut best: Option<(f32, f32, Plan)> = None;
-    for plan in [
-        Plan::Stack(count),
-        Plan::Row(count),
-        Plan::TwoCol(count),
-    ] {
+    for plan in [Plan::Stack(count), Plan::Row(count), Plan::TwoCol(count)] {
         if let Some(sc) = score(plan) {
             if better(sc, best) {
                 best = Some(sc);
@@ -225,7 +222,11 @@ fn bands_for(rect: egui::Rect, kind: DrawKind, t: &TextSizes) -> Bands {
     );
     let below = title.max.y + TEXT_GAP;
     let note = t.note;
-    let note_band = if kind == DrawKind::Top { Some(note.y + 6.0) } else { None };
+    let note_band = if kind == DrawKind::Top {
+        Some(note.y + 6.0)
+    } else {
+        None
+    };
     match kind {
         DrawKind::Top => {
             let wide = t.legend_column;
@@ -282,7 +283,10 @@ fn bands_for(rect: egui::Rect, kind: DrawKind, t: &TextSizes) -> Bands {
             let mut legend = Vec::new();
             for i in 0..rows {
                 legend.push(egui::Rect::from_min_size(
-                    egui::pos2(rect.min.x + 12.0, below + picture.height() + 6.0 + i as f32 * step),
+                    egui::pos2(
+                        rect.min.x + 12.0,
+                        below + picture.height() + 6.0 + i as f32 * step,
+                    ),
                     egui::vec2(rect.width() - 24.0, t.legend_size),
                 ));
             }
@@ -306,9 +310,9 @@ fn bands_for(rect: egui::Rect, kind: DrawKind, t: &TextSizes) -> Bands {
                 egui::pos2(rect.min.x + 6.0, below + value_band),
                 rect.max - egui::vec2(6.0, 6.0),
             );
-            let value = t.value.map(|v| {
-                egui::Rect::from_min_size(egui::pos2(rect.min.x + 12.0, below), v)
-            });
+            let value = t
+                .value
+                .map(|v| egui::Rect::from_min_size(egui::pos2(rect.min.x + 12.0, below), v));
             Bands {
                 title,
                 value,
@@ -400,8 +404,8 @@ fn render_drawings(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight: 
     };
     let mut shown_n = plan.plan_count().min(all.len());
     if shown_n < all.len() {
-        let cols = (((rect.width() + gap) / (GRID_MIN.x + gap)).floor().max(1.0) as usize)
-            .min(all.len());
+        let cols =
+            (((rect.width() + gap) / (GRID_MIN.x + gap)).floor().max(1.0) as usize).min(all.len());
         let rows = all.len().div_ceil(cols);
         let ch = (rect.height() - gap * (rows as f32 - 1.0)) / rows as f32;
         if rect.width() >= GRID_MIN.x && ch >= GRID_MIN.y {
@@ -426,7 +430,10 @@ pub const GRID_MIN: egui::Vec2 = egui::vec2(120.0, 130.0);
 fn card_rects(area: egui::Rect, n: usize, per_row: usize, gap: f32) -> Vec<egui::Rect> {
     let per_row = per_row.clamp(1, n.max(1));
     let cell = |x: f32, y: f32, w: f32, h: f32| {
-        egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w.max(1.0), h.max(1.0)))
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(x, y),
+            egui::vec2(w.max(1.0), h.max(1.0)),
+        )
     };
     if n == 3 && per_row == 2 {
         let w = (area.width() - gap) / 2.0;
@@ -444,7 +451,12 @@ fn card_rects(area: egui::Rect, n: usize, per_row: usize, gap: f32) -> Vec<egui:
             let row = i / per_row;
             let in_row = per_row.min(n - row * per_row) as f32;
             let w = (area.width() - gap * (in_row - 1.0)) / in_row;
-            cell((i % per_row) as f32 * (w + gap), row as f32 * (h + gap), w, h)
+            cell(
+                (i % per_row) as f32 * (w + gap),
+                row as f32 * (h + gap),
+                w,
+                h,
+            )
         })
         .collect()
 }
@@ -467,10 +479,16 @@ fn draw_card(ui: &mut egui::Ui, rect: egui::Rect, kind: DrawKind, s: &ShotRecord
         .find(|(k, _, _)| *k == kind)
         .map(|(_, f, sh)| (*f, *sh))
         .unwrap_or(("", ""));
-    let title_full =
-        ui.painter().layout_no_wrap(full.to_string(), egui::FontId::proportional(grow), palette.muted);
-    let title_short =
-        ui.painter().layout_no_wrap(short.to_string(), egui::FontId::proportional(grow), palette.muted);
+    let title_full = ui.painter().layout_no_wrap(
+        full.to_string(),
+        egui::FontId::proportional(grow),
+        palette.muted,
+    );
+    let title_short = ui.painter().layout_no_wrap(
+        short.to_string(),
+        egui::FontId::proportional(grow),
+        palette.muted,
+    );
     let short_title = title_full.size().x > rect.width() - 24.0;
     let title = if short_title { title_short } else { title_full };
     let value = match kind {
@@ -496,7 +514,11 @@ fn draw_card(ui: &mut egui::Ui, rect: egui::Rect, kind: DrawKind, s: &ShotRecord
     let names_short = ["Dir", "Path", "Face"];
     let ids = [MetricId::LaunchH, MetricId::ClubPath, MetricId::FaceAngle];
     let entries = [
-        if s.ball_speed > 0.0 { Some(s.hla) } else { None },
+        if s.ball_speed > 0.0 {
+            Some(s.hla)
+        } else {
+            None
+        },
         s.club_path,
         s.face_angle,
     ];
@@ -610,7 +632,10 @@ fn draw_card(ui: &mut egui::Ui, rect: egui::Rect, kind: DrawKind, s: &ShotRecord
                     name.size(),
                 ),
                 egui::Rect::from_min_size(
-                    egui::pos2(row.max.x - val.size().x, row.center().y - val.size().y / 2.0),
+                    egui::pos2(
+                        row.max.x - val.size().x,
+                        row.center().y - val.size().y / 2.0,
+                    ),
                     val.size(),
                 ),
             ));
@@ -663,12 +688,16 @@ fn side_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord, flight: bool
         }
     }
     let g = side_geometry(picture, s.vla);
-    ui.painter()
-        .line(vec![g.ground.0, g.ground.1], egui::Stroke::new(2.0_f32, palette.muted));
+    ui.painter().line(
+        vec![g.ground.0, g.ground.1],
+        egui::Stroke::new(2.0_f32, palette.muted),
+    );
     dashed_line(ui.painter(), g.reference.0, g.reference.1, palette.muted);
     ui.painter().circle_filled(g.ball, 6.0, palette.text);
-    ui.painter()
-        .line(vec![g.line.0, g.line.1], egui::Stroke::new(3.5_f32, palette.good));
+    ui.painter().line(
+        vec![g.line.0, g.line.1],
+        egui::Stroke::new(3.5_f32, palette.good),
+    );
     arrow_head(ui.painter(), g.line.0, g.line.1, palette.good, 12.0);
 }
 
@@ -738,8 +767,7 @@ fn top_curve_points(
             if s.spin_rate <= 0.0 || !s.spin_rate.is_finite() {
                 return None;
             }
-            let flight =
-                crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
+            let flight = crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
             resample(&flight.path, s.carry)?
         }
     };
@@ -777,8 +805,7 @@ fn side_flight_points(s: &ShotRecord, picture: egui::Rect) -> Option<Vec<egui::P
     let (pts, carry) = match measured_points(s) {
         Some(measured) => measured,
         None => {
-            let flight =
-                crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
+            let flight = crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
             resample(&flight.path, s.carry)?
         }
     };
@@ -788,12 +815,7 @@ fn side_flight_points(s: &ShotRecord, picture: egui::Rect) -> Option<Vec<egui::P
     let scale = room as f64 / carry;
     let screen: Vec<egui::Pos2> = pts
         .iter()
-        .map(|&(x, y, _)| {
-            egui::Pos2::new(
-                ball.x + (x * scale) as f32,
-                ball.y - (y * scale) as f32,
-            )
-        })
+        .map(|&(x, y, _)| egui::Pos2::new(ball.x + (x * scale) as f32, ball.y - (y * scale) as f32))
         .collect();
     let inner = picture.shrink(2.0);
     clip_to_rect(&screen, inner)
@@ -978,12 +1000,20 @@ fn top_picture(
     let vroom = (picture.height() - 40.0).max(12.0);
     let lroom = (ball.x - picture.min.x - 8.0).max(6.0);
     let rroom = (picture.max.x - 8.0 - ball.x).max(6.0);
-    dashed_line(ui.painter(), ball, egui::pos2(ball.x, picture.min.y), palette.muted);
+    dashed_line(
+        ui.painter(),
+        ball,
+        egui::pos2(ball.x, picture.min.y),
+        palette.muted,
+    );
     if flight {
         flight_top(ui.painter(), picture, ball, vroom, s, palette);
     }
     // Never an arrow without its legend row: the rows are the limit.
-    let measured = entries.iter().enumerate().filter_map(|(i, v)| v.as_ref().map(|v| (i, v)));
+    let measured = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.as_ref().map(|v| (i, v)));
     for (i, value) in measured.take(bands.legend.len()) {
         // Staggered lengths so close angles keep their own arrows.
         let frac = [1.0_f32, 0.8, 0.58][i.min(2)];
@@ -1003,7 +1033,9 @@ fn top_picture(
     let mut row = 0;
     for (i, value) in entries.iter().enumerate() {
         let Some(_) = value else { continue };
-        let Some(lr) = bands.legend.get(row) else { break };
+        let Some(lr) = bands.legend.get(row) else {
+            break;
+        };
         let mid_y = lr.center().y;
         ui.painter().line(
             vec![
@@ -1035,9 +1067,11 @@ fn top_picture(
 fn spin_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord, value_size: f32) {
     let palette = theme::Palette::of(ui.ctx());
     let letter_size = (value_size * 0.7).clamp(14.0, 26.0);
-    let letter = ui
-        .painter()
-        .layout_no_wrap("R".to_string(), egui::FontId::proportional(letter_size), palette.strong);
+    let letter = ui.painter().layout_no_wrap(
+        "R".to_string(),
+        egui::FontId::proportional(letter_size),
+        palette.strong,
+    );
     let g = spin_geometry(picture, s.spin_axis, letter.size());
     ui.painter().circle(
         g.center,
@@ -1045,8 +1079,10 @@ fn spin_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord, value_size: 
         theme::transparent(),
         egui::Stroke::new(2.0_f32, palette.muted),
     );
-    ui.painter()
-        .line(vec![g.line.0, g.line.1], egui::Stroke::new(3.5_f32, palette.good));
+    ui.painter().line(
+        vec![g.line.0, g.line.1],
+        egui::Stroke::new(3.5_f32, palette.good),
+    );
     ui.painter().circle_filled(g.center, 5.0, palette.text);
     if let Some((rect, text)) = g.letter {
         let galley = ui.painter().layout_no_wrap(
@@ -1123,7 +1159,11 @@ fn arrow_head(
     let side = egui::vec2(-dir.y, dir.x);
     let a = to - dir * size + side * (size * 0.55);
     let b = to - dir * size - side * (size * 0.55);
-    painter.add(egui::Shape::convex_polygon(vec![to, a, b], color, egui::Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(
+        vec![to, a, b],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 /// A line in dashes, so a reference line never reads as a measured one.
@@ -1145,10 +1185,16 @@ fn angled_point(center: egui::Pos2, length: f32, degrees: f64, up: bool) -> egui
     let (sin, cos) = degrees.to_radians().sin_cos();
     if up {
         // 0° straight up; positive turns right.
-        egui::pos2(center.x + length * sin as f32, center.y - length * cos as f32)
+        egui::pos2(
+            center.x + length * sin as f32,
+            center.y - length * cos as f32,
+        )
     } else {
         // 0° to the right; positive turns up.
-        egui::pos2(center.x + length * cos as f32, center.y - length * sin as f32)
+        egui::pos2(
+            center.x + length * cos as f32,
+            center.y - length * sin as f32,
+        )
     }
 }
 
@@ -1215,7 +1261,8 @@ mod tests {
                                 assert!(
                                     !all[i].intersects(all[j]),
                                     "{kind:?} bands overlap at {card:?}: {:?} vs {:?}",
-                                    all[i], all[j]
+                                    all[i],
+                                    all[j]
                                 );
                             }
                         }
@@ -1254,15 +1301,27 @@ mod tests {
                 let mut covered = 0.0;
                 let mut bounds = egui::Rect::NOTHING;
                 for (i, a) in cards.iter().enumerate() {
-                    assert!(area.expand(0.1).contains_rect(*a), "{n}/{per_row}: {a:?} leaves");
+                    assert!(
+                        area.expand(0.1).contains_rect(*a),
+                        "{n}/{per_row}: {a:?} leaves"
+                    );
                     bounds = bounds.union(*a);
                     covered += a.area();
                     for b in &cards[i + 1..] {
-                        assert!(!a.expand(4.9).intersects(b.expand(4.9)), "{n}/{per_row} gap");
+                        assert!(
+                            !a.expand(4.9).intersects(b.expand(4.9)),
+                            "{n}/{per_row} gap"
+                        );
                     }
                 }
-                assert!((bounds.max - area.max).length() < 0.5, "{n}/{per_row}: {bounds:?}");
-                assert!(covered > area.area() * 0.85, "{n}/{per_row}: holes in the area");
+                assert!(
+                    (bounds.max - area.max).length() < 0.5,
+                    "{n}/{per_row}: {bounds:?}"
+                );
+                assert!(
+                    covered > area.area() * 0.85,
+                    "{n}/{per_row}: holes in the area"
+                );
             }
         }
     }
@@ -1275,7 +1334,10 @@ mod tests {
                 for count in [1, 2, 3] {
                     let plan = plan_for(w, h, count);
                     let (cw, ch) = card_size(plan, w, h).expect("a plan fits its area");
-                    assert!(ch >= MIN_DRAW_H - 0.01, "plan {plan:?} at {w}x{h} too short");
+                    assert!(
+                        ch >= MIN_DRAW_H - 0.01,
+                        "plan {plan:?} at {w}x{h} too short"
+                    );
                     assert!(
                         cw >= MIN_DRAW_W - 0.01 || ch >= MIN_DRAW_H,
                         "plan {plan:?} card too narrow at {w}x{h}"
@@ -1323,7 +1385,10 @@ mod tests {
     fn angled_points_turn_the_right_way() {
         let center = egui::pos2(100.0, 200.0);
         // Top view: up is -y.
-        assert_eq!(angled_point(center, 50.0, 0.0, true), egui::pos2(100.0, 150.0));
+        assert_eq!(
+            angled_point(center, 50.0, 0.0, true),
+            egui::pos2(100.0, 150.0)
+        );
         let right = angled_point(center, 50.0, 90.0, true);
         assert!((right.x - 150.0).abs() < 1e-3 && (right.y - 200.0).abs() < 1e-3);
         let left = angled_point(center, 50.0, -90.0, true);
@@ -1350,8 +1415,7 @@ mod tests {
     }
 
     fn test_picture() -> (egui::Rect, egui::Pos2) {
-        let picture =
-            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 160.0));
+        let picture = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 160.0));
         (picture, egui::pos2(100.0, 134.0))
     }
 
@@ -1511,8 +1575,10 @@ mod tests {
         assert_eq!(pts.len(), 33);
         for (i, p) in pts.iter().enumerate() {
             let t = i as f64 / 32.0;
-            let expect =
-                egui::pos2(ball.x + (20.0 * t * scale) as f32, ball.y - (10.0 * t * scale) as f32);
+            let expect = egui::pos2(
+                ball.x + (20.0 * t * scale) as f32,
+                ball.y - (10.0 * t * scale) as f32,
+            );
             assert!(
                 (expect - *p).length() < 0.5,
                 "sample {i}: {p:?} for {expect:?}"
@@ -1623,4 +1689,3 @@ mod tests {
         assert!(side_flight_points(&measured_no_spin, picture).is_some());
     }
 }
-

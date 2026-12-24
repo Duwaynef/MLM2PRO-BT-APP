@@ -775,7 +775,10 @@ fn reshaped(
     };
     let center = |m: &Monitor| position + base * units(m) / 2.0;
     let screen = monitors.iter().find(|m| m.rect.contains(center(m)));
-    let Some(screen) = screen.or(monitors.iter().find(|m| m.primary)).or(monitors.first()) else {
+    let Some(screen) = screen
+        .or(monitors.iter().find(|m| m.primary))
+        .or(monitors.first())
+    else {
         return (None, size);
     };
     let units = units(screen);
@@ -1072,9 +1075,8 @@ mod tests {
             maximized: false,
         };
         let window = memory(normal.clone());
-        let screen = |x: f32| {
-            egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(1920.0, 1080.0))
-        };
+        let screen =
+            |x: f32| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(1920.0, 1080.0));
         let maximized = window.maximized_on(Some(screen(0.0)));
         assert!(maximized.maximized);
         assert_eq!(maximized.position, normal.position);
@@ -1094,7 +1096,9 @@ mod tests {
         ];
         let min = egui::vec2(160.0, 90.0);
         let popup = |saved: &SavedPlace, aspect: f32| {
-            let base = place(&monitors, saved, [640.0, 360.0], [160.0, 90.0], 0.0, |_| 1.0);
+            let base = place(&monitors, saved, [640.0, 360.0], [160.0, 90.0], 0.0, |_| {
+                1.0
+            });
             let (at, size) = reshaped(&monitors, saved, base, aspect, min, |_| 1.0);
             (base, egui::Rect::from_min_size(at.unwrap(), size))
         };
@@ -1109,10 +1113,14 @@ mod tests {
                     let ((_, base), new) = popup(&saved, aspect);
                     let area = monitors[0].rect.shrink2(egui::vec2(96.0, 54.0));
                     let expected = corner.place(area, new.size());
-                    assert!(new.min.distance(expected) < 0.5, "{corner:?} {scale} {aspect}");
+                    assert!(
+                        new.min.distance(expected) < 0.5,
+                        "{corner:?} {scale} {aspect}"
+                    );
                     assert!((new.width() / new.height() - aspect).abs() < 0.01);
                     let same = (new.area() / (base.x * base.y) - 1.0).abs() < 0.01;
-                    let limited = new.height() > area.height() - 1.0 || new.width() > area.width() - 1.0;
+                    let limited =
+                        new.height() > area.height() - 1.0 || new.width() > area.width() - 1.0;
                     assert!(same || limited, "{corner:?} {scale} {aspect}: {new:?}");
                 }
             }
@@ -1124,7 +1132,10 @@ mod tests {
             ..SavedPlace::default()
         };
         let (_, new) = popup(&moved, 3.0);
-        assert!(new.center().distance(egui::pos2(2800.0, 525.0)) < 0.5, "{new:?}");
+        assert!(
+            new.center().distance(egui::pos2(2800.0, 525.0)) < 0.5,
+            "{new:?}"
+        );
         // At the edge of a screen it stays on it.
         let edge = SavedPlace {
             position: Some([1900.0 + 20.0, 0.0]),

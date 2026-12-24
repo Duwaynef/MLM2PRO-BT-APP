@@ -273,7 +273,8 @@ impl TesterWindow {
                     .on_hover_text("One status message from the app with exactly these values")
                     .clicked()
                 {
-                    self.ctx.send(BackendCommand::SendSimulatorStatus(ready, ball));
+                    self.ctx
+                        .send(BackendCommand::SendSimulatorStatus(ready, ball));
                 }
             }
         });
@@ -297,11 +298,7 @@ impl TesterWindow {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 13.0, light);
-        ui.label(
-            RichText::new(text)
-                .strong()
-                .color(palette.readable(light)),
-        );
+        ui.label(RichText::new(text).strong().color(palette.readable(light)));
         ui.add_space(8.0);
         let (ball_color, ball_text) = match state.last_ball_detected {
             Some(true) => (palette.good, "BALL: YES"),
@@ -310,10 +307,7 @@ impl TesterWindow {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 7.0, ball_color);
-        ui.label(
-            RichText::new(ball_text)
-                .color(palette.readable(ball_color)),
-        );
+        ui.label(RichText::new(ball_text).color(palette.readable(ball_color)));
         ui.add_space(4.0);
     }
 

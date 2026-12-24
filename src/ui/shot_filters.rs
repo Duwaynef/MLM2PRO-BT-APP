@@ -66,7 +66,12 @@ impl FilterColumn {
     /// Every column a rule can read, in the menu's order.
     pub fn all() -> Vec<FilterColumn> {
         let mut cols = vec![FilterColumn::Shot, FilterColumn::Result];
-        cols.extend(shot_metrics::MetricId::ALL.iter().copied().map(FilterColumn::Metric));
+        cols.extend(
+            shot_metrics::MetricId::ALL
+                .iter()
+                .copied()
+                .map(FilterColumn::Metric),
+        );
         cols
     }
 
@@ -127,7 +132,12 @@ impl Condition {
     pub fn for_column(column: FilterColumn) -> Vec<Condition> {
         match column {
             FilterColumn::Result => vec![Condition::Is, Condition::IsNot],
-            _ => vec![Condition::Is, Condition::AtLeast, Condition::AtMost, Condition::Between],
+            _ => vec![
+                Condition::Is,
+                Condition::AtLeast,
+                Condition::AtMost,
+                Condition::Between,
+            ],
         }
     }
 
@@ -174,7 +184,10 @@ pub enum RuleValue {
     Number(f64),
     /// Both ends; the rule keeps values between them, whichever order they
     /// were typed in.
-    Range { from: f64, to: f64 },
+    Range {
+        from: f64,
+        to: f64,
+    },
     Text(String),
     /// For the values whose sign says left or right: the left (negative) or
     /// the right (positive) ones.
@@ -233,9 +246,7 @@ impl Rule {
         };
         match (&value, &self.value) {
             (ColumnValue::Number(v), RuleValue::Side(side)) => {
-                self.condition == Condition::Is
-                    && self.column.has_direction()
-                    && side.matches(*v)
+                self.condition == Condition::Is && self.column.has_direction() && side.matches(*v)
             }
             (ColumnValue::Number(v), RuleValue::Number(n)) => match self.condition {
                 Condition::Is => close(*v, *n),
@@ -383,7 +394,9 @@ pub fn render_window(
 
 fn body(filters: &mut ShotFilters, state: &UiState, ui: &mut egui::Ui) {
     ui.weak("Rules read the shot's own values, like the table's — every column, shown or hidden.");
-    ui.weak("All rules must match. The table changes live; the Last Shot and the saved shots never do.");
+    ui.weak(
+        "All rules must match. The table changes live; the Last Shot and the saved shots never do.",
+    );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui.button("Add rule").clicked() {
@@ -435,11 +448,7 @@ fn body(filters: &mut ShotFilters, state: &UiState, ui: &mut egui::Ui) {
 /// this, leaving "between" left the two ends behind and a rule under "is"
 /// with a range value matched nothing — it silently filtered every shot
 /// out.
-fn value_for_condition(
-    column: FilterColumn,
-    condition: Condition,
-    value: &RuleValue,
-) -> RuleValue {
+fn value_for_condition(column: FilterColumn, condition: Condition, value: &RuleValue) -> RuleValue {
     match condition {
         Condition::Between => match value {
             // "between" wants two ends: the number it had becomes both.
@@ -505,17 +514,12 @@ fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<us
                         // reads: "between"'s two ends or the number the
                         // comparisons read. A left-over shape would silently
                         // filter every shot out.
-                        rule.value =
-                            value_for_condition(rule.column, condition, &rule.value);
+                        rule.value = value_for_condition(rule.column, condition, &rule.value);
                     }
                 }
             });
         value_editor(ui, i, rule);
-        if ui
-            .button("X")
-            .on_hover_text("Remove this rule")
-            .clicked()
-        {
+        if ui.button("X").on_hover_text("Remove this rule").clicked() {
             *remove = Some(i);
         }
     });
@@ -637,7 +641,11 @@ mod tests {
     }
 
     fn stored(club: &str, result: &str, number: i32) -> StoredShot {
-        StoredShot::new(format!("shot-{number}"), UNIX_EPOCH, shot(club, result, number))
+        StoredShot::new(
+            format!("shot-{number}"),
+            UNIX_EPOCH,
+            shot(club, result, number),
+        )
     }
 
     fn with_rules(rules: Vec<Rule>) -> ShotFilters {
@@ -734,13 +742,34 @@ mod tests {
         let s = shot("7I", "Good", 40);
         let col = FilterColumn::Shot;
         let cases = [
-            (number_rule(col, Condition::Is, RuleValue::Number(40.0)), true),
-            (number_rule(col, Condition::Is, RuleValue::Number(40.0000000001)), true),
-            (number_rule(col, Condition::Is, RuleValue::Number(39.0)), false),
-            (number_rule(col, Condition::AtLeast, RuleValue::Number(40.0)), true),
-            (number_rule(col, Condition::AtLeast, RuleValue::Number(41.0)), false),
-            (number_rule(col, Condition::AtMost, RuleValue::Number(40.0)), true),
-            (number_rule(col, Condition::AtMost, RuleValue::Number(39.0)), false),
+            (
+                number_rule(col, Condition::Is, RuleValue::Number(40.0)),
+                true,
+            ),
+            (
+                number_rule(col, Condition::Is, RuleValue::Number(40.0000000001)),
+                true,
+            ),
+            (
+                number_rule(col, Condition::Is, RuleValue::Number(39.0)),
+                false,
+            ),
+            (
+                number_rule(col, Condition::AtLeast, RuleValue::Number(40.0)),
+                true,
+            ),
+            (
+                number_rule(col, Condition::AtLeast, RuleValue::Number(41.0)),
+                false,
+            ),
+            (
+                number_rule(col, Condition::AtMost, RuleValue::Number(40.0)),
+                true,
+            ),
+            (
+                number_rule(col, Condition::AtMost, RuleValue::Number(39.0)),
+                false,
+            ),
             (
                 number_rule(
                     col,
@@ -785,7 +814,9 @@ mod tests {
                 rule.matches(&s),
                 want,
                 "{:?} {:?} {:?}",
-                rule.column, rule.condition, rule.value
+                rule.column,
+                rule.condition,
+                rule.value
             );
         }
     }
@@ -860,7 +891,7 @@ mod tests {
         let mut s = shot("7I", "Good", 1);
         s.carry = Some(240.6);
         s.ball_speed = 0.0; // the unit measured nothing: the table shows its
-        // 0, and the filter reads the 0 too.
+                            // 0, and the filter reads the 0 too.
         let carry = FilterColumn::Metric(shot_metrics::MetricId::Carry);
         let ball = FilterColumn::Metric(shot_metrics::MetricId::BallSpeed);
         assert!(number_rule(carry, Condition::Is, RuleValue::Number(240.6)).matches(&s));
@@ -881,12 +912,7 @@ mod tests {
         ] {
             assert!(!number_rule(column, Condition::Is, RuleValue::Number(0.0)).matches(&s));
             assert!(!number_rule(column, Condition::AtLeast, RuleValue::Number(0.0)).matches(&s));
-            assert!(!number_rule(
-                column,
-                Condition::AtMost,
-                RuleValue::Number(1000.0)
-            )
-            .matches(&s));
+            assert!(!number_rule(column, Condition::AtMost, RuleValue::Number(1000.0)).matches(&s));
             assert!(!number_rule(
                 column,
                 Condition::Between,
@@ -1001,11 +1027,7 @@ mod tests {
 
         // Existing rules keep what they were: an "is" rule still compares
         // equal, and a directional column still reads its side under "is".
-        let is_40 = number_rule(
-            FilterColumn::Shot,
-            Condition::Is,
-            RuleValue::Number(40.0),
-        );
+        let is_40 = number_rule(FilterColumn::Shot, Condition::Is, RuleValue::Number(40.0));
         assert!(is_40.matches(&shot("7I", "Good", 40)));
         assert!(!is_40.matches(&shot("7I", "Good", 41)));
         let mut s = shot("7I", "Good", 1);
@@ -1057,27 +1079,14 @@ mod tests {
 
         // Every directional value reads its own sign. The axis is 0 here:
         // it points neither way.
-        assert!(!number_rule(
-            axis,
-            Condition::Is,
-            RuleValue::Side(LeftRight::Left)
-        )
-        .matches(&s));
-        assert!(number_rule(
-            side,
-            Condition::Is,
-            RuleValue::Side(LeftRight::Right)
-        )
-        .matches(&s));
+        assert!(!number_rule(axis, Condition::Is, RuleValue::Side(LeftRight::Left)).matches(&s));
+        assert!(number_rule(side, Condition::Is, RuleValue::Side(LeftRight::Right)).matches(&s));
 
         // A direction is only a choice under "is", and only on the values
         // whose sign says left or right.
-        assert!(!number_rule(
-            launch,
-            Condition::AtLeast,
-            RuleValue::Side(LeftRight::Left)
-        )
-        .matches(&s));
+        assert!(
+            !number_rule(launch, Condition::AtLeast, RuleValue::Side(LeftRight::Left)).matches(&s)
+        );
         assert!(!number_rule(path, Condition::Is, RuleValue::Side(LeftRight::Left)).matches(&s));
         assert!(!FilterColumn::Shot.has_direction());
         assert!(!FilterColumn::Result.has_direction());
@@ -1134,7 +1143,11 @@ mod tests {
                 Condition::Is,
                 RuleValue::Text("Good".into()),
             ),
-            number_rule(FilterColumn::Shot, Condition::AtLeast, RuleValue::Number(2.0)),
+            number_rule(
+                FilterColumn::Shot,
+                Condition::AtLeast,
+                RuleValue::Number(2.0),
+            ),
         ];
         let filters = with_rules(rules);
         assert_eq!(filters.active_rules(), 2);

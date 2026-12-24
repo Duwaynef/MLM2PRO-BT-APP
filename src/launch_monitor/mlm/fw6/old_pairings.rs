@@ -85,7 +85,11 @@ impl OldPairingsUi {
         let connected_or_connecting = unit_is_up(cx.ctx);
         let running = self.pending.is_some();
         let enabled = !connected_or_connecting && !running;
-        let disabled_reason = if running { RUNNING_NOTE } else { DISABLED_HOVER };
+        let disabled_reason = if running {
+            RUNNING_NOTE
+        } else {
+            DISABLED_HOVER
+        };
 
         ui.add_space(6.0);
         setting_row(ui, "", |ui| {
@@ -199,15 +203,15 @@ impl OldPairingsUi {
             Ok(result) => {
                 self.pending = None;
                 let msg = format_result_message(&result);
-                let is_error = result.enumeration_error.is_some()
-                    || result.failed_entries().next().is_some();
+                let is_error =
+                    result.enumeration_error.is_some() || result.failed_entries().next().is_some();
                 self.last_result = Some((msg.clone(), is_error));
                 cx.ctx.show_snackbar(&msg, 4);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
-                let msg = "Could not remove Bluetooth pairings: background task stopped"
-                    .to_string();
+                let msg =
+                    "Could not remove Bluetooth pairings: background task stopped".to_string();
                 self.last_result = Some((msg.clone(), true));
                 cx.ctx.show_snackbar(&msg, 4);
             }

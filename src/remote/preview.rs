@@ -110,10 +110,7 @@ impl PreviewLayout {
 
     /// The aim pad's cards, in order.
     pub fn aim_cards(&self) -> Option<&Vec<ResolvedCard>> {
-        self.groups
-            .iter()
-            .find(|g| g.is_aim)
-            .map(|g| &g.cards)
+        self.groups.iter().find(|g| g.is_aim).map(|g| &g.cards)
     }
 }
 
@@ -217,16 +214,21 @@ pub fn disabled_reason(def: Option<&SimDef>, card: &super::cards::ResolvedCard) 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::defs::{gspro, infinite_tees, muni_golf, pureplay};
     use super::super::settings::BuiltinOverride;
+    use super::*;
 
     #[test]
     fn the_four_versions_are_the_two_devices_in_both_orientations() {
         let labels: Vec<&str> = PREVIEW_SLOTS.iter().map(|(_, l)| *l).collect();
         assert_eq!(
             labels,
-            ["iPhone vertical", "iPhone horizontal", "iPad vertical", "iPad horizontal"]
+            [
+                "iPhone vertical",
+                "iPhone horizontal",
+                "iPad vertical",
+                "iPad horizontal"
+            ]
         );
         let slots: Vec<DeviceSlot> = PREVIEW_SLOTS.iter().map(|(s, _)| *s).collect();
         assert_eq!(slots.len(), 4, "every slot previewed once");
@@ -239,10 +241,22 @@ mod tests {
 
     #[test]
     fn upright_puts_the_aim_pad_at_the_bottom_and_sideways_on_the_right() {
-        assert_eq!(aim_placement(DeviceSlot::PhonePortrait), AimPlacement::BottomStrip);
-        assert_eq!(aim_placement(DeviceSlot::TabletPortrait), AimPlacement::BottomStrip);
-        assert_eq!(aim_placement(DeviceSlot::PhoneLandscape), AimPlacement::RightHalf);
-        assert_eq!(aim_placement(DeviceSlot::TabletLandscape), AimPlacement::RightHalf);
+        assert_eq!(
+            aim_placement(DeviceSlot::PhonePortrait),
+            AimPlacement::BottomStrip
+        );
+        assert_eq!(
+            aim_placement(DeviceSlot::TabletPortrait),
+            AimPlacement::BottomStrip
+        );
+        assert_eq!(
+            aim_placement(DeviceSlot::PhoneLandscape),
+            AimPlacement::RightHalf
+        );
+        assert_eq!(
+            aim_placement(DeviceSlot::TabletLandscape),
+            AimPlacement::RightHalf
+        );
     }
 
     #[test]
@@ -251,8 +265,15 @@ mod tests {
         let p = preview(&settings, gspro(), DeviceSlot::PhonePortrait);
         assert_eq!(p.aim, AimPlacement::BottomStrip);
         let ids: Vec<&str> = p.groups.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, ["clubs", "shot", "camera", "view", "menus", "aim", "other", "monitor"]);
-        assert_eq!(p.groups.iter().find(|g| g.is_aim).unwrap().cards.len(), 5, "the aim pad");
+        assert_eq!(
+            ids,
+            ["clubs", "shot", "camera", "view", "menus", "aim", "other", "monitor"]
+        );
+        assert_eq!(
+            p.groups.iter().find(|g| g.is_aim).unwrap().cards.len(),
+            5,
+            "the aim pad"
+        );
         // The flow cards are everything but the aim pad, in order.
         let flow: Vec<&str> = p.flow_cards().map(|c| c.action.as_str()).collect();
         assert_eq!(flow.first().copied(), Some("club_up"));
@@ -274,8 +295,14 @@ mod tests {
     fn the_markers_follow_the_stored_changes_and_the_source() {
         let mut settings = RemoteSettings::default();
         assert_eq!(builtin_marker(&settings, gspro()), LayoutMarker::None);
-        assert_eq!(builtin_marker(&settings, muni_golf()), LayoutMarker::Unverified);
-        assert_eq!(builtin_marker(&settings, infinite_tees()), LayoutMarker::Empty);
+        assert_eq!(
+            builtin_marker(&settings, muni_golf()),
+            LayoutMarker::Unverified
+        );
+        assert_eq!(
+            builtin_marker(&settings, infinite_tees()),
+            LayoutMarker::Empty
+        );
         // A stored change makes it changed, even on an unverified one.
         settings.overrides.insert(
             "general".to_string(),
@@ -284,7 +311,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(builtin_marker(&settings, muni_golf()), LayoutMarker::Changed);
+        assert_eq!(
+            builtin_marker(&settings, muni_golf()),
+            LayoutMarker::Changed
+        );
         assert_eq!(LayoutMarker::Changed.label(), "changed");
         assert_eq!(LayoutMarker::None.label(), "");
     }

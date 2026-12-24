@@ -102,20 +102,20 @@ pub(crate) use clip::{
     dims_recording_paused_for_tests, dims_test_lock_for_tests, first_run_dims_for_tests,
     freeze_dims_for_tests, pause_dims_recording_for_tests,
 };
+pub use clip::{preset_dims, remember_dims, ClipFrames, ClipInfo};
 /// Test hooks of the private `ffmpeg` module, for tests outside `video/`.
 /// The failure-flag lock is platform-neutral and some tests on every surface
 /// need it, so it is re-exported everywhere; the reset and the stub script
 /// serve only the Unix-only pump tests and stay Unix-only.
 #[cfg(test)]
 pub(crate) use ffmpeg::lock_for_tests;
-#[cfg(all(test, unix))]
-pub(crate) use ffmpeg::{reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
-pub use clip::{preset_dims, remember_dims, ClipFrames, ClipInfo};
-pub(crate) use ffmpeg::{find_ffmpeg_for_host, warm_up};
 #[allow(unused_imports)]
 pub use ffmpeg::{
     default_ffmpeg_fallback_dirs, file_args, live_args, resolve_ffmpeg, RtspTransport,
 };
+pub(crate) use ffmpeg::{find_ffmpeg_for_host, warm_up};
+#[cfg(all(test, unix))]
+pub(crate) use ffmpeg::{reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
 #[allow(unused_imports)]
 pub use pump::{
     kill_all_live_pumps, yuv420_to_rgb, Frame, FramePump, FrameQueue, PumpStatus, YuvColor,

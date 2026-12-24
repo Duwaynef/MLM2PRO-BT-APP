@@ -38,7 +38,8 @@ pub fn metric_name(id: MetricId) -> &'static str {
 /// A 32 px row: the controls in a child ui of the row's own width, so content
 /// never sets the caller's width.
 pub fn row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     child.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -74,10 +75,8 @@ pub fn value_rows(
     for (index, id) in selected.iter().enumerate() {
         let pick = layout.values.iter().find(|v| v.id == *id).unwrap();
         ui.push_id(("ls_vrow", id), |ui| {
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Sense::hover(),
-            );
+            let (rect, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
             row_rects.push(rect);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.horizontal(|ui| {
@@ -99,9 +98,11 @@ pub fn value_rows(
                     .cloned()
                     .unwrap_or_else(egui::FontId::default);
                 let mut label = metric_name(*id).to_string();
-                let mut g = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), name_font.clone(), theme::measure_text());
+                let mut g = ui.painter().layout_no_wrap(
+                    label.clone(),
+                    name_font.clone(),
+                    theme::measure_text(),
+                );
                 let room = (ui.available_width() - reserve).max(20.0);
                 while g.size().x > room {
                     label.pop();
@@ -128,13 +129,17 @@ pub fn value_rows(
                     *changed = Some(updated);
                 }
                 if up && index > 0 {
-                    let mut order = pending_order.take().unwrap_or_else(|| layout.values.clone());
+                    let mut order = pending_order
+                        .take()
+                        .unwrap_or_else(|| layout.values.clone());
                     let pos = order.iter().position(|v| v.id == *id).unwrap_or(index);
                     order.swap(pos, pos - 1);
                     pending_order = Some(order);
                 }
                 if down && index + 1 < selected.len() {
-                    let mut order = pending_order.take().unwrap_or_else(|| layout.values.clone());
+                    let mut order = pending_order
+                        .take()
+                        .unwrap_or_else(|| layout.values.clone());
                     let pos = order.iter().position(|v| v.id == *id).unwrap_or(index);
                     if pos + 1 < order.len() {
                         order.swap(pos, pos + 1);
@@ -166,7 +171,9 @@ pub fn value_rows(
             .position(|r| r.contains(pointer))
             .unwrap_or(drag_index);
         let id = selected[drag_index];
-        let mut order = pending_order.take().unwrap_or_else(|| layout.values.clone());
+        let mut order = pending_order
+            .take()
+            .unwrap_or_else(|| layout.values.clone());
         let pos = order.iter().position(|v| v.id == id).unwrap_or(drag_index);
         if pos != target {
             let item = order.remove(pos);
@@ -184,18 +191,19 @@ pub fn value_rows(
         *changed = Some(updated);
     }
     for id in unselected {
-        ui.push_id(("ls_unpicked", id), |ui| row(ui, |ui| {
-            let mut off = false;
-            let checked = ui.checkbox(&mut off, metric_name(id)).changed() && off;
-            if checked {
-                let mut updated = layout.clone();
-                updated.values.push(LastShotValuePick { id, big: false });
-                *changed = Some(updated);
-            }
-        }));
+        ui.push_id(("ls_unpicked", id), |ui| {
+            row(ui, |ui| {
+                let mut off = false;
+                let checked = ui.checkbox(&mut off, metric_name(id)).changed() && off;
+                if checked {
+                    let mut updated = layout.clone();
+                    updated.values.push(LastShotValuePick { id, big: false });
+                    *changed = Some(updated);
+                }
+            })
+        });
     }
 }
-
 
 /// The value list without the big/normal choice: the Home cards' own
 /// Customize popups use it — which values show, in which order. The caller
@@ -280,10 +288,8 @@ pub fn pick_rows_generic<T>(
     for (index, id) in selected.iter().enumerate() {
         let id = id.clone();
         ui.push_id(("pick_vrow", name(&id)), |ui| {
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Sense::hover(),
-            );
+            let (rect, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
             row_rects.push(rect);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.horizontal(|ui| {
@@ -303,12 +309,9 @@ pub fn pick_rows_generic<T>(
                 // The draw-time hide's own footnote, at the row's right:
                 // subtle, and only while the option leaves it hidden.
                 if let Some(n) = note(&id) {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.weak(egui::RichText::new(n).size(11.0));
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(egui::RichText::new(n).size(11.0));
+                    });
                 }
                 if up && index > 0 {
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
@@ -358,21 +361,22 @@ pub fn pick_rows_generic<T>(
         *values = order;
     }
     for id in unselected {
-        ui.push_id(("pick_unpicked", name(&id)), |ui| row(ui, |ui| {
-            let mut off = false;
-            let checked = ui.checkbox(&mut off, name(&id)).changed() && off;
-            if checked {
-                values.push(id);
-            }
-        }));
+        ui.push_id(("pick_unpicked", name(&id)), |ui| {
+            row(ui, |ui| {
+                let mut off = false;
+                let checked = ui.checkbox(&mut off, name(&id)).changed() && off;
+                if checked {
+                    values.push(id);
+                }
+            })
+        });
     }
 }
 
 /// The drag handle: three drawn lines — the bundled font has no ≡ glyph, so
 /// the text version showed an empty box.
 pub fn drag_handle(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::drag());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::drag());
     let palette = theme::Palette::of(ui.ctx());
     for i in 0..3 {
         let y = rect.min.y + 4.0 + i as f32 * 5.0;
@@ -388,8 +392,7 @@ pub fn drag_handle(ui: &mut egui::Ui) -> egui::Response {
 /// An up/down arrow button: a drawn triangle — the bundled font has no ↑ or
 /// ↓ glyph either.
 pub fn arrow_button(ui: &mut egui::Ui, up: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
     let palette = theme::Palette::of(ui.ctx());
     let c = rect.center();
     // The screen's y grows down: the tip of an up arrow has the smaller y.
@@ -399,8 +402,11 @@ pub fn arrow_button(ui: &mut egui::Ui, up: bool) -> bool {
         egui::pos2(c.x - 4.0, c.y + 3.0 * d),
         egui::pos2(c.x + 4.0, c.y + 3.0 * d),
     ];
-    ui.painter()
-        .add(egui::Shape::convex_polygon(tri, palette.muted, egui::Stroke::NONE));
+    ui.painter().add(egui::Shape::convex_polygon(
+        tri,
+        palette.muted,
+        egui::Stroke::NONE,
+    ));
     response
         .on_hover_text(if up { "Move up" } else { "Move down" })
         .clicked()
@@ -436,8 +442,8 @@ mod tests {
         let mut reorder: Option<usize> = None;
         let mut changed: Option<LastShotLayout> = None;
         let run = |events: Vec<egui::Event>,
-                  reorder: &mut Option<usize>,
-                  changed: &mut Option<LastShotLayout>| {
+                   reorder: &mut Option<usize>,
+                   changed: &mut Option<LastShotLayout>| {
             let _ = egui_ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -464,7 +470,11 @@ mod tests {
         let handle0 = egui::pos2(8.0, 16.0);
         let row2 = egui::pos2(8.0, 2.0 * 32.0 + 16.0);
         // Hover, then press the handle: the drag starts.
-        run(vec![egui::Event::PointerMoved(handle0)], &mut reorder, &mut changed);
+        run(
+            vec![egui::Event::PointerMoved(handle0)],
+            &mut reorder,
+            &mut changed,
+        );
         run(vec![button(handle0, true)], &mut reorder, &mut changed);
         assert!(
             reorder.is_some(),
@@ -472,7 +482,11 @@ mod tests {
         );
         // Drag down to row 2, still holding: the row under the pointer is the
         // new home.
-        run(vec![egui::Event::PointerMoved(row2)], &mut reorder, &mut changed);
+        run(
+            vec![egui::Event::PointerMoved(row2)],
+            &mut reorder,
+            &mut changed,
+        );
         let order: Vec<M> = changed
             .as_ref()
             .map(|l| l.values.iter().map(|v| v.id).collect())

@@ -106,9 +106,14 @@ mod tests {
             resolve(Some("fetch-only"), Some("never")),
             Ok(ReprovisionMode::FetchOnly)
         );
-        assert_eq!(resolve(Some("full"), Some("junk")), Ok(ReprovisionMode::Full));
+        assert_eq!(
+            resolve(Some("full"), Some("junk")),
+            Ok(ReprovisionMode::Full)
+        );
         assert!(resolve(None, Some("junk")).unwrap_err().contains(ENV_VAR));
-        assert!(resolve(Some("junk"), None).unwrap_err().contains("--reprovision"));
+        assert!(resolve(Some("junk"), None)
+            .unwrap_err()
+            .contains("--reprovision"));
     }
 
     #[test]

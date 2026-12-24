@@ -138,7 +138,10 @@ fn announced_moments(device_path: &str) -> Option<ShotMoments> {
 
 /// [`announced_moments`] with the local zone given (a test injects a fixed
 /// offset instead of relying on the process's `TZ`).
-fn announced_moments_in<Tz: chrono::TimeZone>(device_path: &str, local: &Tz) -> Option<ShotMoments> {
+fn announced_moments_in<Tz: chrono::TimeZone>(
+    device_path: &str,
+    local: &Tz,
+) -> Option<ShotMoments> {
     let name = announced_shot_name(device_path)?;
     let parts: Vec<&str> = name.split('_').collect();
     let date = *parts.get(1)?;
@@ -150,7 +153,8 @@ fn announced_moments_in<Tz: chrono::TimeZone>(device_path: &str, local: &Tz) -> 
     let hour = num(&time[..2])?;
     let minute = num(&time[2..4])?;
     let second = num(&time[4..6])?;
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
+    let naive =
+        chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
     let utc = std::time::SystemTime::from(naive.and_utc());
     let local = std::time::SystemTime::from(naive.and_local_timezone(local.clone()).single()?);
     Some(ShotMoments { utc, local })
@@ -227,7 +231,11 @@ fn resolve_shot(
             if learned_all.len() >= 8 {
                 learned_all.remove(0);
             }
-            learned_all.push(Learned { session, offset: None, last: None });
+            learned_all.push(Learned {
+                session,
+                offset: None,
+                last: None,
+            });
             learned_all.len() - 1
         }
     };
@@ -270,9 +278,7 @@ fn resolve_shot(
 /// folder — e.g. `M2X_261222_161526` in `/userdata/riff/M2X_261222_161526.zip`.
 /// A file-kind suffix after the time (`_swing`, `_impact`) still matches.
 fn announced_shot_name(device_path: &str) -> Option<String> {
-    let mut segments = device_path
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty());
+    let mut segments = device_path.split(['/', '\\']).filter(|s| !s.is_empty());
     // The file name first (its extension simply ends the token), then the
     // folder the file sits in.
     if let Some(name) = segments.next_back().and_then(shot_name_token) {
@@ -513,7 +519,9 @@ pub fn handle_file_ready(
     match file.file_type {
         FILE_TYPE_SWING_VIDEO | FILE_TYPE_IMPACT_VIDEO => {
             if !settings.video.auto_download_shot_videos {
-                step.skip_with(format!("{about}; automatic shot video downloads are disabled"));
+                step.skip_with(format!(
+                    "{about}; automatic shot video downloads are disabled"
+                ));
                 return;
             }
         }
@@ -679,7 +687,11 @@ async fn run_download(job: DownloadJob) {
                         Some((s, was_utc)) => format!(
                             "the closest shot is {s} s from the name's time read as {} \
                              (window 90 s)",
-                            if was_utc { "UTC" } else { "the unit's local clock" }
+                            if was_utc {
+                                "UTC"
+                            } else {
+                                "the unit's local clock"
+                            }
                         ),
                         None => "no shot of this session to compare with".to_string(),
                     };
@@ -785,7 +797,10 @@ mod tests {
         assert_eq!(typed("other.bin").file_type, 0);
         // An explicit type wins over the name; FileName works as the path.
         let file = parse_file_ready(&json!({"FileType": 3, "FileName": "swing.mp4"})).unwrap();
-        assert_eq!((file.file_type, file.device_path.as_str()), (3, "swing.mp4"));
+        assert_eq!(
+            (file.file_type, file.device_path.as_str()),
+            (3, "swing.mp4")
+        );
     }
 
     #[test]
@@ -920,7 +935,10 @@ mod tests {
         );
         // V2's RIFF stems and plain unit names carry no shot time.
         assert_eq!(utc_of("/userdata/riff/RIFF_18_12_2026_23_10_31.zip"), None);
-        assert_eq!(utc_of("/userdata/videos/MLM2-M2X00E2ETEST01_swing.mp4"), None);
+        assert_eq!(
+            utc_of("/userdata/videos/MLM2-M2X00E2ETEST01_swing.mp4"),
+            None
+        );
         assert_eq!(utc_of("/userdata/riff/riff.zip"), None);
         // A name whose time cannot be read marks nothing: month 13, hour 25.
         assert_eq!(utc_of("/userdata/riff/M2X_261322_161526.zip"), None);
@@ -971,7 +989,10 @@ mod tests {
         let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
         let utc = chrono::FixedOffset::east_opt(0).unwrap();
         let m = announced_moments_in(&name_now(utc, 0), &west);
-        assert_eq!(resolve_shot(&ctx, m, Some(81)), Ok((ids[0].clone(), MatchedBy::Utc)));
+        assert_eq!(
+            resolve_shot(&ctx, m, Some(81)),
+            Ok((ids[0].clone(), MatchedBy::Utc))
+        );
     }
 
     /// A unit whose clock shows local time still matches, by the local reading.
@@ -981,7 +1002,10 @@ mod tests {
         let (_g, ctx, ids) = ctx_with_shots("local", &[1]);
         let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
         let m = announced_moments_in(&name_now(west, 0), &west);
-        assert_eq!(resolve_shot(&ctx, m, Some(5)), Ok((ids[0].clone(), MatchedBy::Local)));
+        assert_eq!(
+            resolve_shot(&ctx, m, Some(5)),
+            Ok((ids[0].clone(), MatchedBy::Local))
+        );
     }
 
     /// Nothing near in time: the unit's shot number, learned from an earlier
@@ -1006,7 +1030,10 @@ mod tests {
         let (secs, _was_utc) = resolve_shot(&ctx, far, Some(90))
             .unwrap_err()
             .expect("a shot to compare with");
-        assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
+        assert!(
+            (3590..=3610).contains(&secs.abs()),
+            "about an hour off, got {secs}"
+        );
     }
 
     /// A unit number that collides with an app one means nothing on its
@@ -1024,7 +1051,10 @@ mod tests {
         let (secs, _was_utc) = resolve_shot(&ctx, far, Some(3))
             .unwrap_err()
             .expect("a shot to compare with");
-        assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
+        assert!(
+            (3590..=3610).contains(&secs.abs()),
+            "about an hour off, got {secs}"
+        );
     }
 
     /// The drop reports the closer reading and says which one: the name's
@@ -1043,7 +1073,10 @@ mod tests {
             .unwrap_err()
             .expect("a shot to compare with");
         assert!(!was_utc, "the local reading was the closer one");
-        assert!((3590..=3610).contains(&secs.abs()), "an hour off, got {secs}");
+        assert!(
+            (3590..=3610).contains(&secs.abs()),
+            "an hour off, got {secs}"
+        );
     }
 
     /// A file of the same unit shot arriving seconds after its sibling goes
@@ -1057,7 +1090,12 @@ mod tests {
         assert!(resolve_shot(&ctx, m, Some(333)).is_ok());
         // Forget the learned number offset: only the sibling is left.
         let key = ctx.session_key();
-        for l in LEARNED.lock().unwrap().iter_mut().filter(|l| l.session == key) {
+        for l in LEARNED
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|l| l.session == key)
+        {
             l.offset = None;
         }
         let far = announced_moments_in(&name_now(utc, 7200), &utc);

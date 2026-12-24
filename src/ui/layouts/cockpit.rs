@@ -15,7 +15,14 @@ pub(in crate::ui) const RAIL_TOGGLE: &str = "cockpit_rail_toggle";
 /// The rail's collapse / expand chevron; `true` when clicked.
 fn rail_toggle(ui: &mut egui::Ui, collapsed: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(if collapsed { ui.available_width().max(28.0) } else { 28.0 }, 28.0),
+        egui::vec2(
+            if collapsed {
+                ui.available_width().max(28.0)
+            } else {
+                28.0
+            },
+            28.0,
+        ),
         egui::Sense::click(),
     );
     let palette = theme::Palette::of(ui.ctx());
@@ -29,16 +36,26 @@ fn rail_toggle(ui: &mut egui::Ui, collapsed: bool) -> bool {
     let dir = if collapsed { 1.0 } else { -1.0 };
     let stroke = egui::Stroke::new(1.8_f32, palette.strong);
     ui.painter().line_segment(
-        [c + egui::vec2(-3.0 * dir, -6.0), c + egui::vec2(3.0 * dir, 0.0)],
+        [
+            c + egui::vec2(-3.0 * dir, -6.0),
+            c + egui::vec2(3.0 * dir, 0.0),
+        ],
         stroke,
     );
     ui.painter().line_segment(
-        [c + egui::vec2(3.0 * dir, 0.0), c + egui::vec2(-3.0 * dir, 6.0)],
+        [
+            c + egui::vec2(3.0 * dir, 0.0),
+            c + egui::vec2(-3.0 * dir, 6.0),
+        ],
         stroke,
     );
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(RAIL_TOGGLE), rect));
-    let hover = if collapsed { "Expand the menu" } else { "Collapse the menu" };
+    let hover = if collapsed {
+        "Expand the menu"
+    } else {
+        "Collapse the menu"
+    };
     resp.on_hover_text(hover)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -60,7 +77,11 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
     let palette = theme::Palette::of(ctx);
     let collapsed = state.settings.application_settings.cockpit_rail_collapsed;
     egui::SidePanel::left("cockpit_rail")
-        .exact_width(if collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH })
+        .exact_width(if collapsed {
+            COLLAPSED_WIDTH
+        } else {
+            RAIL_WIDTH
+        })
         .resizable(false)
         .frame(
             egui::Frame::new()
@@ -88,11 +109,16 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 });
             }
             if toggle {
-                app.ctx
-                    .update_settings(|s| s.application_settings.cockpit_rail_collapsed = !collapsed);
+                app.ctx.update_settings(|s| {
+                    s.application_settings.cockpit_rail_collapsed = !collapsed
+                });
             }
             ui.add_space(8.0);
-            let nav = if collapsed { NavStyle::Icons } else { NavStyle::Wide };
+            let nav = if collapsed {
+                NavStyle::Icons
+            } else {
+                NavStyle::Wide
+            };
             nav_items(app, ctx, ui, state, nav);
             // The pills stay pinned at the rail's bottom: a bottom panel
             // inside the rail takes the strip off the bottom of what the

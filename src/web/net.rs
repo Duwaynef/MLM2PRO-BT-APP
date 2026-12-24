@@ -300,8 +300,7 @@ fn rank_addresses(
     let mut out: Vec<(String, IpAddr)> = raw
         .iter()
         .filter(|(_, ip)| {
-            !ip.is_loopback()
-                && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            !ip.is_loopback() && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
         })
         .cloned()
         .collect();
@@ -344,8 +343,6 @@ pub fn local_interfaces() -> Vec<(String, IpAddr)> {
     out
 }
 
-
-
 /// The network of a local IPv4 address and its prefix length, taken from
 /// the interface's own netmask: the scope a firewall rule should cover, so
 /// only the home network is allowed, not the whole world. None when the
@@ -361,9 +358,8 @@ pub fn subnet_of(host: &str) -> Option<(String, u8)> {
             if v4.ip == want {
                 let prefix = v4.netmask.to_bits().count_ones();
                 if (16..=30).contains(&prefix) {
-                    let subnet = std::net::Ipv4Addr::from_bits(
-                        v4.ip.to_bits() & v4.netmask.to_bits(),
-                    );
+                    let subnet =
+                        std::net::Ipv4Addr::from_bits(v4.ip.to_bits() & v4.netmask.to_bits());
                     return Some((subnet.to_string(), prefix as u8));
                 }
             }
@@ -448,8 +444,7 @@ fn host_value_allowed(host: &str, names: &BTreeSet<String>) -> bool {
     }
     let name = match host.rsplit_once(':') {
         Some((name, port)) => {
-            if name.contains(':') || !port.bytes().all(|b| b.is_ascii_digit()) || port.is_empty()
-            {
+            if name.contains(':') || !port.bytes().all(|b| b.is_ascii_digit()) || port.is_empty() {
                 return false;
             }
             name
@@ -496,7 +491,10 @@ pub(crate) fn own_hostnames() -> BTreeSet<String> {
 
 /// Run a tiny hostname command, returning its first line or nothing.
 fn host_command(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -576,9 +574,9 @@ mod tests {
         assert!(host_value_allowed("192.168.1.2:8099", &names));
         assert!(host_value_allowed("[fe80::1]:8099", &names));
         assert!(host_value_allowed("localhost:8099", &names));
-        assert!(names.iter().any(|name| host_value_allowed(
-            &format!("{name}:8099"), &names
-        )));
+        assert!(names
+            .iter()
+            .any(|name| host_value_allowed(&format!("{name}:8099"), &names)));
         assert!(!host_value_allowed("example.com:8099", &names));
         assert!(!host_value_allowed("192.168.1.2.evil.example:8099", &names));
         assert!(!host_value_allowed("8.8.8.8:8099", &names));
@@ -651,7 +649,10 @@ Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
             parse_windows_route_print(localized),
             Some("192.168.10.42".parse().unwrap())
         );
-        assert_eq!(parse_windows_route_print("Persistent Routes:\n  None\n"), None);
+        assert_eq!(
+            parse_windows_route_print("Persistent Routes:\n  None\n"),
+            None
+        );
     }
 
     #[test]
@@ -737,14 +738,19 @@ Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(got.as_deref(), Some("default-route"));
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "a fresh cache spawns nothing");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "a fresh cache spawns nothing"
+        );
 
         // After the TTL the stale value is served at once while a refresh
         // runs.
         {
             let mut state = CACHE.entry.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((when, _)) = &mut *state {
-                *when = std::time::Instant::now() - BackgroundCache::<String>::TTL
+                *when = std::time::Instant::now()
+                    - BackgroundCache::<String>::TTL
                     - std::time::Duration::from_secs(1);
             }
         }

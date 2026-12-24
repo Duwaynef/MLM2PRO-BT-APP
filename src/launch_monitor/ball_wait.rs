@@ -120,7 +120,12 @@ mod tests {
     fn the_simulator_mapping_table() {
         use BallState::*;
         let row = |armed, processing, ball| {
-            let wait = BallWait { armed, processing, ball, spot: None };
+            let wait = BallWait {
+                armed,
+                processing,
+                ball,
+                spot: None,
+            };
             simulator_fields(&wait, StatusFields::ReadyAndBall)
         };
         // Not ready: not armed, processing or setting up, disconnected.
@@ -161,8 +166,14 @@ mod tests {
     fn the_ball_spot_is_read_from_the_payload() {
         use crate::launch_monitor::mlm::v3::monitor::ball_spot;
         let spot = |v: serde_json::Value| ball_spot(&v);
-        assert_eq!(spot(serde_json::json!({"ballOfInterest":[0,0]})), Some(None));
-        assert_eq!(spot(serde_json::json!({"ballOfInterest":[300,400]})), Some(Some((300, 400))));
+        assert_eq!(
+            spot(serde_json::json!({"ballOfInterest":[0,0]})),
+            Some(None)
+        );
+        assert_eq!(
+            spot(serde_json::json!({"ballOfInterest":[300,400]})),
+            Some(Some((300, 400)))
+        );
         assert_eq!(spot(serde_json::json!({"evtID":9053})), None);
     }
 
@@ -172,7 +183,12 @@ mod tests {
         for armed in [false, true] {
             for processing in [false, true] {
                 for ball in [Unknown, Missing, Found, Locked] {
-                    let wait = BallWait { armed, processing, ball, spot: None };
+                    let wait = BallWait {
+                        armed,
+                        processing,
+                        ball,
+                        spot: None,
+                    };
                     let (ready, ball_field) = simulator_fields(&wait, StatusFields::ReadyOnly);
                     assert_eq!(ready, armed && !processing);
                     assert_eq!(ball_field, None);

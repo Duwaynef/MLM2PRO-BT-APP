@@ -2,9 +2,9 @@
 //! `ClientIpAddress` polling with generation-guarded background timers.
 
 use crate::launch_monitor::mlm2pro::native_format::{
-    encode_connection_mode, build_join_blob, build_join_blob_v2,
-    native_unscramble_bytes, native_scramble_bytes, parse_ble_alert, parse_client_ip_address,
-    parse_dev_conn, BleAlert, ConnectionType,
+    build_join_blob, build_join_blob_v2, encode_connection_mode, native_scramble_bytes,
+    native_unscramble_bytes, parse_ble_alert, parse_client_ip_address, parse_dev_conn, BleAlert,
+    ConnectionType,
 };
 use crate::launch_monitor::mlm2pro::Mlm2ProContext;
 use btleplug::platform::Peripheral;
@@ -95,8 +95,7 @@ impl NativeWifiManager {
             ) else {
                 drop(state);
                 self.ctx.set_wifi_scanning(false);
-                self.ctx
-                    .show_snackbar("Connect to the MLM2PRO first.", 4);
+                self.ctx.show_snackbar("Connect to the MLM2PRO first.", 4);
                 self.ctx
                     .logger
                     .warn("Native BLE: Cannot scan Wi-Fi — BLE not connected.");
@@ -164,8 +163,7 @@ impl NativeWifiManager {
                 state.session_seed,
             ) else {
                 drop(state);
-                self.ctx
-                    .show_snackbar("Connect to the MLM2PRO first.", 4);
+                self.ctx.show_snackbar("Connect to the MLM2PRO first.", 4);
                 self.ctx
                     .logger
                     .warn("Native BLE: Cannot provision Wi-Fi — BLE not connected.");
@@ -178,8 +176,10 @@ impl NativeWifiManager {
             match build_join_blob_v2(ssid.trim(), &phrase) {
                 Ok(c) => c.to_vec(),
                 Err(e) => {
-                    self.ctx
-                        .show_snackbar("Check the Wi-Fi name and password: one is missing or too long.", 5);
+                    self.ctx.show_snackbar(
+                        "Check the Wi-Fi name and password: one is missing or too long.",
+                        5,
+                    );
                     self.ctx.logger.error(format!("Native BLE: {e}"));
                     return;
                 }
@@ -188,8 +188,10 @@ impl NativeWifiManager {
             match build_join_blob(ssid.trim(), &phrase) {
                 Ok(c) => c.to_vec(),
                 Err(e) => {
-                    self.ctx
-                        .show_snackbar("Check the Wi-Fi name and password: one is missing or too long.", 5);
+                    self.ctx.show_snackbar(
+                        "Check the Wi-Fi name and password: one is missing or too long.",
+                        5,
+                    );
                     self.ctx.logger.error(format!("Native BLE: {e}"));
                     return;
                 }
@@ -340,7 +342,8 @@ impl NativeWifiManager {
                                 .logger
                                 .error("Native BLE: Poll detected EN_CHANGE_WIFI_FAIL");
                             mgr.provisioning_in_flight.store(false, Ordering::SeqCst);
-                            mgr.ctx.set_lm_status("WI-FI FAILED, CHECK NAME AND PASSWORD");
+                            mgr.ctx
+                                .set_lm_status("WI-FI FAILED, CHECK NAME AND PASSWORD");
                             mgr.ctx
                                 .show_snackbar("The MLM2PRO could not join your Wi-Fi. Check the network name and password.", 5);
                             return;

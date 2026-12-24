@@ -3,7 +3,10 @@ use crate::launch_monitor::mlm::mlm2pro::alignment::BallPositionSample;
 use crate::state::{BackendCommand, SharedContext};
 
 fn sample(gs: Option<[(i32, i32); 4]>) -> BallPositionSample {
-    BallPositionSample { gs, ..BallPositionSample::default() }
+    BallPositionSample {
+        gs,
+        ..BallPositionSample::default()
+    }
 }
 
 const INSIDE: [(i32, i32); 4] = [(391, 301), (98, 301), (128, 428), (346, 428)];
@@ -21,8 +24,14 @@ fn wants(waiting: bool) -> Wants {
 
 #[test]
 fn the_pill_follows_the_ball_state() {
-    assert_eq!(pill_for(BallState::Missing), Some(("BALL NOT FOUND", PillTone::Error)));
-    assert_eq!(pill_for(BallState::Found), Some(("OUT OF HITTING AREA", PillTone::Warning)));
+    assert_eq!(
+        pill_for(BallState::Missing),
+        Some(("BALL NOT FOUND", PillTone::Error))
+    );
+    assert_eq!(
+        pill_for(BallState::Found),
+        Some(("OUT OF HITTING AREA", PillTone::Warning))
+    );
     assert_eq!(pill_for(BallState::Locked), Some(("READY", PillTone::Good)));
     assert_eq!(pill_for(BallState::Unknown), None);
 }
@@ -30,11 +39,32 @@ fn the_pill_follows_the_ball_state() {
 #[test]
 fn only_samples_inside_the_picture_are_drawn() {
     assert!(sample_in_picture(&sample(Some(INSIDE))));
-    assert!(!sample_in_picture(&sample(Some([(391, -301), (98, -301), (128, -428), (346, -428)]))));
-    assert!(!sample_in_picture(&sample(Some([(900, 301), (98, 301), (128, 428), (346, 428)]))));
+    assert!(!sample_in_picture(&sample(Some([
+        (391, -301),
+        (98, -301),
+        (128, -428),
+        (346, -428)
+    ]))));
+    assert!(!sample_in_picture(&sample(Some([
+        (900, 301),
+        (98, 301),
+        (128, 428),
+        (346, 428)
+    ]))));
     assert!(!sample_in_picture(&sample(None)));
-    let skipped = overlay_plan(Some(&sample(Some([(0, -5), (1, 1), (2, 2), (3, 3)]))), BallState::Found, Some((10, 10)));
-    assert_eq!(skipped, OverlayPlan { rings: false, fill: false, dot: None });
+    let skipped = overlay_plan(
+        Some(&sample(Some([(0, -5), (1, 1), (2, 2), (3, 3)]))),
+        BallState::Found,
+        Some((10, 10)),
+    );
+    assert_eq!(
+        skipped,
+        OverlayPlan {
+            rings: false,
+            fill: false,
+            dot: None
+        }
+    );
     assert!(!overlay_plan(None, BallState::Found, None).rings);
 }
 
@@ -42,12 +72,36 @@ fn only_samples_inside_the_picture_are_drawn() {
 fn the_fill_and_the_dot_follow_the_ball_state() {
     let s = sample(Some(INSIDE));
     let missing = overlay_plan(Some(&s), BallState::Missing, Some((200, 300)));
-    assert_eq!(missing, OverlayPlan { rings: true, fill: false, dot: None });
+    assert_eq!(
+        missing,
+        OverlayPlan {
+            rings: true,
+            fill: false,
+            dot: None
+        }
+    );
     let found = overlay_plan(Some(&s), BallState::Found, Some((200, 300)));
-    assert_eq!(found, OverlayPlan { rings: true, fill: true, dot: Some((200, 300)) });
+    assert_eq!(
+        found,
+        OverlayPlan {
+            rings: true,
+            fill: true,
+            dot: Some((200, 300))
+        }
+    );
     let locked = overlay_plan(Some(&s), BallState::Locked, Some((200, 300)));
-    assert_eq!(locked, OverlayPlan { rings: true, fill: false, dot: Some((200, 300)) });
-    assert_eq!(overlay_plan(Some(&s), BallState::Found, Some((900, 300))).dot, None);
+    assert_eq!(
+        locked,
+        OverlayPlan {
+            rings: true,
+            fill: false,
+            dot: Some((200, 300))
+        }
+    );
+    assert_eq!(
+        overlay_plan(Some(&s), BallState::Found, Some((900, 300))).dot,
+        None
+    );
 }
 
 #[test]
@@ -72,7 +126,10 @@ fn a_shot_a_disarm_or_a_disconnect_closes_it_even_when_pinned() {
     video.rules.toggle_pin();
     assert!(video.rules.pinned());
     assert!(!video.wants_open(&wants(false), 1.0));
-    assert!(video.wants_open(&wants(true), 2.0), "back while waiting, still pinned");
+    assert!(
+        video.wants_open(&wants(true), 2.0),
+        "back while waiting, still pinned"
+    );
 }
 
 #[test]
@@ -83,7 +140,10 @@ fn it_closes_after_the_delay_and_the_user_close_sticks() {
     ready.ready = true;
     assert!(video.wants_open(&ready, 1.0));
     assert!(video.wants_open(&ready, 2.4));
-    assert!(!video.wants_open(&ready, 2.6), "closed after the 1.5 s delay");
+    assert!(
+        !video.wants_open(&ready, 2.6),
+        "closed after the 1.5 s delay"
+    );
     let mut now = BallVideo::default();
     let mut zero = ready;
     zero.linger = Linger::Secs(0.0);
@@ -125,8 +185,13 @@ fn off_by_default_draws_nothing_and_starts_no_camera() {
         let mut video = BallVideo::for_identity(identity);
         for _ in 0..3 {
             let state = ctx.snapshot();
-            let cx = MonitorUiContext { ctx: &ctx, state: &state };
-            let _ = egui.run(egui::RawInput::default(), |egui_ctx| video.show(egui_ctx, &cx, false));
+            let cx = MonitorUiContext {
+                ctx: &ctx,
+                state: &state,
+            };
+            let _ = egui.run(egui::RawInput::default(), |egui_ctx| {
+                video.show(egui_ctx, &cx, false)
+            });
         }
         assert!(!video.camera_on(), "{identity:?}");
         assert!(video.window.is_none(), "{identity:?}");
@@ -159,8 +224,13 @@ fn on_both_identities_ask_for_camera_over_lan_and_not_over_bluetooth() {
         let mut video = BallVideo::for_identity(identity);
         let frame = |video: &mut BallVideo| {
             let state = ctx.snapshot();
-            let cx = MonitorUiContext { ctx: &ctx, state: &state };
-            let _ = egui.run(egui::RawInput::default(), |egui_ctx| video.show(egui_ctx, &cx, false));
+            let cx = MonitorUiContext {
+                ctx: &ctx,
+                state: &state,
+            };
+            let _ = egui.run(egui::RawInput::default(), |egui_ctx| {
+                video.show(egui_ctx, &cx, false)
+            });
         };
 
         // Bluetooth (not V3 LAN): never opens or asks for the camera.
@@ -169,7 +239,10 @@ fn on_both_identities_ask_for_camera_over_lan_and_not_over_bluetooth() {
             ui.ball_wait = waiting;
         });
         frame(&mut video);
-        assert!(!video.camera_on(), "{identity:?} must not start over Bluetooth");
+        assert!(
+            !video.camera_on(),
+            "{identity:?} must not start over Bluetooth"
+        );
 
         // V3 LAN (Wi-Fi or USB): asks for the camera.
         ctx.update_ui(|ui| {
@@ -182,11 +255,16 @@ fn on_both_identities_ask_for_camera_over_lan_and_not_over_bluetooth() {
         // A shot: the unit is processing.
         ctx.update_ui(|ui| ui.ball_wait.processing = true);
         frame(&mut video);
-        assert!(!video.camera_on(), "{identity:?}: the camera stops on a shot");
+        assert!(
+            !video.camera_on(),
+            "{identity:?}: the camera stops on a shot"
+        );
         let mut starts = Vec::new();
         while let Ok(command) = rx.try_recv() {
             if let BackendCommand::Monitor(MonitorCommand::Extension(ext)) = command {
-                if let Some(Mlm2ProCommand::BallViewCamera { start }) = ext.downcast_ref::<Mlm2ProCommand>() {
+                if let Some(Mlm2ProCommand::BallViewCamera { start }) =
+                    ext.downcast_ref::<Mlm2ProCommand>()
+                {
                     starts.push(*start);
                 }
             }

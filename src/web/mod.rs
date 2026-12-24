@@ -6,12 +6,12 @@
 pub mod actions;
 pub(crate) mod cert;
 pub(crate) mod dto;
-pub(crate) mod specs;
 #[cfg(target_os = "linux")]
 pub mod firewall;
 pub mod net;
 pub mod runtime;
 mod server;
+pub(crate) mod specs;
 pub(crate) mod status_api;
 mod video;
 
@@ -42,7 +42,10 @@ pub(crate) fn set_tls_info(info: Option<TlsInfo>) {
 }
 
 fn tls_info() -> Option<TlsInfo> {
-    tls_info_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    tls_info_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// How long a stopped server's accept loop gets to abort its connection
@@ -54,7 +57,10 @@ fn error_slot() -> &'static Mutex<Option<String>> {
 }
 
 pub fn server_error() -> Option<String> {
-    error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    error_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn set_server_error(error: Option<String>) {

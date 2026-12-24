@@ -182,7 +182,10 @@ fn start_session_arms_only_for_a_simulator_ready_it_remembered() {
     close(&w.ctx, &mut w.state, true);
     assert_eq!(
         w.sent(),
-        ["Monitor(StopAllCameraStreams)", "MonitorDelayed(Arm(Simulator))"],
+        [
+            "Monitor(StopAllCameraStreams)",
+            "MonitorDelayed(Arm(Simulator))"
+        ],
         "the simulator did ask"
     );
     assert!(!w.ctx.take_simulator_ready_dropped(), "taken exactly once");
@@ -429,7 +432,6 @@ fn tilt_resume_stays_off_impact_vision_and_holds_its_camera() {
     w.state.wizard.camera = CAMERA_RS;
     w.state.last_auto_arm = Some(Instant::now());
     assert!(!w.state.wants_tilt_resume(&ui_state, stale), "cooldown");
-
 }
 
 /// The GS view is the one the device refuses while armed (9034): it stops and
@@ -477,5 +479,8 @@ fn only_the_gs_view_stops_while_armed_and_rs_keeps_streaming() {
     // Disarm with the window still open: the GS view comes back.
     ui_state.mlm2pro_mut().native_armed = false;
     pumps::sync_live_pumps(&mut state, &ui_state);
-    assert!(!state.paused_armed[CAMERA_GS as usize], "the GS pause is over");
+    assert!(
+        !state.paused_armed[CAMERA_GS as usize],
+        "the GS pause is over"
+    );
 }

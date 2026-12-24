@@ -1,9 +1,9 @@
 use crate::launch_monitor::{ArmIntent, MonitorAction, MonitorCommand, MonitorUiContext};
 use crate::measurement::{format_shots_csv, ShotRecord};
-use crate::state::{BackendCommand, SimulatorPhase, Tournament, UiState};
-use crate::ui::{sessions, shot_filters, shot_metrics, theme};
 use crate::settings::LastShotLevel;
+use crate::state::{BackendCommand, SimulatorPhase, Tournament, UiState};
 use crate::ui::AppShell;
+use crate::ui::{sessions, shot_filters, shot_metrics, theme};
 use chrono::Local;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -140,10 +140,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         } else {
             // The state never outlives the collapsed view it belongs to.
             ctx.data_mut(|d| {
-                d.insert_temp::<Option<HomeChip>>(
-                    egui::Id::new("home_collapsed_popup"),
-                    None,
-                );
+                d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup"), None);
             });
         }
         ui.add_space(12.0);
@@ -186,10 +183,7 @@ pub(crate) fn render_link_warning(
                     .wrap(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(egui::RichText::new("Dismiss").strong())
-                        .clicked()
-                    {
+                    if ui.button(egui::RichText::new("Dismiss").strong()).clicked() {
                         dismiss = true;
                     }
                 });
@@ -216,44 +210,44 @@ pub fn simulator_card(
     cards_open: bool,
 ) {
     // ── Simulator Software card ─────────────────────────────────────
-        collapsible_card(
-            ui,
-            card_width,
-            cards_open,
-            "simulator",
-            |ui| {
-                card_header_row(ui, "Simulator", HomeChip::Simulator, !cards_open, |ui| {
-                    // The selected handedness and club ride on the theme's
-                    // good green, like every other "set and ready" value.
-                    theme::pill(ui, &state.gspro_handed, theme::good(ui.ctx()));
-                    ui.strong("HAND:");
-                    ui.add_space(8.0);
-                    theme::pill(ui, &state.gspro_club, theme::good(ui.ctx()));
-                    ui.strong("CLUB:");
-                });
-                ui.add_space(6.0);
-                // ONE badge in the status banner's row, directly under the
-                // heading: the Tournament Mode state, turned into the warning
-                // colour with a "!" while the relay's shots cannot be
-                // checked (its hover then says both things). One badge leaves
-                // the status as much room as it can; the round's text
-                // shortens to "Round" on a narrow banner and a status that
-                // still does not fit truncates — one line, hover carries the
-                // rest, the card never grows.
-                let palette = theme::Palette::of(ui.ctx());
-                let narrow = ui.available_width() < NARROW_BANNER_WIDTH;
-                let relay = state.relay_unverified;
-                // The same status font as the other cards' banners at every
-                // width; a long status truncates (its hover carries the rest)
-                // instead of shrinking below them.
-                let size = STATUS_FONT;
-                let sim_bar = crate::status::SimulatorBar::from(state.simulator_link.phase);
-                theme::status_banner_toned(
-                    ui,
-                    sim_bar.phrase(),
-                    sim_bar.tone(),
-                    size,
-                    |ui, banner_bg| {
+    collapsible_card(
+        ui,
+        card_width,
+        cards_open,
+        "simulator",
+        |ui| {
+            card_header_row(ui, "Simulator", HomeChip::Simulator, !cards_open, |ui| {
+                // The selected handedness and club ride on the theme's
+                // good green, like every other "set and ready" value.
+                theme::pill(ui, &state.gspro_handed, theme::good(ui.ctx()));
+                ui.strong("HAND:");
+                ui.add_space(8.0);
+                theme::pill(ui, &state.gspro_club, theme::good(ui.ctx()));
+                ui.strong("CLUB:");
+            });
+            ui.add_space(6.0);
+            // ONE badge in the status banner's row, directly under the
+            // heading: the Tournament Mode state, turned into the warning
+            // colour with a "!" while the relay's shots cannot be
+            // checked (its hover then says both things). One badge leaves
+            // the status as much room as it can; the round's text
+            // shortens to "Round" on a narrow banner and a status that
+            // still does not fit truncates — one line, hover carries the
+            // rest, the card never grows.
+            let palette = theme::Palette::of(ui.ctx());
+            let narrow = ui.available_width() < NARROW_BANNER_WIDTH;
+            let relay = state.relay_unverified;
+            // The same status font as the other cards' banners at every
+            // width; a long status truncates (its hover carries the rest)
+            // instead of shrinking below them.
+            let size = STATUS_FONT;
+            let sim_bar = crate::status::SimulatorBar::from(state.simulator_link.phase);
+            theme::status_banner_toned(
+                ui,
+                sim_bar.phrase(),
+                sim_bar.tone(),
+                size,
+                |ui, banner_bg| {
                     let (base_text, base_hover, fill) = match state.tournament {
                         Tournament::Locked => (
                             if narrow { "Round" } else { "Tournament round" },
@@ -292,27 +286,27 @@ pub fn simulator_card(
                 // the banner and the phone show the fixed phrase.
                 &state.gspro_status,
             );
-            },
-            |ui| {
-                ui.add_space(8.0);
+        },
+        |ui| {
+            ui.add_space(8.0);
 
-                // One control row for the search and the choice, in the
-                // card's fixed two cells: the phase button on the left, the
-                // menu on the right — the same two cells in every phase, so
-                // nothing jumps and no cell is ever added. The menu wears
-                // the buttons' look and shows the live choice; once
-                // connected it shows the connected simulator's name, its
-                // port on the hover, even when the choice is Auto — the
-                // name never needs a column of its own. The phase button
-                // carries the search's state: Connect, Cancel while the
-                // search runs (the chooser window is open while Choosing and
-                // cancels it), Disconnect once connected. While the link is
-                // busy the menu waits and says what to do first; the
-                // Settings page's menu stays available in every phase.
-                let phase = state.simulator_link.phase;
-                let current = state.settings.open_connect.simulator;
-                let choice_enabled = phase == SimulatorPhase::Idle;
-                let waiting_hover = match phase {
+            // One control row for the search and the choice, in the
+            // card's fixed two cells: the phase button on the left, the
+            // menu on the right — the same two cells in every phase, so
+            // nothing jumps and no cell is ever added. The menu wears
+            // the buttons' look and shows the live choice; once
+            // connected it shows the connected simulator's name, its
+            // port on the hover, even when the choice is Auto — the
+            // name never needs a column of its own. The phase button
+            // carries the search's state: Connect, Cancel while the
+            // search runs (the chooser window is open while Choosing and
+            // cancels it), Disconnect once connected. While the link is
+            // busy the menu waits and says what to do first; the
+            // Settings page's menu stays available in every phase.
+            let phase = state.simulator_link.phase;
+            let current = state.settings.open_connect.simulator;
+            let choice_enabled = phase == SimulatorPhase::Idle;
+            let waiting_hover = match phase {
                     SimulatorPhase::Idle => "",
                     SimulatorPhase::Looking => {
                         "Looking for a simulator: wait for it to finish, or cancel it, to change the choice."
@@ -325,179 +319,179 @@ pub fn simulator_card(
                     }
                     SimulatorPhase::Connected => "Disconnect first to change the simulator.",
                 };
-                // The menu's text: the connected simulator's name once the
-                // link is up, the setting's label otherwise; the hover
-                // carries the name and the port once connected, and the
-                // whole label otherwise. The discovered labels already
-                // carry their port, so the button shows the name and the
-                // hover the port — never the port twice.
-                let (menu_label, menu_hover) = if phase == SimulatorPhase::Connected {
-                    let full = state
-                        .simulator
-                        .as_ref()
-                        .map(|t| t.label.as_str())
-                        .filter(|label| !label.is_empty())
-                        .unwrap_or("Simulator")
-                        .to_string();
-                    match state.simulator.as_ref() {
-                        Some(t) => {
-                            let suffix = format!(" (port {})", t.port);
-                            let name =
-                                full.strip_suffix(&suffix).unwrap_or(full.as_str()).to_string();
-                            let hover = if full.ends_with(&suffix) {
-                                full.clone()
-                            } else {
-                                format!("{full}{suffix}")
-                            };
-                            (name, hover)
-                        }
-                        None => (full.clone(), full.clone()),
+            // The menu's text: the connected simulator's name once the
+            // link is up, the setting's label otherwise; the hover
+            // carries the name and the port once connected, and the
+            // whole label otherwise. The discovered labels already
+            // carry their port, so the button shows the name and the
+            // hover the port — never the port twice.
+            let (menu_label, menu_hover) = if phase == SimulatorPhase::Connected {
+                let full = state
+                    .simulator
+                    .as_ref()
+                    .map(|t| t.label.as_str())
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or("Simulator")
+                    .to_string();
+                match state.simulator.as_ref() {
+                    Some(t) => {
+                        let suffix = format!(" (port {})", t.port);
+                        let name = full
+                            .strip_suffix(&suffix)
+                            .unwrap_or(full.as_str())
+                            .to_string();
+                        let hover = if full.ends_with(&suffix) {
+                            full.clone()
+                        } else {
+                            format!("{full}{suffix}")
+                        };
+                        (name, hover)
                     }
-                } else {
-                    (current.label().to_string(), current.label().to_string())
-                };
-                let mut picked = current;
-                #[cfg(test)]
-                let row_top = ui.cursor().min.y;
-                ui.columns(2, |cols| {
-                    match phase {
-                        SimulatorPhase::Idle => {
-                            if full_btn(&mut cols[0], "Connect")
-                                .on_hover_text("Connect to the simulator")
-                                .clicked()
-                            {
-                                app.ctx.send(BackendCommand::ConnectGsPro);
-                            }
-                        }
-                        SimulatorPhase::Looking | SimulatorPhase::Connecting => {
-                            if full_btn(&mut cols[0], "Cancel")
-                                .on_hover_text("Stop looking for a simulator")
-                                .clicked()
-                            {
-                                app.ctx.send(BackendCommand::CancelSimulatorChoice);
-                            }
-                        }
-                        SimulatorPhase::Choosing => {
-                            // The chooser window is open with the list and
-                            // its own buttons (sync_chooser_window); this
-                            // cell cancels the search.
-                            if full_btn(&mut cols[0], "Cancel")
-                                .on_hover_text("Stop looking for a simulator")
-                                .clicked()
-                            {
-                                app.ctx.send(BackendCommand::CancelSimulatorChoice);
-                            }
-                        }
-                        SimulatorPhase::Connected => {
-                            if full_btn(&mut cols[0], "Disconnect")
-                                .on_hover_text("Disconnect from the simulator")
-                                .clicked()
-                            {
-                                app.ctx.send(BackendCommand::DisconnectGsPro);
-                            }
-                        }
-                    }
-                    // The choice, in the second cell: drawn exactly like
-                    // the card's buttons — same height, fill, border,
-                    // radius, text size and colour, hover, pressed and
-                    // disabled looks included — with a small caret at the
-                    // right so it still reads as a menu. The opened list is
-                    // a normal list of choices.
-                    let resp = choice_button(&mut cols[1], &menu_label, choice_enabled);
-                    #[cfg(test)]
-                    HOME_CHOICE.with(|c| {
-                        c.borrow_mut().push((resp.rect, menu_label.clone(), menu_hover.clone()))
-                    });
-                    if resp.clicked() {
-                        cols[1].ctx().memory_mut(|m| {
-                            m.toggle_popup(egui::Id::new("home_sim_choice_list"))
-                        });
-                    }
-                    egui::popup_below_widget(
-                        &cols[1],
-                        egui::Id::new("home_sim_choice_list"),
-                        &resp,
-                        egui::popup::PopupCloseBehavior::CloseOnClick,
-                        |ui| {
-                            for option in crate::settings::Simulator::ALL {
-                                ui.selectable_value(&mut picked, option, option.label());
-                            }
-                        },
-                    );
-                    if choice_enabled {
-                        resp.on_hover_text(&menu_hover);
-                    } else if phase == SimulatorPhase::Connected {
-                        resp.on_disabled_hover_text(format!("{waiting_hover} {menu_hover}"));
-                    } else {
-                        resp.on_disabled_hover_text(waiting_hover);
-                    }
-                });
-                if picked != current {
-                    // The same function the Settings page's menu and the
-                    // phone page's row go through: what the choice being
-                    // left had is remembered, and this one takes its path
-                    // and port — or its defaults the first time.
-                    app.ctx
-                        .update_settings(|s| s.apply_simulator(picked));
+                    None => (full.clone(), full.clone()),
                 }
-                #[cfg(test)]
-                note_card_rows("simulator", row_top, ui.cursor().min.y, 2);
-
-                // The second control row: the test shots and the start.
-                ui.add_space(6.0);
-                #[cfg(test)]
-                let row2_top = ui.cursor().min.y;
-                ui.columns(2, |cols| {
-                    // Test shots: greyed out while Tournament Mode is on or
-                    // while a Pureplay simulator is the one connected —
-                    // Pureplay's written permission keeps them out of the
-                    // app whatever the mode says. The backend refuses them
-                    // too; this is the visible half.
-                    let tournament_on = state.tournament.active();
-                    let pureplay = state.pureplay_simulator_active();
-                    let test_resp = if tournament_on {
-                        disabled_btn(&mut cols[0], "Tournament")
-                            .on_disabled_hover_text(TOURNAMENT_OFF_HINT)
-                    } else if pureplay {
-                        // Pureplay's written permission: the short label
-                        // names the reason, like the tournament one.
-                        disabled_btn(&mut cols[0], "Pureplay")
-                            .on_disabled_hover_text(PUREPLAY_OFF_HINT)
-                    } else {
-                        full_btn(&mut cols[0], "Send Test Shot").on_hover_text(
-                            "Click for random test shot; hold 5s for Advanced Test Shot",
-                        )
-                    };
-                    if !tournament_on && !pureplay {
-                        let primary_down = cols[0].input(|i| i.pointer.primary_down());
-                        if (primary_down || !test_resp.is_pointer_button_down_on())
-                            && app
-                                .test_shot_hold
-                                .update(&test_resp, ADVANCED_TEST_SHOT_HOLD)
+            } else {
+                (current.label().to_string(), current.label().to_string())
+            };
+            let mut picked = current;
+            #[cfg(test)]
+            let row_top = ui.cursor().min.y;
+            ui.columns(2, |cols| {
+                match phase {
+                    SimulatorPhase::Idle => {
+                        if full_btn(&mut cols[0], "Connect")
+                            .on_hover_text("Connect to the simulator")
+                            .clicked()
                         {
-                            app.test_shot_hold_suppress_click = true;
-                            app.show_advanced_test_shot = true;
+                            app.ctx.send(BackendCommand::ConnectGsPro);
                         }
-                        if test_resp.clicked() {
-                            if !std::mem::take(&mut app.test_shot_hold_suppress_click) {
-                                app.ctx.send(BackendCommand::SendTestShot);
-                            }
-                        } else if !test_resp.is_pointer_button_down_on() {
-                            app.test_shot_hold_suppress_click = false;
+                    }
+                    SimulatorPhase::Looking | SimulatorPhase::Connecting => {
+                        if full_btn(&mut cols[0], "Cancel")
+                            .on_hover_text("Stop looking for a simulator")
+                            .clicked()
+                        {
+                            app.ctx.send(BackendCommand::CancelSimulatorChoice);
                         }
-                    } else {
-                        // A disabled button takes no press: forget any hold.
+                    }
+                    SimulatorPhase::Choosing => {
+                        // The chooser window is open with the list and
+                        // its own buttons (sync_chooser_window); this
+                        // cell cancels the search.
+                        if full_btn(&mut cols[0], "Cancel")
+                            .on_hover_text("Stop looking for a simulator")
+                            .clicked()
+                        {
+                            app.ctx.send(BackendCommand::CancelSimulatorChoice);
+                        }
+                    }
+                    SimulatorPhase::Connected => {
+                        if full_btn(&mut cols[0], "Disconnect")
+                            .on_hover_text("Disconnect from the simulator")
+                            .clicked()
+                        {
+                            app.ctx.send(BackendCommand::DisconnectGsPro);
+                        }
+                    }
+                }
+                // The choice, in the second cell: drawn exactly like
+                // the card's buttons — same height, fill, border,
+                // radius, text size and colour, hover, pressed and
+                // disabled looks included — with a small caret at the
+                // right so it still reads as a menu. The opened list is
+                // a normal list of choices.
+                let resp = choice_button(&mut cols[1], &menu_label, choice_enabled);
+                #[cfg(test)]
+                HOME_CHOICE.with(|c| {
+                    c.borrow_mut()
+                        .push((resp.rect, menu_label.clone(), menu_hover.clone()))
+                });
+                if resp.clicked() {
+                    cols[1]
+                        .ctx()
+                        .memory_mut(|m| m.toggle_popup(egui::Id::new("home_sim_choice_list")));
+                }
+                egui::popup_below_widget(
+                    &cols[1],
+                    egui::Id::new("home_sim_choice_list"),
+                    &resp,
+                    egui::popup::PopupCloseBehavior::CloseOnClick,
+                    |ui| {
+                        for option in crate::settings::Simulator::ALL {
+                            ui.selectable_value(&mut picked, option, option.label());
+                        }
+                    },
+                );
+                if choice_enabled {
+                    resp.on_hover_text(&menu_hover);
+                } else if phase == SimulatorPhase::Connected {
+                    resp.on_disabled_hover_text(format!("{waiting_hover} {menu_hover}"));
+                } else {
+                    resp.on_disabled_hover_text(waiting_hover);
+                }
+            });
+            if picked != current {
+                // The same function the Settings page's menu and the
+                // phone page's row go through: what the choice being
+                // left had is remembered, and this one takes its path
+                // and port — or its defaults the first time.
+                app.ctx.update_settings(|s| s.apply_simulator(picked));
+            }
+            #[cfg(test)]
+            note_card_rows("simulator", row_top, ui.cursor().min.y, 2);
+
+            // The second control row: the test shots and the start.
+            ui.add_space(6.0);
+            #[cfg(test)]
+            let row2_top = ui.cursor().min.y;
+            ui.columns(2, |cols| {
+                // Test shots: greyed out while Tournament Mode is on or
+                // while a Pureplay simulator is the one connected —
+                // Pureplay's written permission keeps them out of the
+                // app whatever the mode says. The backend refuses them
+                // too; this is the visible half.
+                let tournament_on = state.tournament.active();
+                let pureplay = state.pureplay_simulator_active();
+                let test_resp = if tournament_on {
+                    disabled_btn(&mut cols[0], "Tournament")
+                        .on_disabled_hover_text(TOURNAMENT_OFF_HINT)
+                } else if pureplay {
+                    // Pureplay's written permission: the short label
+                    // names the reason, like the tournament one.
+                    disabled_btn(&mut cols[0], "Pureplay").on_disabled_hover_text(PUREPLAY_OFF_HINT)
+                } else {
+                    full_btn(&mut cols[0], "Send Test Shot")
+                        .on_hover_text("Click for random test shot; hold 5s for Advanced Test Shot")
+                };
+                if !tournament_on && !pureplay {
+                    let primary_down = cols[0].input(|i| i.pointer.primary_down());
+                    if (primary_down || !test_resp.is_pointer_button_down_on())
+                        && app
+                            .test_shot_hold
+                            .update(&test_resp, ADVANCED_TEST_SHOT_HOLD)
+                    {
+                        app.test_shot_hold_suppress_click = true;
+                        app.show_advanced_test_shot = true;
+                    }
+                    if test_resp.clicked() {
+                        if !std::mem::take(&mut app.test_shot_hold_suppress_click) {
+                            app.ctx.send(BackendCommand::SendTestShot);
+                        }
+                    } else if !test_resp.is_pointer_button_down_on() {
                         app.test_shot_hold_suppress_click = false;
                     }
+                } else {
+                    // A disabled button takes no press: forget any hold.
+                    app.test_shot_hold_suppress_click = false;
+                }
 
-                    if full_btn(&mut cols[1], "Start Simulator").clicked() {
-                        app.ctx.send(BackendCommand::StartGsPro);
-                    }
-                });
-                #[cfg(test)]
-                note_card_rows("simulator", row2_top, ui.cursor().min.y, 2);
-            },
-        );
+                if full_btn(&mut cols[1], "Start Simulator").clicked() {
+                    app.ctx.send(BackendCommand::StartGsPro);
+                }
+            });
+            #[cfg(test)]
+            note_card_rows("simulator", row2_top, ui.cursor().min.y, 2);
+        },
+    );
 }
 
 /// The launch monitor card: header pills, status banner and the monitor's
@@ -511,19 +505,19 @@ pub fn monitor_card(
     cards_open: bool,
 ) {
     // ── Launch monitor card ────────────────────────────────────────────
-        let mut clicked = None;
-        collapsible_card(
-            ui,
-            card_width,
-            cards_open,
-            "monitor",
-            |ui| {
-                card_header_row(
-                    ui,
-                    app.monitor.short_name,
-                    HomeChip::Monitor,
-                    !cards_open,
-                    |ui| {
+    let mut clicked = None;
+    collapsible_card(
+        ui,
+        card_width,
+        cards_open,
+        "monitor",
+        |ui| {
+            card_header_row(
+                ui,
+                app.monitor.short_name,
+                HomeChip::Monitor,
+                !cards_open,
+                |ui| {
                     let rssi_text = if state.lm_rssi.is_empty() {
                         "Signal --".to_string()
                     } else {
@@ -552,82 +546,83 @@ pub fn monitor_card(
                         state,
                     };
                     app.monitor_panel.home_pills(ui, &cx);
-                });
-                ui.add_space(6.0);
-                let mstatus = app.ctx.monitor_status();
-                let mon_bar = crate::status::MonitorBar::from(
-                    state
-                        .monitor_link
-                        .or_else(|| mstatus.as_ref().map(|s| s.link)),
-                    mstatus.as_ref().map(|s| s.armed).unwrap_or(false),
-                    state.arm_unconfirmed,
-                );
-                theme::status_banner_toned(
-                    ui,
-                    mon_bar.phrase(),
-                    mon_bar.tone(),
-                    16.0,
-                    |_ui, _bg| {},
-                    &state.lm_status,
-                );
-            },
-            |ui| {
-                ui.add_space(8.0);
+                },
+            );
+            ui.add_space(6.0);
+            let mstatus = app.ctx.monitor_status();
+            let mon_bar = crate::status::MonitorBar::from(
+                state
+                    .monitor_link
+                    .or_else(|| mstatus.as_ref().map(|s| s.link)),
+                mstatus.as_ref().map(|s| s.armed).unwrap_or(false),
+                state.arm_unconfirmed,
+            );
+            theme::status_banner_toned(
+                ui,
+                mon_bar.phrase(),
+                mon_bar.tone(),
+                16.0,
+                |_ui, _bg| {},
+                &state.lm_status,
+            );
+        },
+        |ui| {
+            ui.add_space(8.0);
 
-                let generic = |label, hover, command| MonitorAction {
-                    label,
-                    hover,
-                    command,
-                };
-                let before = [
-                    generic("Connect", "", || MonitorCommand::Connect),
-                    generic("Disconnect", "", || MonitorCommand::Disconnect),
-                    generic("ARM", "", || MonitorCommand::Arm(ArmIntent::User)),
-                    generic("DISARM", "", || MonitorCommand::Disarm),
-                ];
-                let after = [generic(
-                    "Refresh",
-                    "Use this if the light is green but your shots do not show up",
-                    || MonitorCommand::Resubscribe,
-                )];
-                let actions: Vec<&MonitorAction> = before
-                    .iter()
-                    .chain(app.monitor_panel.home_actions())
-                    .chain(&after)
-                    .collect();
-                for (row, actions) in actions.chunks(3).enumerate() {
-                    if row > 0 {
-                        ui.add_space(6.0);
-                    }
-                    #[cfg(test)]
-                    let row_top = ui.cursor().min.y;
-                    ui.columns(3, |cols| {
-                        for (col, action) in cols.iter_mut().zip(actions) {
-                            let mut button = full_btn(col, action.label);
-                            if !action.hover.is_empty() {
-                                button = button.on_hover_text(action.hover);
-                            }
-                            if button.clicked() {
-                                clicked = Some((action.command)());
-                            }
-                        }
-                    });
-                    #[cfg(test)]
-                    note_card_rows("monitor", row_top, ui.cursor().min.y, 3);
-                }
-            },
-        );
-        if let Some(command) = clicked {
-            let cx = MonitorUiContext {
-                ctx: &app.ctx,
-                state,
+            let generic = |label, hover, command| MonitorAction {
+                label,
+                hover,
+                command,
             };
-            let held_back = matches!(command, MonitorCommand::Connect)
-                && app.monitor_panel.intercept_connect(ctx, &cx);
-            if !held_back {
-                app.ctx.send(command);
+            let before = [
+                generic("Connect", "", || MonitorCommand::Connect),
+                generic("Disconnect", "", || MonitorCommand::Disconnect),
+                generic("ARM", "", || MonitorCommand::Arm(ArmIntent::User)),
+                generic("DISARM", "", || MonitorCommand::Disarm),
+            ];
+            let after = [generic(
+                "Refresh",
+                "Use this if the light is green but your shots do not show up",
+                || MonitorCommand::Resubscribe,
+            )];
+            let actions: Vec<&MonitorAction> = before
+                .iter()
+                .chain(app.monitor_panel.home_actions())
+                .chain(&after)
+                .collect();
+            for (row, actions) in actions.chunks(3).enumerate() {
+                if row > 0 {
+                    ui.add_space(6.0);
+                }
+                #[cfg(test)]
+                let row_top = ui.cursor().min.y;
+                ui.columns(3, |cols| {
+                    for (col, action) in cols.iter_mut().zip(actions) {
+                        let mut button = full_btn(col, action.label);
+                        if !action.hover.is_empty() {
+                            button = button.on_hover_text(action.hover);
+                        }
+                        if button.clicked() {
+                            clicked = Some((action.command)());
+                        }
+                    }
+                });
+                #[cfg(test)]
+                note_card_rows("monitor", row_top, ui.cursor().min.y, 3);
             }
+        },
+    );
+    if let Some(command) = clicked {
+        let cx = MonitorUiContext {
+            ctx: &app.ctx,
+            state,
+        };
+        let held_back = matches!(command, MonitorCommand::Connect)
+            && app.monitor_panel.intercept_connect(ctx, &cx);
+        if !held_back {
+            app.ctx.send(command);
         }
+    }
 }
 
 /// The Putting card: header, status banner and the putting buttons. The top
@@ -640,93 +635,89 @@ pub fn putting_card(
     cards_open: bool,
 ) {
     // ── Putting card ────────────────────────────────────────────────
-        collapsible_card(
-            ui,
-            card_width,
-            cards_open,
-            "putting",
-            |ui| {
-                card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
-                    let (label, color) = if state.putting_enabled {
-                        ("Enabled", theme::good(ui.ctx()))
-                    } else {
-                        ("Disabled", theme::MUTED)
-                    };
-                    theme::pill(ui, label, color);
-                });
-                ui.add_space(6.0);
-                theme::status_banner_toned(
-                    ui,
-                    state.putting_bar.phrase(),
-                    state.putting_bar.tone(),
-                    16.0,
-                    |_ui, _bg| {},
-                    "",
-                );
-            },
-            |ui| {
-                ui.add_space(8.0);
+    collapsible_card(
+        ui,
+        card_width,
+        cards_open,
+        "putting",
+        |ui| {
+            card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
+                let (label, color) = if state.putting_enabled {
+                    ("Enabled", theme::good(ui.ctx()))
+                } else {
+                    ("Disabled", theme::MUTED)
+                };
+                theme::pill(ui, label, color);
+            });
+            ui.add_space(6.0);
+            theme::status_banner_toned(
+                ui,
+                state.putting_bar.phrase(),
+                state.putting_bar.tone(),
+                16.0,
+                |_ui, _bg| {},
+                "",
+            );
+        },
+        |ui| {
+            ui.add_space(8.0);
 
-                #[cfg(test)]
-                let row_top = ui.cursor().min.y;
-                ui.columns(2, |cols| {
-                    if state.settings.putting.use_native_putting {
-                        // Built-in putting needs no Connect/Disconnect; keep
-                        // the row height so the fixed 2x2 grid stays aligned.
-                        cols[0].add_space(36.0);
-                    } else {
-                        if full_btn(&mut cols[0], "Connect").clicked() {
-                            app.ctx.send(BackendCommand::PuttingEnable);
-                        }
-                        if full_btn(&mut cols[1], "Disconnect").clicked() {
-                            app.ctx.send(BackendCommand::PuttingDisable);
-                        }
+            #[cfg(test)]
+            let row_top = ui.cursor().min.y;
+            ui.columns(2, |cols| {
+                if state.settings.putting.use_native_putting {
+                    // Built-in putting needs no Connect/Disconnect; keep
+                    // the row height so the fixed 2x2 grid stays aligned.
+                    cols[0].add_space(36.0);
+                } else {
+                    if full_btn(&mut cols[0], "Connect").clicked() {
+                        app.ctx.send(BackendCommand::PuttingEnable);
                     }
-                });
-                #[cfg(test)]
-                note_card_rows("putting", row_top, ui.cursor().min.y, 2);
-                ui.add_space(6.0);
+                    if full_btn(&mut cols[1], "Disconnect").clicked() {
+                        app.ctx.send(BackendCommand::PuttingDisable);
+                    }
+                }
+            });
+            #[cfg(test)]
+            note_card_rows("putting", row_top, ui.cursor().min.y, 2);
+            ui.add_space(6.0);
 
+            #[cfg(test)]
+            let row2_top = ui.cursor().min.y;
+            ui.columns(2, |cols| {
+                // A plain button of the buttons' look, like its
+                // neighbours: the state lives in its text ("Auto Close:
+                // On" / "Off"), the cell and the footprint stay the
+                // same in both states. The second cell stays empty:
+                // Advanced Test Shot has no button of its own any more
+                // — it opens by holding the test shot button for five
+                // seconds — and an empty cell stays empty.
+                let auto_close = state.settings.putting.only_launch_when_putting;
+                let label = if auto_close {
+                    "Auto Close: On"
+                } else {
+                    "Auto Close: Off"
+                };
+                let resp = full_btn(&mut cols[0], label);
                 #[cfg(test)]
-                let row2_top = ui.cursor().min.y;
-                ui.columns(2, |cols| {
-                    // A plain button of the buttons' look, like its
-                    // neighbours: the state lives in its text ("Auto Close:
-                    // On" / "Off"), the cell and the footprint stay the
-                    // same in both states. The second cell stays empty:
-                    // Advanced Test Shot has no button of its own any more
-                    // — it opens by holding the test shot button for five
-                    // seconds — and an empty cell stays empty.
-                    let auto_close = state.settings.putting.only_launch_when_putting;
-                    let label = if auto_close {
-                        "Auto Close: On"
-                    } else {
-                        "Auto Close: Off"
-                    };
-                    let resp = full_btn(&mut cols[0], label);
-                    #[cfg(test)]
-                    HOME_AUTO_BTN.with(|d| d.borrow_mut().push((resp.rect, auto_close)));
-                    if resp
-                        .on_hover_text(
-                            "When on, putting opens with the camera as soon as the simulator \
+                HOME_AUTO_BTN.with(|d| d.borrow_mut().push((resp.rect, auto_close)));
+                if resp
+                    .on_hover_text(
+                        "When on, putting opens with the camera as soon as the simulator \
                              selects the putter, and closes for every other club",
-                        )
-                        .clicked()
-                    {
-                        app.ctx.send(BackendCommand::PuttingToggleAutoClose);
-                    }
-                });
-                #[cfg(test)]
-                note_card_rows("putting", row2_top, ui.cursor().min.y, 2);
-            },
-        );
+                    )
+                    .clicked()
+                {
+                    app.ctx.send(BackendCommand::PuttingToggleAutoClose);
+                }
+            });
+            #[cfg(test)]
+            note_card_rows("putting", row2_top, ui.cursor().min.y, 2);
+        },
+    );
 }
 
-fn render_hero_metrics(
-    app: &mut AppShell,
-    ui: &mut egui::Ui,
-    state: &UiState,
-) {
+fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // Not the one of an earlier session that is merely being looked at.
     let latest_shot = state
         .shots
@@ -875,7 +866,10 @@ pub(crate) fn tile_sizing(state: &UiState) -> crate::ui::replay_stats::Sizing {
 /// With auto-hide on and a shot in hand, the values the shot lacks are left
 /// out at draw time — their boxes stay ticked, so they come back with the
 /// data; with no shot at all the dashes stay, as they always did.
-fn panel_cards(state: &UiState, latest_shot: Option<&ShotRecord>) -> Vec<crate::ui::replay_stats::StatCard> {
+fn panel_cards(
+    state: &UiState,
+    latest_shot: Option<&ShotRecord>,
+) -> Vec<crate::ui::replay_stats::StatCard> {
     let tiles: Vec<shot_metrics::ShotMetric> =
         latest_shot.map(shot_metrics::tiles).unwrap_or_default();
     let hide = state.settings.home_panels.auto_hide_empty && latest_shot.is_some();
@@ -922,10 +916,7 @@ fn hidden_panel_values(
 /// The picked values the Shot Data table's draw leaves out because no shown
 /// shot carries them — the same footnote's list for the table's popup. With
 /// no rows shown there is nothing to judge, so none hide.
-fn hidden_table_values(
-    state: &UiState,
-    shown: &[usize],
-) -> Vec<crate::ui::shot_metrics::MetricId> {
+fn hidden_table_values(state: &UiState, shown: &[usize]) -> Vec<crate::ui::shot_metrics::MetricId> {
     if shown.is_empty() || !state.settings.home_panels.auto_hide_empty {
         return Vec::new();
     }
@@ -961,8 +952,7 @@ fn collapsed_row_height(
     let sizing = tile_sizing(state);
     let slim = level.slim();
     let width = ui.available_width();
-    let (_, row_h) =
-        crate::ui::replay_stats::pack(ui, &cards, slim, width, true, sizing);
+    let (_, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, width, true, sizing);
     row_h.max(ui.spacing().interact_size.y)
 }
 
@@ -1047,7 +1037,10 @@ fn render_collapsed_bar(
         let btn = ui.button(format!("+{hidden}"));
         #[cfg(test)]
         crate::ui::home::record_collapse_row_end(btn.rect.max.x);
-        if btn.on_hover_text("More values — click to expand the panel").clicked() {
+        if btn
+            .on_hover_text("More values — click to expand the panel")
+            .clicked()
+        {
             set_last_shot_level(ctx, LastShotLevel::Expanded);
         }
     } else {
@@ -1101,11 +1094,7 @@ fn set_last_shot_level(ctx: &crate::state::SharedContext, level: LastShotLevel) 
 /// the shot table below keeps its rows. A size that cannot show two full
 /// rows in the band's room steps the drawn metrics down the ladder until two
 /// do; the floor's rows scroll as they always did.
-fn render_expanded_rows(
-    ui: &mut egui::Ui,
-    state: &UiState,
-    latest_shot: Option<&ShotRecord>,
-) {
+fn render_expanded_rows(ui: &mut egui::Ui, state: &UiState, latest_shot: Option<&ShotRecord>) {
     let cards = panel_cards(state, latest_shot);
     if cards.is_empty() {
         if latest_shot.is_some() {
@@ -1361,7 +1350,10 @@ fn filter_controls(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown
             }
             for club in &clubs {
                 let selected = *club == app.shot_filters.club;
-                if ui.selectable_label(selected, club_menu_label(club)).clicked() {
+                if ui
+                    .selectable_label(selected, club_menu_label(club))
+                    .clicked()
+                {
                     pick = Some(club.clone());
                 }
             }
@@ -1435,9 +1427,13 @@ fn filter_row_fits_inline(
     let text_w = |text: &str, size: f32| -> f32 {
         let text = text.to_owned();
         ui.fonts(|f| {
-            f.layout_no_wrap(text, egui::FontId::proportional(size), theme::measure_text())
-                .size()
-                .x
+            f.layout_no_wrap(
+                text,
+                egui::FontId::proportional(size),
+                theme::measure_text(),
+            )
+            .size()
+            .x
         })
     };
     // A button's chrome: exactly what egui adds around its text.
@@ -1541,55 +1537,52 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             menu_rect = egui::Frame::popup(&ui.ctx().style())
                 .show(ui, |ui| {
                     ui.set_width(SHOT_MENU_W);
-                    ui.with_layout(
-                        egui::Layout::top_down_justified(egui::Align::LEFT),
-                        |ui| {
-                            if state.settings.video.group_shots_by_session
-                                && ui
-                                    .button("Sessions")
-                                    .on_hover_text(
-                                        "All saved sessions with their shots, size and longest hits",
-                                    )
-                                    .clicked()
-                            {
-                                app.open_sessions(ui.ctx());
-                                close = true;
-                            }
-                            if ui
-                                .add_enabled(listed > 0, egui::Button::new("Clear All"))
-                                .on_hover_text("Empty this list, or delete its shots")
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        if state.settings.video.group_shots_by_session
+                            && ui
+                                .button("Sessions")
+                                .on_hover_text(
+                                    "All saved sessions with their shots, size and longest hits",
+                                )
                                 .clicked()
-                            {
-                                app.confirm_clear_shots = match app.confirm_clear_shots.take() {
-                                    Some(_) => None,
-                                    None => Some(state.shot_store.clone()),
-                                };
-                                close = true;
-                            }
-                            ui.separator();
-                            if ui
-                                .button("Export all (CSV)")
-                                .on_hover_text(format!(
-                                    "Every shot in the list ({})",
-                                    sessions::count(listed, "shot")
-                                ))
-                                .clicked()
-                            {
-                                export = Some(false);
-                            }
-                            if ui
-                                .add_enabled(filtering, egui::Button::new("Export filtered (CSV)"))
-                                .on_hover_text(format!(
-                                    "The shots the filters leave ({})",
-                                    sessions::count(filtered_count, "shot")
-                                ))
-                                .on_disabled_hover_text("Turn a filter on to export only its shots")
-                                .clicked()
-                            {
-                                export = Some(true);
-                            }
-                        },
-                    );
+                        {
+                            app.open_sessions(ui.ctx());
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(listed > 0, egui::Button::new("Clear All"))
+                            .on_hover_text("Empty this list, or delete its shots")
+                            .clicked()
+                        {
+                            app.confirm_clear_shots = match app.confirm_clear_shots.take() {
+                                Some(_) => None,
+                                None => Some(state.shot_store.clone()),
+                            };
+                            close = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Export all (CSV)")
+                            .on_hover_text(format!(
+                                "Every shot in the list ({})",
+                                sessions::count(listed, "shot")
+                            ))
+                            .clicked()
+                        {
+                            export = Some(false);
+                        }
+                        if ui
+                            .add_enabled(filtering, egui::Button::new("Export filtered (CSV)"))
+                            .on_hover_text(format!(
+                                "The shots the filters leave ({})",
+                                sessions::count(filtered_count, "shot")
+                            ))
+                            .on_disabled_hover_text("Turn a filter on to export only its shots")
+                            .clicked()
+                        {
+                            export = Some(true);
+                        }
+                    });
                 })
                 .response
                 .rect;
@@ -1603,10 +1596,7 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // press frame would swallow every option click. A scroll closes it too:
     // the page behind moves, and the anchor is no longer under the button.
     let outside = ui.ctx().input(|i| {
-        let pos = i
-            .pointer
-            .interact_pos()
-            .unwrap_or(egui::pos2(-99.0, -99.0));
+        let pos = i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0));
         i.key_pressed(egui::Key::Escape)
             || i.events
                 .iter()
@@ -1906,8 +1896,6 @@ fn share_out(room: f32, shares: &[f32], smallest: &[f32]) -> Vec<f32> {
     }
 }
 
-
-
 /// Which status card's popup the toolbar's chip has open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HomeChip {
@@ -1942,11 +1930,7 @@ pub fn kofi_saving(ui: &egui::Ui) -> f32 {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let w = ui
         .painter()
-        .layout_no_wrap(
-            "Buy me a coffee".to_owned(),
-            font,
-            theme::measure_text(),
-        )
+        .layout_no_wrap("Buy me a coffee".to_owned(), font, theme::measure_text())
         .size()
         .x;
     (w + 24.0 - 28.0).max(60.0)
@@ -1987,14 +1971,7 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
     });
     let right = (right_full - if kofi_on { kofi_saving(ui) } else { 0.0 }).max(60.0);
     let available = (room - right - 24.0).max(0.0);
-    status_chips(
-        app,
-        ctx,
-        ui,
-        state,
-        ChipPlacement::TopBar,
-        Some(available),
-    );
+    status_chips(app, ctx, ui, state, ChipPlacement::TopBar, Some(available));
 }
 
 /// Shared LM / SIM / Putting status chips used by every layout's main bar.
@@ -2158,11 +2135,9 @@ pub fn status_chips(
             let top_y = rect.min.y + 6.0 + text_h * 0.5;
             ui.painter()
                 .circle_filled(egui::pos2(rect.min.x + 11.0, top_y), 4.0, tones[i]);
-            let name_g = ui.painter().layout_no_wrap(
-                names[i].to_owned(),
-                name_font.clone(),
-                palette.strong,
-            );
+            let name_g =
+                ui.painter()
+                    .layout_no_wrap(names[i].to_owned(), name_font.clone(), palette.strong);
             ui.painter().galley(
                 egui::pos2(rect.min.x + 20.0, top_y - name_g.size().y / 2.0),
                 name_g.clone(),
@@ -2170,10 +2145,8 @@ pub fn status_chips(
             );
             if i == 0 && !badge.is_empty() {
                 let bx = rect.min.x + 20.0 + name_g.size().x + 4.0;
-                let br = egui::Rect::from_min_size(
-                    egui::pos2(bx, top_y - 7.0),
-                    egui::vec2(12.0, 14.0),
-                );
+                let br =
+                    egui::Rect::from_min_size(egui::pos2(bx, top_y - 7.0), egui::vec2(12.0, 14.0));
                 let bfill = if badge == "T" {
                     palette.accent
                 } else {
@@ -2289,8 +2262,7 @@ pub fn status_chips(
                 w.clamp(22.0, 260.0)
             };
             let resp = ui.add(
-                theme::toolbar_button("", None)
-                    .min_size(egui::vec2(chip_w, theme::TOOLBAR_HEIGHT)),
+                theme::toolbar_button("", None).min_size(egui::vec2(chip_w, theme::TOOLBAR_HEIGHT)),
             );
             let rect = resp.rect;
             rects[i] = rect;
@@ -2444,42 +2416,33 @@ fn card_popup(
         }
     };
     let mut closed = false;
-    let resp = area
-        .order(egui::Order::Tooltip)
-        .show(ctx, |ui| {
-            egui::Frame::popup(&ctx.style()).show(ui, |ui| {
-                ui.set_width(width);
-                // The X sits top right, above the card's own header — in a
-                // fresh child rect of its own: a right-to-left row drawn
-                // directly in the Area's content ui feeds the inherited
-                // rect back into the layout and grows it a row's worth
-                // every repaint, while the same row inside an explicitly
-                // allocated child is stable.
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 24.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .small_button("×")
-                                    .on_hover_text("Close")
-                                    .clicked()
-                                {
-                                    closed = true;
-                                }
-                            },
-                        );
-                    },
-                );
-                match which {
-                    HomeChip::Simulator => simulator_card(app, ui, state, width, true),
-                    HomeChip::Monitor => monitor_card(app, ctx, ui, state, width, true),
-                    HomeChip::Putting => putting_card(app, ui, state, width, true),
-                };
-            });
+    let resp = area.order(egui::Order::Tooltip).show(ctx, |ui| {
+        egui::Frame::popup(&ctx.style()).show(ui, |ui| {
+            ui.set_width(width);
+            // The X sits top right, above the card's own header — in a
+            // fresh child rect of its own: a right-to-left row drawn
+            // directly in the Area's content ui feeds the inherited
+            // rect back into the layout and grows it a row's worth
+            // every repaint, while the same row inside an explicitly
+            // allocated child is stable.
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 24.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close").clicked() {
+                            closed = true;
+                        }
+                    });
+                },
+            );
+            match which {
+                HomeChip::Simulator => simulator_card(app, ui, state, width, true),
+                HomeChip::Monitor => monitor_card(app, ctx, ui, state, width, true),
+                HomeChip::Putting => putting_card(app, ui, state, width, true),
+            };
         });
+    });
     if closed {
         ctx.data_mut(|d| {
             d.insert_temp::<Option<HomeChip>>(open_key, None);
@@ -2575,7 +2538,11 @@ fn toggle_home_customize(ctx: &egui::Context, which: HomeCard) {
     ctx.data_mut(|d| {
         d.insert_temp(
             egui::Id::new("home_customize_open"),
-            if open == Some(which) { None } else { Some(which) },
+            if open == Some(which) {
+                None
+            } else {
+                Some(which)
+            },
         )
     });
 }
@@ -2616,7 +2583,11 @@ const POPUP_W: f32 = POPUP_LEFT_W + 340.0 + 40.0;
 /// Where the Last Shot panel's Customize popup opens: under the whole panel
 /// (never over its tiles), starting at the Customize button and kept inside
 /// the screen's width.
-pub(crate) fn customize_anchor(screen: egui::Rect, panel: egui::Rect, button: egui::Rect) -> egui::Pos2 {
+pub(crate) fn customize_anchor(
+    screen: egui::Rect,
+    panel: egui::Rect,
+    button: egui::Rect,
+) -> egui::Pos2 {
     let x = button
         .min
         .x
@@ -2681,145 +2652,147 @@ fn home_customize_popup(
             }
         });
     // `placed_id` holds "the user moved it".
-    let moved = egui_ctx.data(|d| d.get_temp::<bool>(placed_id)).unwrap_or(false);
+    let moved = egui_ctx
+        .data(|d| d.get_temp::<bool>(placed_id))
+        .unwrap_or(false);
     if let (false, Some(pos)) = (moved, anchor) {
         window = window.current_pos(pos);
     }
     let controls = |ui: &mut egui::Ui| {
-    // Density on top, behind its own label.
-    ui.horizontal(|ui| {
-        ui.strong("Size:");
-        let mut density = snapshot(cx, state, which).density;
-        let _ = egui::ComboBox::from_id_salt(("home_density", which))
-            .selected_text(density.label())
-            .show_ui(ui, |ui| {
-            // Roomier option cells: padding inside each and space
-            // between them.
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for option in crate::settings::HomeDensity::ALL {
-                if ui
-                    .selectable_value(&mut density, option, option.label())
-                    .on_hover_text("How much room a row takes")
-                    .changed()
-                {
-                    let mut updated = snapshot(cx, state, which);
-                    updated.density = option;
-                    commit_home_panel(cx, which, &updated);
-                }
-            }
-            });
-    });
-    ui.add_space(6.0);
-    // The shot label toggles, on the same setting in both popups:
-    // they hide the shot number and the result in the Last Shot
-    // panel's header, the Last Shot window's header and the Shot
-    // Data table's columns — both on by default.
-    let mut show_shot = state.settings.home_panels.show_shot;
-    if ui
-        .checkbox(&mut show_shot, "Show number")
-        .on_hover_text(
-            "The shot's number — in the Last Shot panel's header, the \
-             Last Shot window and the Shot Data table",
-        )
-        .changed()
-    {
-        let value = show_shot;
-        cx.update_settings(move |s| s.home_panels.show_shot = value);
-    }
-    let mut show_result = state.settings.home_panels.show_result;
-    if ui
-        .checkbox(&mut show_result, "Show result")
-        .on_hover_text(
-            "The shot's result — in the Last Shot panel's header, the \
-             Last Shot window and the Shot Data table",
-        )
-        .changed()
-    {
-        let value = show_result;
-        cx.update_settings(move |s| s.home_panels.show_result = value);
-    }
-    };
-    let list = |ui: &mut egui::Ui| {
-    ui.add_space(6.0);
-    ui.weak("Values — Drag a row or use the arrows to reorder");
-    let mut values = snapshot(cx, state, which).values;
-    let mut bold = snapshot(cx, state, which).bold;
-    let mut reorder = egui_ctx
-        .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
-        .flatten();
-    egui::ScrollArea::vertical()
-        .id_salt(("home_customize_list", which))
-        .max_height(list_h)
-        .show(ui, |ui| {
-            // The draw-time hide's footnote: a value the draw leaves out
-            // for lack of data says so next to its row, while it is on.
-            let hidden = state.settings.home_panels.auto_hide_empty;
-            let note = |id: &crate::ui::shot_metrics::MetricId| -> Option<&'static str> {
-                (hidden && hidden_ids.contains(id)).then_some("(no data — hidden)")
-            };
-            if which == HomeCard::Table {
-                // The table's columns each get a Bold box.
-                crate::ui::metric_picker::pick_rows_bold(
-                    ui,
-                    &mut values,
-                    &mut bold,
-                    &mut reorder,
-                    &note,
-                );
-            } else {
-                crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder, &note);
-            }
+        // Density on top, behind its own label.
+        ui.horizontal(|ui| {
+            ui.strong("Size:");
+            let mut density = snapshot(cx, state, which).density;
+            let _ = egui::ComboBox::from_id_salt(("home_density", which))
+                .selected_text(density.label())
+                .show_ui(ui, |ui| {
+                    // Roomier option cells: padding inside each and space
+                    // between them.
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for option in crate::settings::HomeDensity::ALL {
+                        if ui
+                            .selectable_value(&mut density, option, option.label())
+                            .on_hover_text("How much room a row takes")
+                            .changed()
+                        {
+                            let mut updated = snapshot(cx, state, which);
+                            updated.density = option;
+                            commit_home_panel(cx, which, &updated);
+                        }
+                    }
+                });
         });
-    egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
-    let live = snapshot(cx, state, which);
-    if values != live.values || bold != live.bold {
-        let mut updated = live;
-        updated.values = values;
-        updated.bold = bold;
-        commit_home_panel(cx, which, &updated);
-    }
-    };
-    let buttons = |ui: &mut egui::Ui| {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui.button("Reset to default").clicked() {
-            home_reset(which, cx, state, egui_ctx);
-        }
-        let undone = egui_ctx.data(|d| {
-            d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
-                "home_undo",
-                which,
-            )))
-        });
-        // A real button: `ui.weak` is a label with hover sense, so
-        // its `clicked()` never fired and a Reset could not be undone.
-        if undone.is_some() && ui.button("Undo").clicked() {
-            home_undo(which, cx, egui_ctx);
-        }
-        // One setting for both popups, like Show number and Show result:
-        // the draw leaves out what has no data, while the boxes above stay
-        // ticked. On the buttons row so the popup never grows taller than
-        // the room under the panel.
-        let mut auto_hide = state.settings.home_panels.auto_hide_empty;
-        let hide_label = if which == HomeCard::Table {
-            "Auto hide empty columns"
-        } else {
-            "Auto hide empty values"
-        };
+        ui.add_space(6.0);
+        // The shot label toggles, on the same setting in both popups:
+        // they hide the shot number and the result in the Last Shot
+        // panel's header, the Last Shot window's header and the Shot
+        // Data table's columns — both on by default.
+        let mut show_shot = state.settings.home_panels.show_shot;
         if ui
-            .checkbox(&mut auto_hide, hide_label)
+            .checkbox(&mut show_shot, "Show number")
             .on_hover_text(
-                "Leave out the columns (values) with no data in the shown \
-                 shots: their boxes stay ticked and their order untouched, \
-                 and they come back when a shot carries the value",
+                "The shot's number — in the Last Shot panel's header, the \
+             Last Shot window and the Shot Data table",
             )
             .changed()
         {
-            let value = auto_hide;
-            cx.update_settings(move |s| s.home_panels.auto_hide_empty = value);
+            let value = show_shot;
+            cx.update_settings(move |s| s.home_panels.show_shot = value);
         }
-    });
+        let mut show_result = state.settings.home_panels.show_result;
+        if ui
+            .checkbox(&mut show_result, "Show result")
+            .on_hover_text(
+                "The shot's result — in the Last Shot panel's header, the \
+             Last Shot window and the Shot Data table",
+            )
+            .changed()
+        {
+            let value = show_result;
+            cx.update_settings(move |s| s.home_panels.show_result = value);
+        }
+    };
+    let list = |ui: &mut egui::Ui| {
+        ui.add_space(6.0);
+        ui.weak("Values — Drag a row or use the arrows to reorder");
+        let mut values = snapshot(cx, state, which).values;
+        let mut bold = snapshot(cx, state, which).bold;
+        let mut reorder = egui_ctx
+            .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
+            .flatten();
+        egui::ScrollArea::vertical()
+            .id_salt(("home_customize_list", which))
+            .max_height(list_h)
+            .show(ui, |ui| {
+                // The draw-time hide's footnote: a value the draw leaves out
+                // for lack of data says so next to its row, while it is on.
+                let hidden = state.settings.home_panels.auto_hide_empty;
+                let note = |id: &crate::ui::shot_metrics::MetricId| -> Option<&'static str> {
+                    (hidden && hidden_ids.contains(id)).then_some("(no data — hidden)")
+                };
+                if which == HomeCard::Table {
+                    // The table's columns each get a Bold box.
+                    crate::ui::metric_picker::pick_rows_bold(
+                        ui,
+                        &mut values,
+                        &mut bold,
+                        &mut reorder,
+                        &note,
+                    );
+                } else {
+                    crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder, &note);
+                }
+            });
+        egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
+        let live = snapshot(cx, state, which);
+        if values != live.values || bold != live.bold {
+            let mut updated = live;
+            updated.values = values;
+            updated.bold = bold;
+            commit_home_panel(cx, which, &updated);
+        }
+    };
+    let buttons = |ui: &mut egui::Ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Reset to default").clicked() {
+                home_reset(which, cx, state, egui_ctx);
+            }
+            let undone = egui_ctx.data(|d| {
+                d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
+                    "home_undo",
+                    which,
+                )))
+            });
+            // A real button: `ui.weak` is a label with hover sense, so
+            // its `clicked()` never fired and a Reset could not be undone.
+            if undone.is_some() && ui.button("Undo").clicked() {
+                home_undo(which, cx, egui_ctx);
+            }
+            // One setting for both popups, like Show number and Show result:
+            // the draw leaves out what has no data, while the boxes above stay
+            // ticked. On the buttons row so the popup never grows taller than
+            // the room under the panel.
+            let mut auto_hide = state.settings.home_panels.auto_hide_empty;
+            let hide_label = if which == HomeCard::Table {
+                "Auto hide empty columns"
+            } else {
+                "Auto hide empty values"
+            };
+            if ui
+                .checkbox(&mut auto_hide, hide_label)
+                .on_hover_text(
+                    "Leave out the columns (values) with no data in the shown \
+                 shots: their boxes stay ticked and their order untouched, \
+                 and they come back when a shot carries the value",
+                )
+                .changed()
+            {
+                let value = auto_hide;
+                cx.update_settings(move |s| s.home_panels.auto_hide_empty = value);
+            }
+        });
     };
     // The popup's own title bar row: its name on the left, its one button
     // (Done) on the right, always visible above the scrolling list — the
@@ -2834,34 +2807,36 @@ fn home_customize_popup(
             });
         });
     };
-    let shown = window
-        .show(egui_ctx, |ui| {
-            title_row(ui);
-            if anchor.is_some() {
-                // Wide and short, so it fits under the panel: the size and
-                // the buttons left, the value list right.
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(POPUP_LEFT_W);
-                        controls(ui);
-                        buttons(ui);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(340.0);
-                        list(ui);
-                    });
+    let shown = window.show(egui_ctx, |ui| {
+        title_row(ui);
+        if anchor.is_some() {
+            // Wide and short, so it fits under the panel: the size and
+            // the buttons left, the value list right.
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(POPUP_LEFT_W);
+                    controls(ui);
+                    buttons(ui);
                 });
-            } else {
-                ui.set_width(340.0);
-                controls(ui);
-                list(ui);
-                buttons(ui);
-            }
-            if egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close.set(true);
-            }
-        });
-    if shown.as_ref().is_some_and(|w| w.response.drag_delta() != egui::Vec2::ZERO) {
+                ui.vertical(|ui| {
+                    ui.set_width(340.0);
+                    list(ui);
+                });
+            });
+        } else {
+            ui.set_width(340.0);
+            controls(ui);
+            list(ui);
+            buttons(ui);
+        }
+        if egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close.set(true);
+        }
+    });
+    if shown
+        .as_ref()
+        .is_some_and(|w| w.response.drag_delta() != egui::Vec2::ZERO)
+    {
         egui_ctx.data_mut(|d| d.insert_temp(placed_id, true));
     }
     // Where the popup sits, for the tests that hold its title row.
@@ -2916,9 +2891,7 @@ fn home_reset(
     egui_ctx: &egui::Context,
 ) {
     let before = snapshot(cx, state, which);
-    egui_ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new(("home_undo", which)), before)
-    });
+    egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(("home_undo", which)), before));
     commit_home_panel(
         cx,
         which,
@@ -2928,11 +2901,7 @@ fn home_reset(
 
 /// The Customize popup's Undo: puts back the list Reset stored and clears the
 /// snapshot, so Undo is a one-shot.
-fn home_undo(
-    which: HomeCard,
-    cx: &crate::state::SharedContext,
-    egui_ctx: &egui::Context,
-) {
+fn home_undo(which: HomeCard, cx: &crate::state::SharedContext, egui_ctx: &egui::Context) {
     let id = egui::Id::new(("home_undo", which));
     let before = egui_ctx.data(|d| d.get_temp::<crate::settings::HomePanelSettings>(id));
     if let Some(before) = before {
@@ -2941,15 +2910,17 @@ fn home_undo(
     egui_ctx.data_mut(|d| d.remove::<crate::settings::HomePanelSettings>(id));
 }
 
-
 /// The cell of one metric in the Shot Data table, in today's formatting.
-fn table_cell(
-    id: crate::ui::shot_metrics::MetricId,
-    s: &crate::measurement::ShotRecord,
-) -> String {
+fn table_cell(id: crate::ui::shot_metrics::MetricId, s: &crate::measurement::ShotRecord) -> String {
     use crate::ui::shot_metrics::MetricId as M;
-    let angle = |v: Option<f64>| v.map(|a| format!("{a:.1} °")).unwrap_or_else(|| "--".into());
-    let yards = |v: Option<f64>| v.map(|y| format!("{y:.0} yd")).unwrap_or_else(|| "--".into());
+    let angle = |v: Option<f64>| {
+        v.map(|a| format!("{a:.1} °"))
+            .unwrap_or_else(|| "--".into())
+    };
+    let yards = |v: Option<f64>| {
+        v.map(|y| format!("{y:.0} yd"))
+            .unwrap_or_else(|| "--".into())
+    };
     let inches = |v: Option<f64>| {
         v.map(|y| format!("{y:.2} in"))
             .unwrap_or_else(|| "--".into())
@@ -3016,11 +2987,7 @@ fn sample_for(id: crate::ui::shot_metrics::MetricId) -> &'static str {
 }
 
 /// Width each column needs to show its texts on one line, at the density.
-fn smallest_for<'a>(
-    ui: &egui::Ui,
-    cols: &[(&'a str, &'a str, TableCol)],
-    scale: f32,
-) -> Vec<f32> {
+fn smallest_for<'a>(ui: &egui::Ui, cols: &[(&'a str, &'a str, TableCol)], scale: f32) -> Vec<f32> {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = |text: &str| {
         let text = text.to_owned();
@@ -3075,9 +3042,8 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     // area, so the body's own floor is the rows alone — counting the header
     // here too made the card taller than the leftover at the minimum window
     // and pushed it off the bottom.
-    let body_height =
-        (ui.available_height() - header_height - ui.spacing().item_spacing.y)
-            .max(3.0 * 32.0 * scale);
+    let body_height = (ui.available_height() - header_height - ui.spacing().item_spacing.y)
+        .max(3.0 * 32.0 * scale);
     let palette = theme::Palette::of(ui.ctx());
     let header_text = palette.button_text;
     let base = egui::TextStyle::Body.resolve(ui.style()).size;
@@ -3303,7 +3269,8 @@ pub(crate) fn run_export(app: &mut AppShell, state: &UiState, filtered: bool) {
     match export_shots_csv(app, &records) {
         Ok(path) => {
             app.export_feedback = Some((true, Instant::now()));
-            app.ctx.show_snackbar(format!("Saved successfully to {}", path.display()), 3);
+            app.ctx
+                .show_snackbar(format!("Saved successfully to {}", path.display()), 3);
         }
         Err(e) => {
             app.export_feedback = Some((false, Instant::now()));
@@ -3474,11 +3441,17 @@ mod tests {
         let cap = (2000.0f32 - 200.0).max(row_h);
         let whole = ((cap + gap) / (row_h + gap)).floor() as usize;
         let old_band = whole as f32 * row_h + (whole as f32 - 1.0) * gap;
-        assert!(old_band > band + 100.0, "the cap was much taller: {old_band}");
+        assert!(
+            old_band > band + 100.0,
+            "the cap was much taller: {old_band}"
+        );
         // A short window, many rows: capped at the cap, the rows scroll.
         let (band, capped) = band_height(20, row_h, gap, 300.0, 200.0);
         assert!(capped, "twenty rows do not fit a short window");
-        assert!(band < 20.0 * row_h, "the capped band is the cap, not all rows");
+        assert!(
+            band < 20.0 * row_h,
+            "the capped band is the cap, not all rows"
+        );
     }
 
     /// C5-8: the Customize popup's Reset writes the card's own default, and
@@ -3601,6 +3574,9 @@ mod tests {
             });
         });
         cx.clear_link_warning();
-        assert!(cx.snapshot().link_warning.is_none(), "dismiss clears warning");
+        assert!(
+            cx.snapshot().link_warning.is_none(),
+            "dismiss clears warning"
+        );
     }
 }

@@ -487,10 +487,22 @@ mod tests {
 
     #[test]
     fn the_new_kiyo_settings_can_be_picked() {
-        assert_eq!(click_kiyo_option("kiyo_ultra_focus_lighting", "Stylized"), Some(1));
-        assert_eq!(click_kiyo_option("kiyo_ultra_focus_lighting", "Standard"), Some(0));
-        assert_eq!(click_kiyo_option("kiyo_ultra_lens_correction", "On"), Some(1));
-        assert_eq!(click_kiyo_option("kiyo_ultra_lens_correction", "Off"), Some(0));
+        assert_eq!(
+            click_kiyo_option("kiyo_ultra_focus_lighting", "Stylized"),
+            Some(1)
+        );
+        assert_eq!(
+            click_kiyo_option("kiyo_ultra_focus_lighting", "Standard"),
+            Some(0)
+        );
+        assert_eq!(
+            click_kiyo_option("kiyo_ultra_lens_correction", "On"),
+            Some(1)
+        );
+        assert_eq!(
+            click_kiyo_option("kiyo_ultra_lens_correction", "Off"),
+            Some(0)
+        );
     }
 
     #[test]

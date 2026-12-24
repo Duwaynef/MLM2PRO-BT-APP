@@ -141,11 +141,7 @@ pub trait MonitorUiPanel {
     /// The user clicked "Connect" on the Home page. Return `true` to hold the
     /// command back, e.g. to ask for missing settings first. The panel then
     /// sends it itself once it can work.
-    fn intercept_connect(
-        &mut self,
-        _egui_ctx: &egui::Context,
-        _cx: &MonitorUiContext<'_>,
-    ) -> bool {
+    fn intercept_connect(&mut self, _egui_ctx: &egui::Context, _cx: &MonitorUiContext<'_>) -> bool {
         false
     }
 

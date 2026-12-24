@@ -332,7 +332,14 @@ impl State {
         let mut framer = JsonObjectFramer::default();
         let objects = framer.push(json.as_bytes());
         if objects.is_empty() {
-            self.add_timeline(Direction::Tx, Self::reply_kind(json), None, None, None, json);
+            self.add_timeline(
+                Direction::Tx,
+                Self::reply_kind(json),
+                None,
+                None,
+                None,
+                json,
+            );
             return;
         }
         for object in objects {
@@ -362,7 +369,14 @@ impl State {
         if self.light_history.len() > MAX_LIGHT_HISTORY {
             self.light_history.remove(0);
         }
-        self.add_timeline(Direction::Info, MsgKind::Info, light.0, light.1, None, light_label(light.0, light.1));
+        self.add_timeline(
+            Direction::Info,
+            MsgKind::Info,
+            light.0,
+            light.1,
+            None,
+            light_label(light.0, light.1),
+        );
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -419,14 +433,18 @@ impl State {
             self.add_log(Direction::Rx, raw, true);
             // GSPro-like: answer a status message with a 200 when the toggle
             // is on (what GSPro really does is unknown; test both).
-            return self
-                .reply_200_to_status
-                .then(|| Reply { json: STATUS_ACK.to_string(), shot: false });
+            return self.reply_200_to_status.then(|| Reply {
+                json: STATUS_ACK.to_string(),
+                shot: false,
+            });
         }
         self.add_log(Direction::Rx, raw.clone(), false);
         if message.is_club_only() && self.merge_club_data(&message, &raw) {
             // The ball packet of this shot already scheduled the 202 pair.
-            return self.ack_mode.response().map(|json| Reply { json, shot: false });
+            return self
+                .ack_mode
+                .response()
+                .map(|json| Reply { json, shot: false });
         }
         self.shot_count += 1;
         let shot = Shot {
@@ -825,7 +843,11 @@ mod tests {
             ..State::default()
         };
         assert_eq!(state.receive(HEARTBEAT.to_string()), None);
-        assert!(state.receive(SHOT.to_string()).unwrap().json.contains("200"));
+        assert!(state
+            .receive(SHOT.to_string())
+            .unwrap()
+            .json
+            .contains("200"));
         // "Pretend SGO" shots carry IsHeartBeat: true and HLA/VLA keys.
         let square = SHOT
             .replace(r#""IsHeartBeat":false"#, r#""IsHeartBeat":true"#)
@@ -864,7 +886,10 @@ mod tests {
             ..State::default()
         };
         assert_eq!(off.receive(HEARTBEAT.to_string()), None);
-        assert!(on.receive(SHOT.to_string()).unwrap().shot, "the shot is a shot");
+        assert!(
+            on.receive(SHOT.to_string()).unwrap().shot,
+            "the shot is a shot"
+        );
     }
 
     /// The timeline records every received message with what it said and

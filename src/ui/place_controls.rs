@@ -3,9 +3,9 @@
 
 use crate::settings::AppSettings;
 use crate::state::{SharedContext, UiState};
-use crate::ui::{form, theme};
 use crate::ui::form::{combo, setting_row};
 use crate::ui::window_place::{can_place_windows, parse_scale, Corner, SavedPlace, ScreenList};
+use crate::ui::{form, theme};
 use eframe::egui;
 
 /// A window whose place and size are on the Settings page.

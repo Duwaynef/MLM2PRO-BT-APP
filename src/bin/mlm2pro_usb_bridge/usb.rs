@@ -14,9 +14,7 @@
 
 use crate::rndis;
 use nusb::descriptors::TransferType;
-use nusb::transfer::{
-    Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError,
-};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError};
 use nusb::MaybeFuture;
 use std::time::Duration;
 
@@ -186,10 +184,7 @@ pub fn list_known() -> Vec<(u16, u16, String)> {
 impl Usb {
     pub fn open(vid: u16, pid: u16) -> Result<Self, String> {
         let info = find_device(vid, pid)?;
-        let device = info
-            .open()
-            .wait()
-            .map_err(|e| format!("open: {e}"))?;
+        let device = info.open().wait().map_err(|e| format!("open: {e}"))?;
         // Composite-class devices may come up unconfigured on macOS.
         if device.active_configuration().is_err() {
             device
@@ -207,7 +202,9 @@ impl Usb {
             .map_err(|e| format!("claim interface 1: {e}"))?;
         Ok(Self {
             device,
-            control: Control { intf: control.clone() },
+            control: Control {
+                intf: control.clone(),
+            },
             data,
             request_id: 0,
         })
@@ -254,15 +251,15 @@ impl Usb {
         ))?;
         let mac = rndis::query_info(&resp, rid)
             .and_then(|info| {
-                (info.len() >= 6)
-                    .then(|| [info[0], info[1], info[2], info[3], info[4], info[5]])
+                (info.len() >= 6).then(|| [info[0], info[1], info[2], info[3], info[4], info[5]])
             })
             .ok_or_else(|| "QUERY permanent address: no 6-byte MAC in the response".to_string())?;
 
         let rid = self.next_request_id();
-        let resp = self
-            .control
-            .exchange(&rndis::build_set_packet_filter(rid, rndis::PKT_FILTER_DEFAULT))?;
+        let resp = self.control.exchange(&rndis::build_set_packet_filter(
+            rid,
+            rndis::PKT_FILTER_DEFAULT,
+        ))?;
         let set = rndis::parse_set_complete(&resp)
             .ok_or_else(|| "SET packet filter: no completion".to_string())?;
         if set.status != rndis::STATUS_SUCCESS {
