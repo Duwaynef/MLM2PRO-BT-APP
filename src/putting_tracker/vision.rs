@@ -23,6 +23,8 @@ pub(crate) struct VisionScratch {
     boundary: Vec<(f32, f32)>,
     /// Which columns are searched.
     columns: Vec<bool>,
+    /// Component pixel indices while dropping sub-min-radius components.
+    comp: Vec<usize>,
     /// What came closest to a ball, if none was found.
     pub(crate) ignored: Option<IgnoredBall>,
     pub(crate) roi_y0: usize,
@@ -156,6 +158,23 @@ pub(crate) fn roi_rows(cfg: &NativePuttingConfig, h: usize) -> (usize, usize) {
 /// Nothing outside of them is a ball.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ZoneColumns([(f32, f32); 2]);
+
+impl VisionScratch {
+    /// Drop mask components below the detector's minimum radius after
+    /// detection, so the live mask (and the offline stray metrics) only show
+    /// what the detector could still call a ball.
+    pub(crate) fn drop_sub_min_radius(&mut self, w: usize, roi_h: usize, min_radius_px: f32) {
+        drop_sub_min_radius_components(
+            &mut self.mask,
+            &mut self.visited,
+            &mut self.stack,
+            &mut self.comp,
+            w,
+            roi_h,
+            min_radius_px,
+        );
+    }
+}
 
 impl ZoneColumns {
     pub(crate) fn new(cfg: &NativePuttingConfig, w: usize) -> Self {
@@ -417,7 +436,7 @@ pub(crate) fn fill_holes_in_local_mask(
 /// same gate the detector applies, so the offline harness counts the same
 /// false positives the app could: a thin crescent where a neighbour ball's
 /// shaded rim falls inside another ball's colour box is clutter, not a ball.
-pub(crate) const MIN_BALL_CIRCULARITY: f32 = 0.62;
+pub(crate) const MIN_BALL_CIRCULARITY: f32 = 0.58;
 pub(crate) const MIN_BALL_FILL: f32 = 0.62;
 
 pub(crate) fn is_plausible_ball(m: &BlobMetrics) -> bool {
@@ -881,17 +900,19 @@ fn detect_ball_in_mask(
     (best, ignored)
 }
 
-/// Detect the ball on a full RGB24 frame using reusable scratch buffers.
-/// Leaves the morphologically opened ROI mask (with detected-ball interior
-/// holes filled) in `scratch.mask` for `show_mask`.
-pub(crate) fn detect_ball_with_scratch(
+/// Build the live detector's binary mask over the configured ROI and zone
+/// columns (with `max_radius_px + 2` column margin), HSV-thresholded and
+/// morphologically smoothed with [`morphological_smooth`].
+///
+/// Reused by calibration's background-cleaning step so it evaluates the exact
+/// same post-morphology mask that causes stray specks to flicker on screen.
+pub(crate) fn build_detection_mask_with_scratch(
     rgb: &[u8],
     w: usize,
     h: usize,
     cfg: &NativePuttingConfig,
     scratch: &mut VisionScratch,
-) -> Option<DetectedBall> {
-    scratch.ignored = None;
+) -> Option<(usize, usize)> {
     let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3))?;
     if w == 0 || h == 0 || rgb.len() < expected {
         scratch.mask.clear();
@@ -909,7 +930,6 @@ pub(crate) fn detect_ball_with_scratch(
     scratch.mask.resize(roi_len, 0);
     scratch.morph_tmp.resize(roi_len, 0);
     scratch.morph_eroded.resize(roi_len, 0);
-    scratch.visited.resize(roi_len, 0);
 
     // A ball's width beyond the zones is needed to see all of a ball at their
     // edge. Half a ball would be off center, which falsifies the speed.
@@ -941,6 +961,178 @@ pub(crate) fn detect_ball_with_scratch(
         roi_h,
         cfg.min_radius_px,
     );
+    Some((y0, y1))
+}
+
+/// Stray-mask-pixel counts for one frame's post-morphology detector mask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StrayMaskStats {
+    /// Foreground mask pixels outside the excluded ball disc (`1.3 * radius`).
+    pub pixels: usize,
+    /// 4-connected foreground components of stray pixels.
+    pub blobs: usize,
+}
+
+/// Count stray pixels and stray connected components in `mask` (as left in
+/// [`VisionScratch::mask`]), excluding pixels within `1.3 * radius` of
+/// `(cx, cy)` when `ball` is `Some`.
+///
+/// The live preview shows `scratch.mask` directly, so any surviving pixel
+/// outside the ball disc appears as background flicker.
+pub(crate) fn count_stray_mask_stats(
+    mask: &[u8],
+    w: usize,
+    roi_y0: usize,
+    roi_y1: usize,
+    ball: Option<(f32, f32, f32)>,
+) -> StrayMaskStats {
+    let roi_h = roi_y1.saturating_sub(roi_y0);
+    if w == 0 || roi_h == 0 || mask.len() < w * roi_h {
+        return StrayMaskStats::default();
+    }
+    let excl = ball.map(|(cx, cy, r)| (cx, cy, (1.3 * r.max(0.0)).powi(2)));
+    let in_excl = |x: usize, y_full: usize| -> bool {
+        excl.is_some_and(|(cx, cy, r2)| {
+            let dx = x as f32 - cx;
+            let dy = y_full as f32 - cy;
+            dx * dx + dy * dy <= r2
+        })
+    };
+
+    let mut visited = vec![0u8; w * roi_h];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut stats = StrayMaskStats::default();
+
+    for sy in 0..roi_h {
+        for sx in 0..w {
+            let start = sy * w + sx;
+            if mask[start] == 0 || visited[start] != 0 {
+                continue;
+            }
+            if in_excl(sx, roi_y0 + sy) {
+                visited[start] = 1;
+                continue;
+            }
+            stats.blobs += 1;
+            visited[start] = 1;
+            stack.push((sx, sy));
+            while let Some((x, y)) = stack.pop() {
+                stats.pixels += 1;
+                if x > 0 {
+                    let n = y * w + (x - 1);
+                    if mask[n] != 0 && visited[n] == 0 && !in_excl(x - 1, roi_y0 + y) {
+                        visited[n] = 1;
+                        stack.push((x - 1, y));
+                    }
+                }
+                if x + 1 < w {
+                    let n = y * w + (x + 1);
+                    if mask[n] != 0 && visited[n] == 0 && !in_excl(x + 1, roi_y0 + y) {
+                        visited[n] = 1;
+                        stack.push((x + 1, y));
+                    }
+                }
+                if y > 0 {
+                    let n = (y - 1) * w + x;
+                    if mask[n] != 0 && visited[n] == 0 && !in_excl(x, roi_y0 + y - 1) {
+                        visited[n] = 1;
+                        stack.push((x, y - 1));
+                    }
+                }
+                if y + 1 < roi_h {
+                    let n = (y + 1) * w + x;
+                    if mask[n] != 0 && visited[n] == 0 && !in_excl(x, roi_y0 + y + 1) {
+                        visited[n] = 1;
+                        stack.push((x, y + 1));
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Zero every connected component whose bounding-box radius is below
+/// `min_radius_px` -- the size gate [`detect_ball_in_mask`] applies -- so the
+/// mask only keeps components the detector could still call a ball. The bbox
+/// radius mirrors the detector's non-blurred estimate (`sqrt(bw*bh)/2`).
+fn drop_sub_min_radius_components(
+    mask: &mut [u8],
+    visited: &mut Vec<u8>,
+    
+    stack: &mut Vec<(u16, u16)>,
+    comp: &mut Vec<usize>,
+    w: usize,
+    h: usize,
+    min_radius_px: f32,
+) {
+    if min_radius_px <= 0.0 || w == 0 || h == 0 || mask.len() < w * h {
+        return;
+    }
+    let len = w * h;
+    visited.resize(len, 0);
+    visited[..len].fill(0);
+    for start in 0..len {
+        if mask[start] != 1 || visited[start] != 0 {
+            continue;
+        }
+        let (sx, sy) = (start % w, start / w);
+        visited[start] = 1;
+        stack.clear();
+        stack.push((sx as u16, sy as u16));
+        comp.clear();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
+        while let Some((x, y)) = stack.pop() {
+            let idx = y as usize * w + x as usize;
+            comp.push(idx);
+            let (x, y) = (x as usize, y as usize);
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            for (nx, ny) in [(x as i32 - 1, y as i32), (x as i32 + 1, y as i32), (x as i32, y as i32 - 1), (x as i32, y as i32 + 1)] {
+                if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                    continue;
+                }
+                let n = ny as usize * w + nx as usize;
+                if mask[n] == 1 && visited[n] == 0 {
+                    visited[n] = 1;
+                    stack.push((nx as u16, ny as u16));
+                }
+            }
+        }
+        let bw = (max_x - min_x + 1) as f32;
+        let bh = (max_y - min_y + 1) as f32;
+        if (bw * bh).sqrt() / 2.0 < min_radius_px {
+            for idx in comp.iter() {
+                mask[*idx] = 0;
+            }
+        }
+    }
+}
+
+/// Detect the ball on a full RGB24 frame using reusable scratch buffers.
+/// Leaves the morphologically opened ROI mask (with detected-ball interior
+/// holes filled) in `scratch.mask` for `show_mask`.
+pub(crate) fn detect_ball_with_scratch(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    cfg: &NativePuttingConfig,
+    scratch: &mut VisionScratch,
+) -> Option<DetectedBall> {
+    scratch.ignored = None;
+    let (y0, y1) = build_detection_mask_with_scratch(rgb, w, h, cfg, scratch)?;
+    let roi_h = y1 - y0;
+    scratch.visited.resize(w * roi_h, 0);
 
     let (ball, ignored) = detect_ball_in_mask(
         &mut scratch.mask,
@@ -956,6 +1148,12 @@ pub(crate) fn detect_ball_with_scratch(
         cfg,
     );
     scratch.ignored = ignored;
+    // Mirror the detector's size gate in the mask AFTER detection: a component
+    // the detector would call "too small" can never become the ball, yet it
+    // does flicker in the live mask (carpet speckle that survives opening).
+    // Dropping them keeps the live view clean without touching the colour
+    // range; the ignored-blob feedback above already saw the full mask.
+    scratch.drop_sub_min_radius(w, roi_h, cfg.min_radius_px);
     ball
 }
 

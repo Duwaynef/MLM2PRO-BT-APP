@@ -13,8 +13,8 @@
 
 use super::ball_match::{auto_calibrate_sequence, auto_match_ball};
 use super::vision::{
-    compute_blob_metrics, detect_ball_with_scratch, fill_holes_in_local_mask, VisionScratch,
-    ZoneColumns,
+    compute_blob_metrics, count_stray_mask_stats, detect_ball_with_scratch,
+    fill_holes_in_local_mask, VisionScratch, ZoneColumns,
 };
 use super::NativePuttingConfig;
 use std::path::{Path, PathBuf};
@@ -38,6 +38,15 @@ pub struct EvalMetrics {
     pub center_jitter_max_px: f32,
     pub false_positives_per_frame: f32,
     pub total_false_positives: usize,
+    /// Post-morphology stray mask pixels outside the detected ball disc
+    /// (`1.3 * r`): mean and max per frame.
+    pub stray_px_mean: f32,
+    pub stray_px_max: usize,
+    /// Connected components of stray mask pixels per frame (mean, max).
+    pub stray_blobs_mean: f32,
+    pub stray_blobs_max: usize,
+    /// Percentage of evaluated frames with at least one stray mask pixel.
+    pub stray_frames_pct: f32,
     pub hsv_min: [u8; 3],
     pub hsv_max: [u8; 3],
     pub white: bool,
@@ -54,6 +63,7 @@ impl std::fmt::Display for EvalMetrics {
             f,
             "frames={}/{} ({:.0}%)  circ={:.3}  enc_fill={:.3}  r={:.2}px (err={r_err} spread={:.1}%)  \
              center=({:.2},{:.2}) jitter_rms={:.2}px max={:.2}px  fp/frame={:.3} (total={})  \
+             stray_px={:.1}/max={}  stray_blobs={:.2}/max={}  stray_frames={:.0}%  \
              hsv={:?}..{:?} white={} candidates={}",
             self.detected_frames,
             self.frames_evaluated,
@@ -68,6 +78,11 @@ impl std::fmt::Display for EvalMetrics {
             self.center_jitter_max_px,
             self.false_positives_per_frame,
             self.total_false_positives,
+            self.stray_px_mean,
+            self.stray_px_max,
+            self.stray_blobs_mean,
+            self.stray_blobs_max,
+            self.stray_frames_pct,
             self.hsv_min,
             self.hsv_max,
             self.white,
@@ -248,11 +263,30 @@ pub fn evaluate_frames(
     let mut sum_r = 0.0f32;
     let mut centers: Vec<(f32, f32)> = Vec::new();
     let mut total_fp = 0usize;
+    let mut stray_px_sum = 0usize;
+    let mut stray_px_max = 0usize;
+    let mut stray_blobs_sum = 0usize;
+    let mut stray_blobs_max = 0usize;
+    let mut stray_frames = 0usize;
     let mut radii: Vec<f32> = Vec::new();
 
     for rgba in frames_rgba {
         let rgb = rgba_to_rgb(rgba);
         let det = detect_ball_with_scratch(&rgb, w, h, cfg, &mut scratch);
+        let stray = count_stray_mask_stats(
+            &scratch.mask,
+            w,
+            scratch.roi_y0,
+            scratch.roi_y1,
+            det.map(|b| (b.cx, b.cy, b.radius_px)),
+        );
+        stray_px_sum += stray.pixels;
+        stray_px_max = stray_px_max.max(stray.pixels);
+        stray_blobs_sum += stray.blobs;
+        stray_blobs_max = stray_blobs_max.max(stray.blobs);
+        if stray.pixels > 0 {
+            stray_frames += 1;
+        }
         // False positives are blobs the detector could mistake for a ball —
         // round ones of a ball's size — not every speckle: a crescent where a
         // neighbour's shaded rim falls inside the colour box, or the ring
@@ -364,6 +398,11 @@ pub fn evaluate_frames(
         center_jitter_max_px: jitter_max,
         false_positives_per_frame: total_fp as f32 / n,
         total_false_positives: total_fp,
+        stray_px_mean: stray_px_sum as f32 / n,
+        stray_px_max,
+        stray_blobs_mean: stray_blobs_sum as f32 / n,
+        stray_blobs_max,
+        stray_frames_pct: stray_frames as f32 / n * 100.0,
         hsv_min: cfg.hsv_min,
         hsv_max: cfg.hsv_max,
         white,
@@ -851,6 +890,69 @@ mod tests {
         let refs: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
         let m = evaluate_frames(&refs, W, H, &tuned(&frames), gt, false, 2);
         assert_eq!(m.total_false_positives, 0, "speck: {m}");
+    }
+
+    /// (c) Verify stray mask metrics count exact pixels, connected-component
+    /// blobs, and percentage of frames with stray pixels -- and that components
+    /// below the detector's min radius are suppressed from the mask (they can
+    /// never become the ball, so they must not flicker): the injected 4x4
+    /// speck stays invisible, the two 20x20 squares (bbox radius 10 >= the
+    /// configured min radius 8) are counted as 800 px / 2 blobs on one frame.
+    #[test]
+    fn stray_metric_counts_known_injected_specks() {
+        let ball_rgb = [230u8, 220, 40];
+        let mut cfg = full_zone_cfg();
+        cfg.start_zone_x_min = 0.0;
+        cfg.start_zone_x_max = 1.0;
+        cfg.track_zone_x_min = 0.0;
+        cfg.track_zone_x_max = 1.0;
+        cfg.roi_y_min = 0.0;
+        cfg.roi_y_max = 1.0;
+        cfg.min_radius_px = 8.0;
+        cfg.max_radius_px = 35.0;
+
+        let make_frame = |with_specks: bool| {
+            let mut rgba = vec![0u8; W * H * 4];
+            for y in 0..H as i32 {
+                for x in 0..W as i32 {
+                    let i = (y as usize * W + x as usize) * 4;
+                    rgba[i + 3] = 255;
+                    if (x - 120).pow(2) + (y - 120).pow(2) <= 16 * 16 {
+                        rgba[i..i + 3].copy_from_slice(&ball_rgb);
+                    }
+                }
+            }
+            if with_specks {
+                // Two 20x20 squares well outside 1.3 * 16 (~21 px) of (120, 120):
+                // each survives 3x3 opening AND the min-radius suppression.
+                for (sx, sy) in [(255usize, 75usize), (335usize, 175usize)] {
+                    for dy in 0..20 {
+                        for dx in 0..20 {
+                            let i = ((sy + dy) * W + (sx + dx)) * 4;
+                            rgba[i..i + 3].copy_from_slice(&ball_rgb);
+                        }
+                    }
+                }
+                // A 4x4 speck: below the min radius, suppressed from the mask.
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let i = ((200 + dy) * W + (400 + dx)) * 4;
+                        rgba[i..i + 3].copy_from_slice(&ball_rgb);
+                    }
+                }
+            }
+            rgba
+        };
+
+        let f_specks = make_frame(true);
+        let f_clean = make_frame(false);
+        let m = evaluate_frames(&[&f_specks, &f_clean], W, H, &cfg, None, false, 1);
+        assert_eq!(m.detected_frames, 2, "{m}");
+        assert!((m.stray_px_mean - 400.0).abs() < 1e-3, "{m}");
+        assert_eq!(m.stray_px_max, 800, "{m}");
+        assert!((m.stray_blobs_mean - 1.0).abs() < 1e-3, "{m}");
+        assert_eq!(m.stray_blobs_max, 2, "{m}");
+        assert!((m.stray_frames_pct - 50.0).abs() < 1e-3, "{m}");
     }
 
     #[test]

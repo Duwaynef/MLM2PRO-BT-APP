@@ -7,16 +7,27 @@
 //! recorded timestamps, so the reported putts are the ones the live tracker
 //! would have reported. The calibration is always the built-in
 //! ([`NativePuttingConfig::default`]), never the user's settings: the clicks in
-//! `replay.txt` (`<name> <frame_index> <x> <y>` in tracking-size pixels of that
-//! frame), or — without that file — the zero-input
+//! `replay.txt` (`<name> <frame_index> <x> <y> [end_frame]` in tracking-size
+//! pixels of that frame), or — without that file — the zero-input
 //! [`super::ball_match::auto_calibrate_sequence`] over the first 30 frames.
+//!
+//! An `end_frame` limits a ball's detections and putts to its own segment: a
+//! recording where each ball is placed, rolled out and replaced has one roll
+//! per ball, and the frames after a ball left the view belong to the next one.
+//! Each segment also gets the putt direction that matches it — a ball is
+//! placed where it is clicked and rolled away from there, so a ball resting on
+//! the left half of the frame is a left-to-right putt and the start/track zones
+//! mirror to the left; with the built-in right-to-left zones a left-side rest
+//! never arms and the roll would report no putt however good the calibration.
 
 use super::ball_match::{auto_calibrate_sequence, auto_match_ball};
 use super::capture::shrink_rgb;
 use super::camera::TRACKING_HEIGHT;
 use super::eval::{load_frame_rgba, rgba_to_rgb};
 use super::state_machine::{PuttResult, PuttTrackerState};
-use super::vision::{detect_ball_with_scratch, DetectedBall, VisionScratch};
+use super::vision::{
+    count_stray_mask_stats, detect_ball_with_scratch, DetectedBall, StrayMaskStats, VisionScratch,
+};
 use super::NativePuttingConfig;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,12 +45,16 @@ struct ReplayFrame {
     t_secs: f32,
 }
 
-/// One ball to replay: its name, the radius its calibration fitted, and the
-/// config that calibration produced.
+/// One ball to replay: its name, the radius its calibration fitted, the config
+/// that calibration produced, and the frames its detections and putts come
+/// from (inclusive). A ball with an `end_frame` in `replay.txt` only uses its
+/// own segment; the rest of the recording belongs to the next ball.
+#[derive(Debug)]
 struct Calibration {
     name: String,
     radius_px: f32,
     cfg: NativePuttingConfig,
+    segment: std::ops::RangeInclusive<usize>,
 }
 
 /// Everything one calibrated ball's replay says: its detections across the
@@ -50,8 +65,13 @@ struct BallReport {
     /// The radius the calibration fitted, in tracking pixels: the ruler for
     /// the missed-run and jump limits.
     radius_px: f32,
+    /// The frames the detections and putts come from (inclusive).
+    segment: std::ops::RangeInclusive<usize>,
     detections: Vec<Option<DetectedBall>>,
     putts: Vec<PuttResult>,
+    /// Per-frame post-morphology stray mask pixel/blob counts outside the
+    /// detected ball disc (`1.3 * r`).
+    stray_stats: Vec<StrayMaskStats>,
 }
 
 /// The recorded frames, sorted by name: `frame_00000.jpg`/`.png` and the like.
@@ -170,15 +190,20 @@ fn load_replay_frames(dir: &Path) -> Result<Vec<ReplayFrame>, String> {
     Ok(frames)
 }
 
-/// One line of `replay.txt`: `<name> <frame_index> <x> <y>` — a click on the
-/// ball in that frame, in tracking-size pixels of that frame. `#` starts a
-/// comment, like `balls.txt` for the eval harness.
+/// One line of `replay.txt`: `<name> <frame_index> <x> <y> [end_frame]` — a
+/// click on the ball in that frame, in tracking-size pixels of that frame, and
+/// optionally the last frame of that ball's segment. A recording where each
+/// ball is placed, rolled out and replaced has one roll per ball: the frames
+/// after a ball left the view belong to the next ball, so with an end frame
+/// the ball's detections and putts come only from `frame_index..=end_frame`.
+/// `#` starts a comment, like `balls.txt` for the eval harness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayClick {
     pub name: String,
     pub frame: usize,
     pub x: f32,
     pub y: f32,
+    pub end: Option<usize>,
 }
 
 pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
@@ -189,15 +214,22 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 4 {
+        if !(4..=5).contains(&parts.len()) {
             return Err(format!(
-                "replay.txt line {}: want <name> <frame_index> <x> <y>",
+                "replay.txt line {}: want <name> <frame_index> <x> <y> [end_frame]",
                 n + 1
             ));
         }
         let frame: usize = parts[1].parse().map_err(|_| {
             format!("replay.txt line {}: {:?} is not a frame index", n + 1, parts[1])
         })?;
+        let end: Option<usize> = if parts.len() == 5 {
+            Some(parts[4].parse().map_err(|_| {
+                format!("replay.txt line {}: {:?} is not a frame index", n + 1, parts[4])
+            })?)
+        } else {
+            None
+        };
         let number = |i: usize| -> Result<f32, String> {
             parts[i]
                 .parse::<f32>()
@@ -212,14 +244,22 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
             frame,
             x: number(2)?,
             y: number(3)?,
+            end,
         });
     }
     Ok(clicks)
 }
 
 /// One calibration per `replay.txt` click. A click with no ball under it is
-/// noted and skipped, like the eval harness does; a frame past the recording
-/// is an error.
+/// noted and skipped, like the eval harness does; a frame past the recording,
+/// or an end frame before the click or past the recording, is an error.
+///
+/// The ball's config also gets the putt direction that matches the recording:
+/// a ball is placed where it is clicked and rolled away from there, so a ball
+/// resting on the left half of the frame is a left-to-right putt and the
+/// start/track zones mirror to the left. Without this the built-in
+/// right-to-left zones never arm on a left-side rest and the roll reports no
+/// putt no matter how good the calibration is.
 fn click_calibrations(
     frames: &[ReplayFrame],
     base: &NativePuttingConfig,
@@ -235,14 +275,42 @@ fn click_calibrations(
                 frames.len()
             ));
         };
+        let segment = match click.end {
+            Some(end) if end < click.frame => {
+                return Err(format!(
+                    "replay.txt: {} end frame {} is before its click frame {}",
+                    click.name, end, click.frame
+                ));
+            }
+            Some(end) if end >= frames.len() => {
+                return Err(format!(
+                    "replay.txt: {} end frame {} is past the {} frames",
+                    click.name,
+                    end,
+                    frames.len()
+                ));
+            }
+            Some(end) => click.frame..=end,
+            None => click.frame..=frames.len() - 1,
+        };
         match auto_match_ball(&frame.rgba, frame.w, frame.h, click.x, click.y, base) {
             Some(ball) => {
                 let mut cfg = base.clone();
                 ball.apply(&mut cfg, 1.0);
+                let right_to_left = click.x >= frame.w as f32 / 2.0;
+                cfg.set_direction_right_to_left(right_to_left);
+                println!(
+                    "ball {}: segment frames {}..={}, direction {}",
+                    click.name,
+                    segment.start(),
+                    segment.end(),
+                    if right_to_left { "right-to-left" } else { "left-to-right" }
+                );
                 out.push(Calibration {
                     name: click.name.clone(),
                     radius_px: ball.radius_px,
                     cfg,
+                    segment,
                 });
             }
             None => println!(
@@ -263,12 +331,13 @@ fn click_calibrations(
 fn track(
     frames: &[ReplayFrame],
     cfg: &NativePuttingConfig,
-) -> (Vec<Option<DetectedBall>>, Vec<PuttResult>) {
+) -> (Vec<Option<DetectedBall>>, Vec<PuttResult>, Vec<StrayMaskStats>) {
     let mut machine = PuttTrackerState::new();
     machine.set_pureplay_active(false);
     let mut scratch = VisionScratch::default();
     let start = Instant::now();
     let mut detections = Vec::with_capacity(frames.len());
+    let mut stray_stats = Vec::with_capacity(frames.len());
     let mut putts = Vec::new();
     let mut previous = 0.0f32;
     for frame in frames {
@@ -279,13 +348,20 @@ fn track(
         previous = t_secs;
         let rgb = rgba_to_rgb(&frame.rgba);
         let ball = detect_ball_with_scratch(&rgb, frame.w, frame.h, cfg, &mut scratch);
+        stray_stats.push(count_stray_mask_stats(
+            &scratch.mask,
+            frame.w,
+            scratch.roi_y0,
+            scratch.roi_y1,
+            ball.map(|b| (b.cx, b.cy, b.radius_px)),
+        ));
         let now = start + Duration::from_secs_f64(f64::from(t_secs));
         if let Some(putt) = machine.update_at(now, ball, frame.w as f32, frame.h as f32, cfg) {
             putts.push(putt);
         }
         detections.push(ball);
     }
-    (detections, putts)
+    (detections, putts, stray_stats)
 }
 
 /// How many detections fall in each fifth of the frame width: where along the
@@ -365,10 +441,12 @@ fn print_report(report: &BallReport, w: usize) {
     let detected = report.detections.iter().filter(|d| d.is_some()).count();
     let fifths = fifth_counts(&report.detections, w);
     println!(
-        "ball {}: {}/{} frames detected",
+        "ball {}: {}/{} frames detected (frames {}..={})",
         report.name,
         detected,
-        report.detections.len()
+        report.detections.len(),
+        report.segment.start(),
+        report.segment.end()
     );
     println!(
         "  width: 0-20%: {}  20-40%: {}  40-60%: {}  60-80%: {}  80-100%: {}",
@@ -381,6 +459,25 @@ fn print_report(report: &BallReport, w: usize) {
     println!(
         "  jumps: {} (possible false positive: consecutive detections more than 6 radii apart in one frame)",
         jump_count(&report.detections, report.radius_px)
+    );
+    let (px_sum, px_max, blob_sum, blob_max, frames_with_stray) = report.stray_stats.iter().fold(
+        (0usize, 0usize, 0usize, 0usize, 0usize),
+        |(ps, pm, bs, bm, fw), s| {
+            (
+                ps + s.pixels,
+                pm.max(s.pixels),
+                bs + s.blobs,
+                bm.max(s.blobs),
+                fw + usize::from(s.pixels > 0),
+            )
+        },
+    );
+    let nf = report.stray_stats.len().max(1) as f32;
+    println!(
+        "  stray mask: px mean={:.1} max={px_max}  blobs mean={:.2} max={blob_max}  frames with stray={:.0}%",
+        px_sum as f32 / nf,
+        blob_sum as f32 / nf,
+        frames_with_stray as f32 / nf * 100.0,
     );
     if report.putts.is_empty() {
         println!("  putts: none");
@@ -428,20 +525,28 @@ fn replay(dir: &Path) -> Result<Vec<BallReport>, String> {
         })?;
         let mut cfg = base.clone();
         calib.apply(&mut cfg, 1.0);
+        // The same direction rule as a click: the ball the auto-calibration
+        // picked rests where a putt starts, so its side of the frame says
+        // which way the putt went.
+        let right_to_left = calib.cx >= w as f32 / 2.0;
+        cfg.set_direction_right_to_left(right_to_left);
         vec![Calibration {
             name: "auto".to_string(),
             radius_px: calib.ball.radius_px,
             cfg,
+            segment: 0..=frames.len() - 1,
         }]
     };
     let mut reports = Vec::with_capacity(calibrations.len());
     for cal in calibrations {
-        let (detections, putts) = track(&frames, &cal.cfg);
+        let (detections, putts, stray_stats) = track(&frames[cal.segment.clone()], &cal.cfg);
         let report = BallReport {
             name: cal.name,
             radius_px: cal.radius_px,
+            segment: cal.segment,
             detections,
             putts,
+            stray_stats,
         };
         print_report(&report, w);
         reports.push(report);
@@ -499,24 +604,50 @@ mod tests {
 
     #[test]
     fn replay_txt_lines_parse() {
-        let clicks = parse_replay_clicks("# comment\norange 0 10 20\n\nwhite 12 1.5 2.5 # note\n")
-            .unwrap();
-        assert_eq!(clicks.len(), 2);
+        let clicks = parse_replay_clicks(
+            "# comment\norange 0 10 20\n\nwhite 12 1.5 2.5 # note\nlight_yellow 1008 186 258 1082\n",
+        )
+        .unwrap();
+        assert_eq!(clicks.len(), 3);
         assert_eq!(
             clicks[0],
-            ReplayClick { name: "orange".into(), frame: 0, x: 10.0, y: 20.0 }
+            ReplayClick { name: "orange".into(), frame: 0, x: 10.0, y: 20.0, end: None }
         );
         assert_eq!(clicks[1].frame, 12);
         assert!((clicks[1].x - 1.5).abs() < 1e-6);
+        assert_eq!(clicks[1].end, None);
+        // The optional end frame.
+        assert_eq!(
+            clicks[2],
+            ReplayClick { name: "light_yellow".into(), frame: 1008, x: 186.0, y: 258.0, end: Some(1082) }
+        );
         for bad in [
             "orange 0 10",
             "orange x 10 20",
             "orange -1 10 20",
-            "orange 0 10 20 30",
+            "orange 0 10 20 30 40",
+            "orange 0 10 20 x",
+            "orange 0 10 20 nan",
             "orange 0 nan 20",
         ] {
             assert!(parse_replay_clicks(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    /// The end frame is a frame index: before the click or past the recording
+    /// it is an error, named for the ball.
+    #[test]
+    fn replay_txt_end_frame_is_validated() {
+        let frames = vec![
+            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 0.0 },
+            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 1.0 / 30.0 },
+        ];
+        let base = NativePuttingConfig::default();
+        let click = |frame, end| ReplayClick { name: "a".into(), frame, x: 1.0, y: 1.0, end };
+        let err = click_calibrations(&frames, &base, &[click(0, Some(5))]).unwrap_err();
+        assert!(err.contains("past the 2 frames"), "{err}");
+        let err = click_calibrations(&frames, &base, &[click(1, Some(0))]).unwrap_err();
+        assert!(err.contains("before its click frame"), "{err}");
     }
 
     #[test]
@@ -657,6 +788,18 @@ mod tests {
         // The ball was seen along the whole roll and never jumped.
         assert!(report.detections.iter().flatten().count() >= 30);
         assert_eq!(jump_count(&report.detections, report.radius_px), 0);
+
+        // With an end frame the ball's stats only use its own segment: cut off
+        // mid-roll, the segment sees the ball for exactly those frames and the
+        // putt never finishes inside it.
+        std::fs::write(
+            dir.join("replay.txt"),
+            format!("orange 0 {REST_X} {REST_Y} 20\n"),
+        )
+        .expect("replay.txt");
+        let reports = replay(dir).expect("replay with an end frame");
+        assert_eq!(reports[0].detections.len(), 21, "frames 0..=20");
+        assert_eq!(reports[0].putts.len(), 0, "the roll is cut off mid-track");
 
         // Without replay.txt the zero-input calibration takes over and finds
         // the same ball: the same one putt, at the same speed.
