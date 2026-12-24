@@ -386,6 +386,13 @@ impl NativePuttingTracker {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// A live handle on the running flag. The app shares it with the shared
+    /// context at startup, so a stop is visible to the drop rule at once —
+    /// no UI frame has to pass in between.
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running)
+    }
+
     /// Stops the thread and joins it (no-op when not running).
     pub fn stop(&self) {
         // DEF-24: bump the session generation FIRST so the capture thread's

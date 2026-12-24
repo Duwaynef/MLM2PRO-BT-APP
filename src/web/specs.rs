@@ -1148,7 +1148,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "",
+            "Used by FW 6 units only.",
         ),
         spec(
             "mlm2proBarometer",
@@ -1163,7 +1163,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "",
+            "Used by FW 6 units only.",
         ),
         spec(
             "mlm2proTemperature",
@@ -1178,7 +1178,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "",
+            "Used by FW 6 units only.",
         ),
         spec(
             "mlm2proSleep",
@@ -1193,7 +1193,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "Sent only when both times are above zero.",
+            "Sent only when both times are above zero. Used by FW 6 units only.",
         ),
         spec(
             "mlm2proTurnOff",
@@ -1208,7 +1208,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "",
+            "Used by FW 6 units only.",
         ),
         spec(
             "mlm2xproConnectionMode",
@@ -1335,7 +1335,7 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "monitor",
             Some(K::Mlm2Pro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
              for the ball, closes on a shot, a disarm or a disconnect.",
@@ -1351,7 +1351,7 @@ fn build() -> Vec<Spec> {
             },
             "monitor",
             Some(K::Mlm2Pro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "",
         ),
@@ -1362,7 +1362,7 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "monitor",
             Some(K::Mlm2Pro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "Keeps the window open once the ball is ready.",
         ),
@@ -1373,10 +1373,11 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "monitor",
             Some(K::Mlm2xPro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
-             for the ball, closes on a shot, a disarm or a disconnect.",
+             for the ball, closes on a shot, a disarm or a disconnect. Hidden \
+             over Bluetooth, which carries no cameras.",
         ),
         spec(
             "mlm2xproBallVideoDelay",
@@ -1389,7 +1390,7 @@ fn build() -> Vec<Spec> {
             },
             "monitor",
             Some(K::Mlm2xPro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "",
         ),
@@ -1400,7 +1401,7 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "monitor",
             Some(K::Mlm2xPro),
-            None,
+            Some(mlm_lan_mode),
             false,
             "Keeps the window open once the ball is ready.",
         ),

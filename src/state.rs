@@ -780,8 +780,11 @@ pub struct SharedContext {
     /// A putt is being tracked right now (the built-in tracker is following
     /// the ball), so a phone-triggered restart waits for it.
     putt_in_progress: Arc<AtomicBool>,
-    /// Whether the built-in webcam putting tracker camera is actually running.
-    putting_camera_running: Arc<AtomicBool>,
+    /// The built-in webcam putting tracker's live running flag, shared in at
+    /// startup (`AppShell::new`); the drop rule reads it, so a tracker stop
+    /// is visible at once without a UI frame passing. A fresh `false` flag
+    /// stands in where no tracker exists (headless runs, tests).
+    putting_camera_running: Arc<Mutex<Arc<AtomicBool>>>,
     /// Set while a phone-triggered install runs: the one-run web marker is
     /// written for that install and for no other.
     phone_update_pending: Arc<AtomicBool>,
@@ -874,7 +877,7 @@ impl SharedContext {
             monitor: Arc::new(Mutex::new(None)),
             shot_downloads: Arc::new(AtomicUsize::new(0)),
             putt_in_progress: Arc::new(AtomicBool::new(false)),
-            putting_camera_running: Arc::new(AtomicBool::new(false)),
+            putting_camera_running: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             phone_update_pending: Arc::new(AtomicBool::new(false)),
             remote_ctrl: Arc::new(Mutex::new(None)),
             web_override: Arc::new(Mutex::new(None)),
@@ -921,13 +924,21 @@ impl SharedContext {
         self.putt_in_progress.load(Ordering::SeqCst)
     }
 
-    /// Whether the built-in webcam putting tracker camera is actually running.
-    pub fn set_putting_camera_running(&self, running: bool) {
-        self.putting_camera_running.store(running, Ordering::SeqCst);
+    /// Share the built-in webcam putting tracker's live running flag (see the
+    /// field): the drop rule reads it, so a stop is visible at once.
+    pub fn set_putting_camera_state(&self, running: Arc<AtomicBool>) {
+        *self
+            .putting_camera_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = running;
     }
 
+    /// Whether the built-in webcam putting tracker camera is actually running.
     pub fn putting_camera_running(&self) -> bool {
-        self.putting_camera_running.load(Ordering::SeqCst)
+        self.putting_camera_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load(Ordering::SeqCst)
     }
 
     /// Whether the external putting app is actually connected (never while

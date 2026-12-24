@@ -354,6 +354,10 @@ impl AppShell {
                     replay_ctx.send(BackendCommand::AttachPuttReplay(clip));
                 })),
         );
+        // The tracker's live running flag, shared in at startup: the FW 6
+        // drop rule reads it, so a tracker stop is visible at once without
+        // a UI frame passing in between.
+        ctx.set_putting_camera_state(putting_tracker.running_flag());
         let putt_busy_reported = false;
         // A clip attached before the shell existed must not pop a window late.
         let last_replay_prompt = ctx.read_ui(|ui| ui.replay_prompt_seq);
@@ -1338,10 +1342,8 @@ impl eframe::App for AppShell {
             self.putt_busy_reported = putt_busy;
             self.ctx.set_putt_in_progress(putt_busy);
         }
-        let cam_running = self.putting_tracker.is_running();
-        if cam_running != self.ctx.putting_camera_running() {
-            self.ctx.set_putting_camera_running(cam_running);
-        }
+        // The camera-running flag needs no frame sync: the context holds the
+        // tracker's own live flag since startup (`AppShell::new`).
         // The first frame is drawn and the backend runs: an update restart
         // has worked, and its evidence files go.
         self.ctx.finish_update_restart();

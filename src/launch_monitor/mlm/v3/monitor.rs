@@ -20,16 +20,18 @@ use crate::launch_monitor::mlm::bootstrap;
 use crate::logger::LogLevel;
 use crate::launch_monitor::{
     ArmIntent, ChargeState, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities,
-    MonitorError, MonitorEvent, MonitorExtension, MonitorFuture, MonitorLinkState,
-    MonitorServices, MonitorStatus, TransportKind,
+    MonitorCommand, MonitorError, MonitorEvent, MonitorExtension, MonitorFuture,
+    MonitorLinkState, MonitorServices, MonitorStatus, TransportKind,
 };
 use crate::launch_monitor::mlm::ids;
 use crate::launch_monitor::mlm::link_quality::{LinkQualityMonitor, LinkTransport, UnstableVerdict};
 use crate::launch_monitor::mlm::usb_link_info;
 use crate::open_connect::normalize_club_code;
 use crate::launch_monitor::mlm2pro::alignment;
-use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProContext, Mlm2ProView};
-use crate::state::SharedContext;
+use crate::launch_monitor::mlm2pro::{
+    Mlm2ProCommand, Mlm2ProContext, Mlm2ProView, LM_STATUS_CONNECTED,
+};
+use crate::state::{SharedContext, SimulatorPhase};
 use crate::video::{CameraSpec, LiveStreamInfo, LiveVideoSource};
 use anyhow::{anyhow, Context, Result};
 use btleplug::api::{Characteristic, Peripheral as _};
@@ -877,6 +879,36 @@ impl Shared {
                 "MLM2XPRO: session ready - ARM held until the unit is aligned (AlignmentGateEnabled)",
             );
             self.ctx.begin_alignment_hold();
+        }
+    }
+
+    /// The alignment gate was turned off while a session waited for its
+    /// alignment: the hold ends, the cameras stop, and a simulator ready the
+    /// hold dropped is honoured while its link is still up; otherwise the
+    /// unit stays disarmed. As `Mlm2ProMonitor::release_alignment_if_gate_off`
+    /// for the driver that has no wrapper (the MLM2XPRO); the MLM2PRO's own
+    /// call finds the hold already taken and does nothing.
+    fn release_alignment_if_gate_off(&self, gate_enabled: bool) {
+        if gate_enabled || !self.ctx.take_awaiting_alignment() {
+            return;
+        }
+        self.ctx.send(MonitorCommand::StopAllCameraStreams);
+        self.ctx.set_lm_status(LM_STATUS_CONNECTED);
+        let remembered = self.ctx.take_simulator_ready_dropped();
+        let simulator_connected = self
+            .ctx
+            .read_ui(|ui| ui.simulator_link.phase == SimulatorPhase::Connected);
+        if remembered && simulator_connected {
+            self.log_line(
+                LogLevel::Info,
+                "Alignment gate turned off while waiting - the device arms for the simulator's earlier ready",
+            );
+            self.ctx.send(MonitorCommand::Arm(ArmIntent::Simulator));
+        } else {
+            self.log_line(
+                LogLevel::Info,
+                "Alignment gate turned off while waiting - the device stays disarmed until it is asked to arm",
+            );
         }
     }
 
@@ -1954,6 +1986,9 @@ impl V3Monitor {
             inner.stay_connected = false;
             inner.armed = false;
         }
+        // A hold ends with the connection: no session will finish its
+        // alignment while the unit is gone.
+        self.shared.ctx.release_remote_arm();
         let this = self.clone();
         Box::pin(async move { this.close(reason).await })
     }
@@ -2152,8 +2187,17 @@ impl LaunchMonitor for V3Monitor {
 
     fn arm(&self, intent: ArmIntent) -> MonitorFuture {
         if intent == ArmIntent::User {
-            let mut inner = self.shared.lock();
-            inner.arm_requests = inner.arm_requests.wrapping_add(1);
+            {
+                let mut inner = self.shared.lock();
+                inner.arm_requests = inner.arm_requests.wrapping_add(1);
+            }
+            self.shared.ctx.clear_user_disarmed();
+            // As in `Mlm2ProMonitor::arm` and on the FW 4.x session: the
+            // user's ARM ends the alignment hold, and the banner stops
+            // saying ALIGN.
+            if self.shared.ctx.take_awaiting_alignment() {
+                self.shared.ctx.set_lm_status(LM_STATUS_CONNECTED);
+            }
         }
         self.shared.set_armed(true);
         self.deferred_update()
@@ -2204,7 +2248,15 @@ impl LaunchMonitor for V3Monitor {
                 this.shared.ctx.clear_link_warning();
                 this.close("connection mode switched").await;
                 this.shared.lock().stay_connected = true;
+                // The old session's alignment hold ends with the switch: a
+                // Bluetooth link carries no alignment at all, and a new LAN
+                // session raises its own hold once more.
+                this.shared.ctx.release_remote_arm();
             } else {
+                // The gate may have been turned off on the Settings page or
+                // the phone while the unit waits for its alignment.
+                let gate = this.shared.ctx.get_settings().video.alignment_gate_enabled;
+                this.shared.release_alignment_if_gate_off(gate);
                 this.deferred_update().await;
             }
         })
@@ -2355,7 +2407,7 @@ mod tests {
     use serde_json::json;
     use crate::open_connect::OpenConnectApiMessage;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use uuid::Uuid;
     use std::time::Instant;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -2641,11 +2693,16 @@ mod tests {
             "putting_enabled without a running camera or external app must forward"
         );
 
-        // Built-in webcam tracker actually running: drop the unit's putt.
-        ctx.set_putting_camera_running(true);
+        // The built-in webcam tracker's live flag — the same Arc the
+        // tracker owns and `AppShell::new` shares in at startup. A stop is
+        // visible to the drop rule at once: no UI frame has to pass in
+        // between (L3).
+        let tracker_running = Arc::new(AtomicBool::new(false));
+        ctx.set_putting_camera_state(Arc::clone(&tracker_running));
+        tracker_running.store(true, Ordering::SeqCst);
         assert!(f.shot().is_none(), "running webcam tracker reports it");
-        ctx.set_putting_camera_running(false);
-        assert!(f.shot().is_some(), "camera stopped: forward again");
+        tracker_running.store(false, Ordering::SeqCst);
+        assert!(f.shot().is_some(), "camera stopped without a UI frame: forward again");
 
         // External putting app actually connected: drop the unit's putt.
         ctx.update_settings(|s| s.putting.use_native_putting = false);
@@ -3125,6 +3182,104 @@ mod tests {
             .extension_command(ext)
             .expect("USB carries the cameras");
         future.await;
+    }
+
+    /// Drive a LAN session to its setup-done state, so the alignment gate
+    /// raises its hold: the shape every hold test starts from.
+    fn lan_session_held(f: &Fixture) -> Session {
+        f.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Usb;
+            s.video.alignment_gate_enabled = true;
+        });
+        let shared = Arc::clone(&f.monitor.shared);
+        shared.set_lan_ip(Some("192.168.36.1".into()));
+        let mut session = Session::new(shared.desired(), None);
+        shared.lan_session_changed(&session, true);
+        let now = Instant::now();
+        while let Some(message) = session.next_message(now) {
+            let value: Value = serde_json::from_slice(&message).unwrap();
+            let number = value["CommandNumber"].as_u64().unwrap() as u32;
+            if value["CommandID"] == 4029 {
+                session.on_message(&fixtures::event(9040, Value::Null), now);
+            } else {
+                session.on_message(&fixtures::result(number, 0, Value::Null), now);
+            }
+        }
+        shared.lan_session_changed(&session, true);
+        assert!(f.ctx.remote_arm_held(), "the gate holds the arm");
+        session
+    }
+
+    /// The user's ARM ends the alignment hold — as on the FW 4.x session and
+    /// in the MLM2PRO's wrapper — so the later simulator ARMs (the backend
+    /// drops them while the hold is up) are no longer dropped, and the arm
+    /// the user asked for goes out.
+    #[tokio::test]
+    async fn xpro_user_arm_ends_the_alignment_hold() {
+        let f = Fixture::new();
+        lan_session_held(&f);
+
+        f.monitor.arm(ArmIntent::User).await;
+        assert!(
+            !f.ctx.remote_arm_held(),
+            "the user's ARM ends the hold"
+        );
+        assert_eq!(
+            f.ctx.snapshot().lm_status,
+            LM_STATUS_CONNECTED,
+            "the banner stops saying ALIGN"
+        );
+        assert!(f.monitor.shared.desired().armed, "the arm goes to the unit");
+    }
+
+    /// Turning the alignment gate off while a session waits — the Settings
+    /// page or the phone writes the key — releases the hold in the driver's
+    /// settings reaction, and a simulator ready the hold dropped arms the
+    /// unit while its link is still up.
+    #[tokio::test]
+    async fn xpro_gate_off_releases_the_hold() {
+        let f = Fixture::new();
+        lan_session_held(&f);
+        // A simulator ready that arrived during the hold, its link up.
+        f.ctx.remember_simulator_ready_dropped();
+        f.ctx.update_ui(|ui| {
+            ui.simulator_link = crate::state::SimulatorLink {
+                phase: crate::state::SimulatorPhase::Connected,
+                label: String::new(),
+            };
+        });
+
+        f.ctx.update_settings(|s| s.video.alignment_gate_enabled = false);
+        f.monitor.settings_changed().await;
+
+        assert!(!f.ctx.remote_arm_held(), "gate off releases the hold");
+        assert_eq!(f.ctx.snapshot().lm_status, LM_STATUS_CONNECTED);
+        assert!(
+            !f.ctx.take_simulator_ready_dropped(),
+            "the remembered ready was honoured (the arm went out)"
+        );
+    }
+
+    /// The hold ends with the connection: a disconnect releases it, and so
+    /// does switching to the Bluetooth link, which carries no alignment.
+    #[tokio::test]
+    async fn disconnect_and_bluetooth_switch_release_the_hold() {
+        let f = Fixture::new();
+        lan_session_held(&f);
+        f.monitor.disconnect().await;
+        assert!(!f.ctx.remote_arm_held(), "a disconnect releases the hold");
+
+        let f = Fixture::new();
+        lan_session_held(&f);
+        // A driven session on USB, then the user switches to Bluetooth.
+        f.monitor.shared.lock().mode = Some(ConnectionMode::Usb);
+        f.ctx
+            .update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth);
+        f.monitor.settings_changed().await;
+        assert!(
+            !f.ctx.remote_arm_held(),
+            "the Bluetooth switch releases the hold"
+        );
     }
 
     #[tokio::test]

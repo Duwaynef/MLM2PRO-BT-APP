@@ -20,6 +20,14 @@ use eframe::egui;
 const TOURNAMENT_AIR_HINT: &str = "Off in Tournament Mode. The unit gets standard \
      air (1013.25 hPa, 15 °C) while Tournament Mode is on.";
 
+/// The MLM2PRO's air, timer and club-selection keys are FW 6 only: the FW 4.x
+/// V2 driver sends its own fixed values and never reads them. The firmware is
+/// unknown before the first connection, so the rows stay visible and carry
+/// this label instead. The MLM2XPRO is always FW 6 and gets no label.
+const FW6_ONLY_NOTE: &str = "Used by FW 6 units only.";
+const FW6_ONLY_HINT: &str = "Used by FW 6 units only: on FW 4.x the unit's values \
+     are fixed.";
+
 /// Shared "Send Selected Club to Launch Monitor" checkbox row.
 pub fn send_club_row(
     ui: &mut egui::Ui,
@@ -30,14 +38,16 @@ pub fn send_club_row(
 ) -> bool {
     let mut dirty = false;
     let row = paths(identity);
+    let fw6_only = identity == V3Identity::Mlm2Pro;
     let (_, slot) = check_row(ui, |ui| {
-        if ui
-            .checkbox(
-                identity.send_club_selection_mut(draft),
-                "Send Selected Club to Launch Monitor",
-            )
-            .changed()
-        {
+        let mut checkbox = ui.checkbox(
+            identity.send_club_selection_mut(draft),
+            "Send Selected Club to Launch Monitor",
+        );
+        if fw6_only {
+            checkbox = checkbox.on_hover_text(FW6_ONLY_HINT);
+        }
+        if checkbox.changed() {
             dirty = true;
         }
     });
@@ -52,6 +62,9 @@ pub fn send_club_row(
         &[row.send_club],
         "",
     );
+    if fw6_only {
+        note(ui, FW6_ONLY_NOTE);
+    }
     dirty
 }
 
@@ -67,12 +80,13 @@ pub fn advanced_rows(
     let mut dirty = false;
     let tournament_on = cx.state.tournament.active();
     let row = paths(identity);
+    let fw6_only = identity == V3Identity::Mlm2Pro;
 
     ui.add_space(6.0);
-    egui::CollapsingHeader::new("Advanced")
+    let header = egui::CollapsingHeader::new("Advanced")
         .id_salt(format!("{}_advanced", identity.settings_prefix()))
-        .default_open(false)
-        .show(ui, |ui| {
+        .default_open(false);
+    let advanced = header.show(ui, |ui| {
             // Each row takes its own fresh reference: a reference kept across
             // the next row's `restore_in` would borrow the draft twice.
             let barometer = identity.air_mut(draft).0;
@@ -176,10 +190,16 @@ pub fn advanced_rows(
                 " s",
             );
             note(ui, "Times are only sent when both are above zero.");
+            if fw6_only {
+                note(ui, FW6_ONLY_NOTE);
+            }
             if tournament_on {
                 note(ui, TOURNAMENT_AIR_HINT);
             }
         });
+    if fw6_only {
+        advanced.header_response.on_hover_text(FW6_ONLY_HINT);
+    }
     dirty
 }
 
