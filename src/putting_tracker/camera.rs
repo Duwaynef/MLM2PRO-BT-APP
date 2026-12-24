@@ -223,12 +223,32 @@ impl PendingReplay {
     }
 }
 
+/// Maximum number of recent raw camera frames kept for auto-calibration.
+const RECENT_FRAME_CAP: usize = 30;
+
+fn push_recent_frame(buf: &Mutex<VecDeque<Buffer>>, image: Buffer) {
+    let mut recent = lock_unpoisoned(buf);
+    if recent
+        .front()
+        .is_some_and(|f| f.resolution() != image.resolution())
+    {
+        recent.clear();
+    }
+    while recent.len() >= RECENT_FRAME_CAP {
+        recent.pop_front();
+    }
+    recent.push_back(image);
+}
+
 pub struct NativePuttingTracker {
     running: Arc<AtomicBool>,
     /// DEF-24: session generation counter (see [`SessionGate`]).
     session_gen: Arc<AtomicU64>,
     shared_cfg: Arc<Mutex<NativePuttingConfig>>,
     snapshot: Arc<Mutex<TrackerSnapshot>>,
+    /// Most recent compressed frames, regardless of whether replay saving is on,
+    /// so auto-calibration can decode them on its own worker thread.
+    recent_frames: Arc<Mutex<VecDeque<Buffer>>>,
     handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     logger: Option<AppLogger>,
     on_replay: Option<ReplayCallback>,
@@ -260,6 +280,7 @@ impl NativePuttingTracker {
             session_gen: Arc::new(AtomicU64::new(0)),
             shared_cfg: Arc::new(Mutex::new(NativePuttingConfig::default())),
             snapshot: Arc::new(Mutex::new(TrackerSnapshot::default())),
+            recent_frames: Arc::new(Mutex::new(VecDeque::new())),
             handle: Arc::new(Mutex::new(None)),
             logger: None,
             on_replay: None,
@@ -330,6 +351,7 @@ impl NativePuttingTracker {
         };
         let shared_cfg = self.shared_cfg.clone();
         let snapshot = self.snapshot.clone();
+        let recent_frames = self.recent_frames.clone();
         let logger = self.logger.clone();
         let on_replay = self.on_replay.clone();
         let pureplay = self.pureplay_active.clone();
@@ -337,7 +359,16 @@ impl NativePuttingTracker {
         let handle = std::thread::Builder::new()
             .name("putting-tracker".into())
             .spawn(move || {
-                capture_loop(gate, shared_cfg, snapshot, on_shot, on_replay, logger, pureplay);
+                capture_loop(
+                    gate,
+                    shared_cfg,
+                    snapshot,
+                    recent_frames,
+                    on_shot,
+                    on_replay,
+                    logger,
+                    pureplay,
+                );
             });
         match handle {
             Ok(h) => *lock_unpoisoned(&self.handle) = Some(h),
@@ -402,6 +433,7 @@ impl NativePuttingTracker {
         if let Some(h) = lock_unpoisoned(&self.handle).take() {
             let _ = h.join();
         }
+        lock_unpoisoned(&self.recent_frames).clear();
         let mut snap = lock_unpoisoned(&self.snapshot);
         snap.running = false;
         snap.state = TrackerState::Idle;
@@ -414,6 +446,7 @@ impl NativePuttingTracker {
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
         let _ = lock_unpoisoned(&self.handle).take();
+        lock_unpoisoned(&self.recent_frames).clear();
         let mut snap = lock_unpoisoned(&self.snapshot);
         snap.running = false;
         snap.state = TrackerState::Idle;
@@ -451,6 +484,7 @@ impl NativePuttingTracker {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        lock_unpoisoned(&self.recent_frames).clear();
         let mut snap = lock_unpoisoned(&self.snapshot);
         snap.running = false;
         snap.state = TrackerState::Idle;
@@ -459,6 +493,64 @@ impl NativePuttingTracker {
 
     pub fn snapshot(&self) -> TrackerSnapshot {
         lock_unpoisoned(&self.snapshot).clone()
+    }
+
+    /// Returns up to `max_frames` of the most recent camera frames decoded and
+    /// shrunk to tracking size as RGBA8 (`w * h * 4` bytes each). All returned
+    /// frames share `(width, height)`. Frames that fail to decode or differ in
+    /// size from the first decoded frame are skipped.
+    pub fn recent_tracking_frames(&self, max_frames: usize) -> (Vec<Vec<u8>>, usize, usize) {
+        if max_frames == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let buffers: Vec<Buffer> = {
+            let recent = lock_unpoisoned(&self.recent_frames);
+            let skip = recent.len().saturating_sub(max_frames);
+            recent.iter().skip(skip).cloned().collect()
+        };
+        if buffers.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        let limit = TRACKING_HEIGHT as usize;
+        let mut rgb = Vec::new();
+        let mut small = Vec::new();
+        let mut frames = Vec::with_capacity(buffers.len());
+        let mut size = (0usize, 0usize);
+        for image in buffers {
+            let Ok(full) = decode_at_least(&image, TRACKING_HEIGHT, &mut rgb) else {
+                continue;
+            };
+            let (src, (w, h)) = if full.1 > limit {
+                let s = shrink_rgb(&rgb, full, limit, &mut small);
+                (&*small, s)
+            } else {
+                (&*rgb, full)
+            };
+            if w == 0 || h == 0 {
+                continue;
+            }
+            if size == (0, 0) {
+                size = (w, h);
+            } else if size != (w, h) {
+                continue;
+            }
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for px in src.as_chunks::<3>().0.iter().take(w * h) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            frames.push(rgba);
+        }
+        (frames, size.0, size.1)
+    }
+
+    #[cfg(test)]
+    pub fn push_recent_frame_for_test(&self, image: Buffer) {
+        push_recent_frame(&self.recent_frames, image);
+    }
+
+    #[cfg(test)]
+    pub fn set_running_for_test(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
     }
 }
 
@@ -596,10 +688,12 @@ fn logged_camera_fps(measured_per_second: f32, configured: u32) -> u32 {
 /// missed, several unpack and search the frames, and this one puts the results
 /// in order. Unpacking one 4K frame takes about as long as a frame lasts at
 /// 60 fps, so a single thread could not keep up.
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     gate: SessionGate,
     shared_cfg: Arc<Mutex<NativePuttingConfig>>,
     snapshot: Arc<Mutex<TrackerSnapshot>>,
+    recent_frames: Arc<Mutex<VecDeque<Buffer>>>,
     on_shot: ShotCallback,
     on_replay: Option<ReplayCallback>,
     logger: Option<AppLogger>,
@@ -620,6 +714,7 @@ fn capture_loop(
             &gate,
             &shared_cfg,
             &snapshot,
+            &recent_frames,
             frames_rx,
             on_shot,
             on_replay,
@@ -785,6 +880,7 @@ fn track_frames(
     gate: &SessionGate,
     shared_cfg: &Mutex<NativePuttingConfig>,
     snapshot: &Mutex<TrackerSnapshot>,
+    recent_frames: &Mutex<VecDeque<Buffer>>,
     frames: Receiver<Captured>,
     on_shot: ShotCallback,
     on_replay: Option<ReplayCallback>,
@@ -826,6 +922,7 @@ fn track_frames(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         captured_rate.count(at);
+        push_recent_frame(recent_frames, image.clone());
         let full_height = image.resolution().height() as f32;
         let analysis = match analysis.and_then(|reply| reply.recv().ok()) {
             Some(Ok(analysis)) => Some(analysis),
@@ -1254,5 +1351,27 @@ mod tests {
         tracker.running.store(true, Ordering::SeqCst);
         emit_shot(&gate, &on_shot, putt_shot(7.0, 3.0));
         assert_eq!(*lock_unpoisoned(&putts), vec![5.0]);
+    }
+
+    #[test]
+    fn recent_tracking_frames_decodes_shrinks_caps_and_clears() {
+        let tracker = NativePuttingTracker::new();
+        assert_eq!(tracker.recent_tracking_frames(30), (Vec::new(), 0, 0));
+
+        let rgb = vec![120u8; 640 * 500 * 3];
+        for _ in 0..3 {
+            tracker.push_recent_frame_for_test(Buffer::new(
+                Resolution::new(640, 500),
+                &rgb,
+                FrameFormat::RAWRGB,
+            ));
+        }
+        let (frames, w, h) = tracker.recent_tracking_frames(2);
+        assert_eq!(frames.len(), 2);
+        assert_eq!((w, h), (614, 480));
+        assert!(frames.iter().all(|f| f.len() == w * h * 4));
+
+        tracker.stop_nonblocking();
+        assert_eq!(tracker.recent_tracking_frames(30), (Vec::new(), 0, 0));
     }
 }

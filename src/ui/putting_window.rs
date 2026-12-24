@@ -1,6 +1,8 @@
 //! Native Rust putting tracker window (separate native OS viewport).
 
-use crate::putting_tracker::ball_match::{auto_match_ball, BallMatchResult};
+use crate::putting_tracker::ball_match::{
+    auto_calibrate_sequence, auto_match_ball, BallMatchResult,
+};
 use crate::putting_tracker::calib::{display_to_tracking, CalibMode, CalibState};
 use crate::putting_tracker::{shrink_rgba_to, NativePuttingConfig, NativePuttingTracker, TrackerState};
 use crate::state::SharedContext;
@@ -16,16 +18,26 @@ use std::time::Duration;
 
 type CameraScanSlot = Arc<Mutex<Option<Vec<(u32, String)>>>>;
 
-/// What a ball pick's worker thread measured. `Matched` carries the result in
-/// tracking pixels — the draft's own units; `NotFound` is a click with no ball
-/// under it (and a panicked measurement, logged as such).
-enum BallPickOutcome {
-    Matched(BallMatchResult),
-    NotFound,
+/// Number of recent tracking-size frames fed to [`auto_calibrate_sequence`].
+const AUTO_CALIB_FRAMES: usize = 30;
+
+/// What a ball-calibration worker thread measured. `Matched` carries the
+/// result in tracking pixels — the draft's own units; `NoFrames` means the
+/// tracker had no decoded frames ready for auto-calibration; `NotFound` is a
+/// miss (or a panicked measurement, logged as such).
+enum BallJobOutcome {
+    Matched {
+        result: BallMatchResult,
+        auto: bool,
+    },
+    NoFrames,
+    NotFound {
+        auto: bool,
+    },
 }
 
-/// A running ball pick's result slot: `None` while the worker runs.
-type BallPickSlot = Arc<Mutex<Option<BallPickOutcome>>>;
+/// A running ball-calibration job's result slot: `None` while the worker runs.
+type BallJobSlot = Arc<Mutex<Option<BallJobOutcome>>>;
 
 pub struct PuttingWindowState {
     /// Draft config (what the UI edits).
@@ -52,11 +64,11 @@ pub struct PuttingWindowState {
     pub ball_picker: BallPicker,
     /// "Pick Ball (Auto-Match)" is on: the next click in the picture is the ball.
     pub pick_ball: bool,
-    /// A ball pick's measurement runs on a worker thread (a few hundred ms on
-    /// a real frame — far too long for the UI thread): clicks are ignored
-    /// while it runs, and `render_inner` polls the result each frame.
-    ball_pick_running: bool,
-    ball_pick_result: BallPickSlot,
+    /// A ball-calibration job (click pick or auto-calibrate) runs on a worker
+    /// thread (far too long for the UI thread): new starts and picture clicks
+    /// are ignored while it runs, and `render_inner` polls the result each frame.
+    ball_job_running: bool,
+    ball_job_result: BallJobSlot,
     /// The popup's screen, position and size, in the window's settings panel.
     pub place_controls: PlaceControls,
 }
@@ -79,8 +91,8 @@ impl PuttingWindowState {
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
             pick_ball: false,
-            ball_pick_running: false,
-            ball_pick_result: Arc::new(Mutex::new(None)),
+            ball_job_running: false,
+            ball_job_result: Arc::new(Mutex::new(None)),
             place_controls: PlaceControls::default(),
         }
     }
@@ -327,33 +339,46 @@ fn render_inner(
         start_camera_scan(state, ctx);
     }
 
-    // Poll a ball pick's worker thread the same way: apply its match to the
-    // draft when it lands, and keep repainting until it does.
+    // Poll a ball-calibration worker thread the same way: apply its match to
+    // the draft when it lands, and keep repainting until it does.
     let mut pick_applied = false;
-    if state.ball_pick_running {
+    if state.ball_job_running {
         let finished = state
-            .ball_pick_result
+            .ball_job_result
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(outcome) = finished {
-            state.ball_pick_running = false;
+            state.ball_job_running = false;
             match outcome {
-                BallPickOutcome::Matched(found) => {
+                BallJobOutcome::Matched { result, auto } => {
                     // The match is already in tracking pixels — the draft's
                     // own units — so there is no rescale.
-                    found.apply(&mut state.draft, 1.0);
+                    result.apply(&mut state.draft, 1.0);
                     state.pick_ball = false;
                     pick_applied = true;
-                    app_ctx.show_snackbar(
+                    let msg = if auto {
+                        format!(
+                            "Auto-calibrated ball (~{:.0} px) — fine-tune below if needed",
+                            result.radius_px
+                        )
+                    } else {
                         format!(
                             "Matched ball (~{:.0} px) — fine-tune below if needed",
-                            found.radius_px
-                        ),
-                        4,
-                    );
+                            result.radius_px
+                        )
+                    };
+                    app_ctx.show_snackbar(msg, 4);
                 }
-                BallPickOutcome::NotFound => app_ctx.show_snackbar(
+                BallJobOutcome::NoFrames => app_ctx.show_snackbar(
+                    "No camera frames available yet — wait a moment and try again.",
+                    4,
+                ),
+                BallJobOutcome::NotFound { auto: true } => app_ctx.show_snackbar(
+                    "No ball found — place one ball in view and try again.",
+                    4,
+                ),
+                BallJobOutcome::NotFound { auto: false } => app_ctx.show_snackbar(
                     "No ball found there — click the middle of the ball and try again.",
                     4,
                 ),
@@ -381,6 +406,7 @@ fn render_inner(
     let mut start_clicked = false;
     let mut stop_clicked = false;
     let mut refresh_cameras = false;
+    let mut auto_calibrate_clicked = false;
 
     // ------------------------------------------------------------------
     // Right settings panel (collapsible via the HUD toggle)
@@ -410,6 +436,7 @@ fn render_inner(
                     calib: &mut state.calib,
                     ball_picker: &mut state.ball_picker,
                     pick_ball: &mut state.pick_ball,
+                    ball_job_running: state.ball_job_running,
                     snap: &snap,
                     cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
                     // The popup's place and size are rows of the panel's own
@@ -422,6 +449,7 @@ fn render_inner(
             .inner;
         cfg_changed = out.changed;
         refresh_cameras = out.refresh_cameras;
+        auto_calibrate_clicked = out.auto_calibrate;
         if out.save {
             let draft = state.draft.clone();
             app_ctx.update_settings(|s| s.putting.native_putting = draft);
@@ -441,6 +469,9 @@ fn render_inner(
 
     if refresh_cameras {
         start_camera_scan(state, ctx);
+    }
+    if auto_calibrate_clicked {
+        start_auto_calibrate(app_ctx, tracker, state, ctx);
     }
 
     // ------------------------------------------------------------------
@@ -652,8 +683,8 @@ fn draw_camera_view(
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        // Clicks while a measurement runs are ignored: one pick at a time.
-        if response.clicked() && !state.ball_pick_running {
+        // Clicks while a measurement runs are ignored: one job at a time.
+        if response.clicked() && !state.ball_job_running {
             if let Some(pos) = response.interact_pointer_pos() {
                 pick_ball_at(app_ctx, state, snap, rect, pos, ctx);
             }
@@ -814,8 +845,8 @@ fn draw_camera_view(
                 );
             }
 
-            if picking {
-                let hint = if state.ball_pick_running {
+            if picking || state.ball_job_running {
+                let hint = if state.ball_job_running {
                     "Measuring the ball…"
                 } else {
                     "Click directly on the ball in the camera view"
@@ -893,6 +924,74 @@ fn draw_camera_view(
     }
 }
 
+/// Runs one ball-calibration job on a background thread under `crash::guard`.
+/// At most one job runs at a time; `render_inner` polls `state.ball_job_result`.
+fn spawn_ball_job(
+    state: &mut PuttingWindowState,
+    ctx: &egui::Context,
+    name: &'static str,
+    panic_msg: &'static str,
+    miss: BallJobOutcome,
+    work: impl FnOnce() -> BallJobOutcome + Send + 'static,
+) {
+    if state.ball_job_running {
+        return;
+    }
+    state.ball_job_running = true;
+    let slot = Arc::clone(&state.ball_job_result);
+    let repaint = ctx.clone();
+    let res = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let outcome = crate::crash::guard(work).unwrap_or_else(|_| {
+                crate::crash::log_warning(panic_msg);
+                miss
+            });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            repaint.request_repaint();
+        });
+    if res.is_err() {
+        state.ball_job_running = false;
+    }
+}
+
+/// Starts zero-input automatic ball calibration across the tracker's latest
+/// tracking-size frames on a worker thread.
+fn start_auto_calibrate(
+    app_ctx: &SharedContext,
+    tracker: &Arc<NativePuttingTracker>,
+    state: &mut PuttingWindowState,
+    ctx: &egui::Context,
+) {
+    if !tracker.is_running() {
+        app_ctx.show_snackbar("Start the camera first, then try Auto-Calibrate.", 3);
+        return;
+    }
+    let tracker = Arc::clone(tracker);
+    let cfg = state.draft.clone();
+    spawn_ball_job(
+        state,
+        ctx,
+        "putting-auto-calib",
+        "Auto-calibrate panicked; treated as no ball found.",
+        BallJobOutcome::NotFound { auto: true },
+        move || {
+            let (frames, w, h) = tracker.recent_tracking_frames(AUTO_CALIB_FRAMES);
+            if frames.is_empty() || w == 0 || h == 0 {
+                return BallJobOutcome::NoFrames;
+            }
+            let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            match auto_calibrate_sequence(&slices, w, h, &cfg) {
+                Some(found) => BallJobOutcome::Matched {
+                    result: found.ball,
+                    auto: true,
+                },
+                None => BallJobOutcome::NotFound { auto: true },
+            }
+        },
+    );
+}
+
 /// A click while picking the ball: the measurement — color and size from the
 /// newest frame — runs on a worker thread and `render_inner` polls its result.
 /// It is a few hundred ms on a real frame, far too long for the UI thread, and
@@ -919,7 +1018,7 @@ fn pick_ball_at(
         app_ctx.show_snackbar("The picture is not ready yet — try again in a moment.", 3);
         return;
     }
-    if state.ball_pick_running {
+    if state.ball_job_running {
         return;
     }
     // The click in tracking pixels: the contain-fit mapping the calibration
@@ -932,14 +1031,15 @@ fn pick_ball_at(
     ) else {
         return;
     };
-    state.ball_pick_running = true;
-    let slot = Arc::clone(&state.ball_pick_result);
-    let repaint = ctx.clone();
     let rgba = Arc::clone(&snap.rgba);
     let cfg = state.draft.clone();
-    let res = std::thread::Builder::new()
-        .name("putting-ball-pick".into())
-        .spawn(move || {
+    spawn_ball_job(
+        state,
+        ctx,
+        "putting-ball-pick",
+        "Ball pick panicked; treated as no ball found.",
+        BallJobOutcome::NotFound { auto: false },
+        move || {
             let (shrunk, w, h) = if (w, h) == tracking {
                 (None, w, h)
             } else {
@@ -947,25 +1047,15 @@ fn pick_ball_at(
                 (Some(small), sw, sh)
             };
             let src: &[u8] = shrunk.as_deref().unwrap_or(rgba.as_slice());
-            // A panic here is a bug in the matcher, not a reason to end the
-            // app over one calibration click: it is logged and read as a miss.
-            let outcome = crate::crash::guard(|| {
-                match auto_match_ball(src, w, h, click.0, click.1, &cfg) {
-                    Some(found) => BallPickOutcome::Matched(found),
-                    None => BallPickOutcome::NotFound,
-                }
-            })
-            .unwrap_or_else(|_| {
-                crate::crash::log_warning("Ball pick panicked; treated as no ball found.");
-                BallPickOutcome::NotFound
-            });
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-            repaint.request_repaint();
-        });
-    if res.is_err() {
-        // The thread never started: picking stays on, the click can be retried.
-        state.ball_pick_running = false;
-    }
+            match auto_match_ball(src, w, h, click.0, click.1, &cfg) {
+                Some(result) => BallJobOutcome::Matched {
+                    result,
+                    auto: false,
+                },
+                None => BallJobOutcome::NotFound { auto: false },
+            }
+        },
+    );
 }
 
 /// Color of a blob that does not count as ball.
@@ -1079,5 +1169,102 @@ mod tests {
             texts.iter().any(|(t, _)| t == "Hide Settings >>"),
             "panel toggle now reads Hide Settings >>"
         );
+    }
+
+    fn wait_for_ball_job(
+        app_ctx: &SharedContext,
+        tracker: &Arc<NativePuttingTracker>,
+        state: &mut PuttingWindowState,
+        egui_ctx: &egui::Context,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.ball_job_running && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = egui_ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inner(app_ctx, tracker, state, ctx, ui);
+                });
+            });
+        }
+        assert!(!state.ball_job_running, "ball job did not finish in time");
+    }
+
+    #[test]
+    fn auto_calibrate_runs_off_thread_and_applies_synthetic_ball() {
+        use nokhwa::utils::{FrameFormat, Resolution};
+        let _guard = crate::testdirs::TempDirGuard::new("putting-auto-calib");
+        let dir = _guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app_ctx = SharedContext::new_in_dir(dir, tx);
+        let tracker = Arc::new(NativePuttingTracker::new());
+        tracker.set_running_for_test(true);
+
+        // Synthetic scene: green mat with a bright orange ball inside the start zone.
+        let (w, h) = (320usize, 180usize);
+        let (cx, cy, r) = (255i32, 90i32, 16i32);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let d2 = (x - cx).pow(2) + (y - cy).pow(2);
+                if d2 <= r * r {
+                    rgb.extend_from_slice(&[245, 115, 25]);
+                } else {
+                    rgb.extend_from_slice(&[35, 95, 45]);
+                }
+            }
+        }
+        for _ in 0..3 {
+            tracker.push_recent_frame_for_test(nokhwa::Buffer::new(
+                Resolution::new(w as u32, h as u32),
+                &rgb,
+                FrameFormat::RAWRGB,
+            ));
+        }
+
+        let initial = NativePuttingConfig::default();
+        let mut state = PuttingWindowState::new(initial.clone());
+        state.cameras_loaded = true;
+        let egui_ctx = egui::Context::default();
+
+        start_auto_calibrate(&app_ctx, &tracker, &mut state, &egui_ctx);
+        assert!(state.ball_job_running, "job runs off the UI thread");
+
+        wait_for_ball_job(&app_ctx, &tracker, &mut state, &egui_ctx);
+        assert_ne!(
+            state.draft.hsv_min, initial.hsv_min,
+            "auto-calibration should update draft HSV range"
+        );
+        assert!(
+            state.draft.min_radius_px < r as f32 && state.draft.max_radius_px > r as f32,
+            "radius window should bracket the synthetic ball ({}..{} vs {r})",
+            state.draft.min_radius_px,
+            state.draft.max_radius_px
+        );
+    }
+
+    #[test]
+    fn auto_calibrate_disabled_when_off_and_reports_no_frames() {
+        let _guard = crate::testdirs::TempDirGuard::new("putting-auto-calib-empty");
+        let dir = _guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app_ctx = SharedContext::new_in_dir(dir, tx);
+        let tracker = Arc::new(NativePuttingTracker::new());
+        let initial = NativePuttingConfig::default();
+        let mut state = PuttingWindowState::new(initial.clone());
+        state.cameras_loaded = true;
+        let egui_ctx = egui::Context::default();
+
+        // Camera stopped: must not spawn a job.
+        start_auto_calibrate(&app_ctx, &tracker, &mut state, &egui_ctx);
+        assert!(!state.ball_job_running);
+
+        // Camera running with no frames: finishes with NoFrames, draft unchanged.
+        tracker.set_running_for_test(true);
+        start_auto_calibrate(&app_ctx, &tracker, &mut state, &egui_ctx);
+        assert!(state.ball_job_running);
+        wait_for_ball_job(&app_ctx, &tracker, &mut state, &egui_ctx);
+        assert_eq!(state.draft, initial);
     }
 }

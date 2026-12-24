@@ -44,6 +44,8 @@ pub struct PanelInput<'a> {
     /// "Pick Ball (Auto-Match)" is on: the window's next click in the picture
     /// is taken as the ball.
     pub pick_ball: &'a mut bool,
+    /// Whether a ball-calibration job (Pick Ball or Auto-Calibrate) is running.
+    pub ball_job_running: bool,
     pub snap: &'a TrackerSnapshot,
     /// Index and name of each camera, `None` while they are looked for.
     pub cameras: Option<&'a [(u32, String)]>,
@@ -62,6 +64,7 @@ pub struct PanelOutput {
     pub refresh_cameras: bool,
     pub save: bool,
     pub revert: bool,
+    pub auto_calibrate: bool,
 }
 
 pub fn show(ui: &mut egui::Ui, mut input: PanelInput) -> PanelOutput {
@@ -167,7 +170,7 @@ fn sections(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
     }
 
     panel::group(ui, "Tracking");
-    ball_detection(ui, input);
+    ball_detection(ui, input, out);
     zones(ui, input.cfg);
     speed(ui, input.cfg, input.calib_auto, input.calib, input.ctx, input.snap);
 
@@ -292,7 +295,7 @@ fn camera(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
     }
 }
 
-fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput) {
+fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
     let (ctx, cfg, picker) = (input.ctx, &mut *input.cfg, &mut *input.ball_picker);
     let seen = seen_ball(ui.ctx(), input.snap);
     let summary = match seen {
@@ -310,25 +313,49 @@ fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput) {
         // Its rows come and go, see `panel::section`.
         ui.scope(|ui| picker.show(ui, ctx, cfg));
         let pick = &mut *input.pick_ball;
-        let text = if *pick {
+        let pick_text = if *pick {
             "Cancel Picking"
         } else {
             "Pick Ball (Auto-Match)"
         };
-        let button = if *pick {
-            theme::accent_button(ui.ctx(), text)
+        let pick_button = if *pick {
+            theme::accent_button(ui.ctx(), pick_text)
         } else {
-            egui::Button::new(text)
+            egui::Button::new(pick_text)
         };
-        let size = egui::vec2(ui.available_width(), 28.0);
-        if ui
-            .add_sized(size, button)
-            .on_hover_text("Then click directly on the ball in the camera view: color and size are set from it.")
-            .clicked()
-        {
-            *pick = !*pick;
-        }
-        if *pick {
+        let gap = ui.spacing().item_spacing.x;
+        let btn_w = ((ui.available_width() - gap) / 2.0).max(0.0);
+        let btn_size = egui::vec2(btn_w, 28.0);
+        let auto_enabled = input.snap.running && !input.ball_job_running;
+        let auto_disabled_reason = if !input.snap.running {
+            "Start the camera first"
+        } else {
+            "Measuring the ball…"
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized(btn_size, pick_button.truncate())
+                .on_hover_text("Then click directly on the ball in the camera view: color and size are set from it.")
+                .clicked()
+            {
+                *pick = !*pick;
+            }
+            let auto_resp = ui
+                .add_enabled_ui(auto_enabled, |ui| {
+                    ui.add_sized(btn_size, egui::Button::new("Auto-Calibrate").truncate())
+                })
+                .inner
+                .on_hover_text(
+                    "Finds the ball by itself — no click needed. Works best with one ball in view.",
+                )
+                .on_disabled_hover_text(auto_disabled_reason);
+            if auto_resp.clicked() {
+                out.auto_calibrate = true;
+            }
+        });
+        if input.ball_job_running {
+            panel::note(ui, "Measuring the ball…");
+        } else if *pick {
             panel::note(ui, "Click directly on the ball in the camera view");
         }
         for (i, label, max, hover) in [
@@ -933,6 +960,7 @@ mod tests {
                                 calib: &mut calib_state,
                                 ball_picker: &mut picker,
                                 pick_ball: &mut false,
+                                ball_job_running: false,
                                 snap: &snap,
                                 cameras: Some(&cameras),
                                 place_controls: None,
@@ -993,6 +1021,7 @@ mod tests {
                         calib: &mut calib_state,
                         ball_picker: &mut picker,
                         pick_ball: &mut false,
+                        ball_job_running: false,
                         snap: &TrackerSnapshot::default(),
                         cameras: Some(&[]),
                         place_controls: None,
@@ -1126,6 +1155,7 @@ mod tests {
                         calib: &mut calib_state,
                             ball_picker: &mut BallPicker::default(),
                             pick_ball: &mut false,
+                            ball_job_running: false,
                             snap,
                             cameras: Some(&[]),
                             place_controls: None,
@@ -1203,5 +1233,97 @@ mod tests {
             ..snap(3.0, 3.0)
         };
         assert_eq!(rate_warning(&starting), None);
+    }
+
+    #[test]
+    fn auto_calibrate_button_respects_camera_and_job_state() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("auto-calib-btn");
+        let dir = temp_guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app_ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let ctx = egui::Context::default();
+        panel::set_all_open(&ctx, &["ball"], true);
+        let mut cfg = NativePuttingConfig::default();
+        let mut controls = CameraControlsPanel::default();
+        let mut calib_state = CalibState::new();
+        let mut picker = BallPicker::default();
+        let mut pick_ball = false;
+        let mut run = |running: bool, job_running: bool, events: Vec<egui::Event>| {
+            let snap = TrackerSnapshot {
+                running,
+                ..TrackerSnapshot::default()
+            };
+            let mut auto_clicked = false;
+            let mut btn_pos = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input = PanelInput {
+                        ctx: &app_ctx,
+                        cfg: &mut cfg,
+                        controls: &mut controls,
+                        calib_auto: &mut true,
+                        calib: &mut calib_state,
+                        ball_picker: &mut picker,
+                        pick_ball: &mut pick_ball,
+                        ball_job_running: job_running,
+                        snap: &snap,
+                        cameras: Some(&[]),
+                        place_controls: None,
+                        place_window: None,
+                    };
+                    let out = show(ui, input);
+                    auto_clicked = out.auto_calibrate;
+                });
+            });
+            for s in &output.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if t.galley.text() == "Auto-Calibrate" {
+                        btn_pos = Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            (auto_clicked, btn_pos.expect("Auto-Calibrate button"))
+        };
+        let click = |pos| {
+            [
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+
+        // Disabled when camera is off.
+        let (_, pos) = run(false, false, Vec::new());
+        let (clicked, _) = run(false, false, click(pos).to_vec());
+        assert!(!clicked, "must ignore clicks while camera is off");
+
+        // Disabled while a ball job is already running.
+        let (clicked, _) = run(true, true, click(pos).to_vec());
+        assert!(!clicked, "must ignore clicks while a job is running");
+
+        // Enabled when camera runs and no job runs.
+        let (_, pos) = run(true, false, Vec::new());
+        let (clicked, _) = run(true, false, click(pos).to_vec());
+        assert!(clicked, "clicking enabled Auto-Calibrate fires out.auto_calibrate");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
