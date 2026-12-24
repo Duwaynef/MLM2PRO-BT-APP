@@ -1,8 +1,8 @@
 //! Native Rust putting tracker window (separate native OS viewport).
 
-use crate::putting_tracker::ball_match::auto_match_ball;
+use crate::putting_tracker::ball_match::{auto_match_ball, BallMatchResult};
 use crate::putting_tracker::calib::{display_to_tracking, CalibMode, CalibState};
-use crate::putting_tracker::{NativePuttingConfig, NativePuttingTracker, TrackerState};
+use crate::putting_tracker::{shrink_rgba_to, NativePuttingConfig, NativePuttingTracker, TrackerState};
 use crate::state::SharedContext;
 use crate::ui::ball_picker::BallPicker;
 use crate::ui::camera_controls::CameraControlsPanel;
@@ -15,6 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type CameraScanSlot = Arc<Mutex<Option<Vec<(u32, String)>>>>;
+
+/// What a ball pick's worker thread measured. `Matched` carries the result in
+/// tracking pixels — the draft's own units; `NotFound` is a click with no ball
+/// under it (and a panicked measurement, logged as such).
+enum BallPickOutcome {
+    Matched(BallMatchResult),
+    NotFound,
+}
+
+/// A running ball pick's result slot: `None` while the worker runs.
+type BallPickSlot = Arc<Mutex<Option<BallPickOutcome>>>;
 
 pub struct PuttingWindowState {
     /// Draft config (what the UI edits).
@@ -41,6 +52,11 @@ pub struct PuttingWindowState {
     pub ball_picker: BallPicker,
     /// "Pick Ball (Auto-Match)" is on: the next click in the picture is the ball.
     pub pick_ball: bool,
+    /// A ball pick's measurement runs on a worker thread (a few hundred ms on
+    /// a real frame — far too long for the UI thread): clicks are ignored
+    /// while it runs, and `render_inner` polls the result each frame.
+    ball_pick_running: bool,
+    ball_pick_result: BallPickSlot,
     /// The popup's screen, position and size, in the window's settings panel.
     pub place_controls: PlaceControls,
 }
@@ -63,6 +79,8 @@ impl PuttingWindowState {
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
             pick_ball: false,
+            ball_pick_running: false,
+            ball_pick_result: Arc::new(Mutex::new(None)),
             place_controls: PlaceControls::default(),
         }
     }
@@ -309,6 +327,42 @@ fn render_inner(
         start_camera_scan(state, ctx);
     }
 
+    // Poll a ball pick's worker thread the same way: apply its match to the
+    // draft when it lands, and keep repainting until it does.
+    let mut pick_applied = false;
+    if state.ball_pick_running {
+        let finished = state
+            .ball_pick_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(outcome) = finished {
+            state.ball_pick_running = false;
+            match outcome {
+                BallPickOutcome::Matched(found) => {
+                    // The match is already in tracking pixels — the draft's
+                    // own units — so there is no rescale.
+                    found.apply(&mut state.draft, 1.0);
+                    state.pick_ball = false;
+                    pick_applied = true;
+                    app_ctx.show_snackbar(
+                        format!(
+                            "Matched ball (~{:.0} px) — fine-tune below if needed",
+                            found.radius_px
+                        ),
+                        4,
+                    );
+                }
+                BallPickOutcome::NotFound => app_ctx.show_snackbar(
+                    "No ball found there — click the middle of the ball and try again.",
+                    4,
+                ),
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
     let mut snap = tracker.snapshot();
     // Already while the camera is being opened.
     snap.running |= tracker.is_running();
@@ -522,7 +576,7 @@ fn render_inner(
 
     // The camera picture with its overlays: the window's body, the Putting
     // page and the borderless popup all draw it from the one camera.
-    let picked_changed = draw_camera_view(app_ctx, state, ctx, ui, &snap, true);
+    draw_camera_view(app_ctx, state, ctx, ui, &snap, true);
 
     // ------------------------------------------------------------------
     // Act on buttons (after panels, to avoid borrow conflicts)
@@ -534,7 +588,7 @@ fn render_inner(
         tracker.stop_nonblocking();
         state.camera_controls.close();
     }
-    if (cfg_changed || picked_changed) && tracker.is_running() {
+    if (cfg_changed || pick_applied) && tracker.is_running() {
         tracker.update_config(state.draft.clone());
     }
 }
@@ -546,7 +600,7 @@ fn render_inner(
 ///
 /// `interactive` adds what only a configured view takes: the calibration
 /// clicks and their marks, and the ball picking. The popup draws the view
-/// without them. Returns whether the ball pick changed the draft.
+/// without them.
 fn draw_camera_view(
     app_ctx: &SharedContext,
     state: &mut PuttingWindowState,
@@ -554,8 +608,7 @@ fn draw_camera_view(
     ui: &mut egui::Ui,
     snap: &crate::putting_tracker::TrackerSnapshot,
     interactive: bool,
-) -> bool {
-    let mut picked_changed = false;
+) {
     // Preview area. While calibrating it takes clicks: a click lands in the
     // tracking picture — the same pixel space the tracker measures in.
     let calibrating = interactive && state.calib.mode != CalibMode::Off;
@@ -599,12 +652,10 @@ fn draw_camera_view(
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if response.clicked() {
+        // Clicks while a measurement runs are ignored: one pick at a time.
+        if response.clicked() && !state.ball_pick_running {
             if let Some(pos) = response.interact_pointer_pos() {
-                pick_ball_at(app_ctx, state, snap, rect, pos);
-                if !state.pick_ball {
-                    picked_changed = true;
-                }
+                pick_ball_at(app_ctx, state, snap, rect, pos, ctx);
             }
         }
     }
@@ -764,8 +815,13 @@ fn draw_camera_view(
             }
 
             if picking {
+                let hint = if state.ball_pick_running {
+                    "Measuring the ball…"
+                } else {
+                    "Click directly on the ball in the camera view"
+                };
                 let text = painter.layout(
-                    "Click directly on the ball in the camera view".to_string(),
+                    hint.to_string(),
                     egui::FontId::proportional(16.0),
                     theme::video_text(),
                     (disp_w - 24.0).max(120.0),
@@ -835,56 +891,80 @@ fn draw_camera_view(
             }
         }
     }
-    picked_changed
 }
 
-/// A click while picking the ball: match color and size from the newest frame
-/// and put them into the draft. Picking ends on a match; a miss says why and
-/// keeps picking.
+/// A click while picking the ball: the measurement — color and size from the
+/// newest frame — runs on a worker thread and `render_inner` polls its result.
+/// It is a few hundred ms on a real frame, far too long for the UI thread, and
+/// it measures the picture the tracker measures in: the preview is shrunk to
+/// the tracking size first, the way the camera shrinks its own frames, so the
+/// calibration sees exactly the pixels the detector sees (the draft's radius
+/// limits are in those pixels too — no rescale on the way back). Clicks while
+/// it runs are ignored; picking stays on until the match lands.
 fn pick_ball_at(
     app_ctx: &SharedContext,
     state: &mut PuttingWindowState,
     snap: &crate::putting_tracker::TrackerSnapshot,
     rect: egui::Rect,
     pos: egui::Pos2,
+    ctx: &egui::Context,
 ) {
     let (w, h) = (snap.width as usize, snap.height as usize);
     if w == 0 || h == 0 || snap.rgba.len() != w * h * 4 {
         app_ctx.show_snackbar("Start the camera first, then click the ball.", 3);
         return;
     }
-    // The click in frame pixels: the picture is contain-fit in the rect.
-    let size = (w as f32, h as f32);
-    let Some(frame_pt) = display_to_tracking(
+    let tracking = (snap.tracking_size.0 as usize, snap.tracking_size.1 as usize);
+    if tracking.0 == 0 || tracking.1 == 0 {
+        app_ctx.show_snackbar("The picture is not ready yet — try again in a moment.", 3);
+        return;
+    }
+    if state.ball_pick_running {
+        return;
+    }
+    // The click in tracking pixels: the contain-fit mapping the calibration
+    // marks use, straight into the size the tracker measures in.
+    let Some(click) = display_to_tracking(
         (pos.x - rect.min.x, pos.y - rect.min.y),
         (rect.width(), rect.height()),
-        size,
-        size,
+        (w as f32, h as f32),
+        (tracking.0 as f32, tracking.1 as f32),
     ) else {
         return;
     };
-    match auto_match_ball(&snap.rgba, w, h, frame_pt.0, frame_pt.1, &state.draft) {
-        Some(found) => {
-            // The tracker measures in a smaller picture than the frame.
-            let scale = if snap.tracking_size.1 > 0.0 {
-                snap.tracking_size.1 / h as f32
+    state.ball_pick_running = true;
+    let slot = Arc::clone(&state.ball_pick_result);
+    let repaint = ctx.clone();
+    let rgba = Arc::clone(&snap.rgba);
+    let cfg = state.draft.clone();
+    let res = std::thread::Builder::new()
+        .name("putting-ball-pick".into())
+        .spawn(move || {
+            let (shrunk, w, h) = if (w, h) == tracking {
+                (None, w, h)
             } else {
-                1.0
+                let (small, sw, sh) = shrink_rgba_to(&rgba, (w, h), tracking.1);
+                (Some(small), sw, sh)
             };
-            found.apply(&mut state.draft, scale);
-            state.pick_ball = false;
-            app_ctx.show_snackbar(
-                format!(
-                    "Matched ball (~{:.0} px) — fine-tune below if needed",
-                    found.radius_px * scale
-                ),
-                4,
-            );
-        }
-        None => app_ctx.show_snackbar(
-            "No ball found there — click the middle of the ball and try again.",
-            4,
-        ),
+            let src: &[u8] = shrunk.as_deref().unwrap_or(rgba.as_slice());
+            // A panic here is a bug in the matcher, not a reason to end the
+            // app over one calibration click: it is logged and read as a miss.
+            let outcome = crate::crash::guard(|| {
+                match auto_match_ball(src, w, h, click.0, click.1, &cfg) {
+                    Some(found) => BallPickOutcome::Matched(found),
+                    None => BallPickOutcome::NotFound,
+                }
+            })
+            .unwrap_or_else(|_| {
+                crate::crash::log_warning("Ball pick panicked; treated as no ball found.");
+                BallPickOutcome::NotFound
+            });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            repaint.request_repaint();
+        });
+    if res.is_err() {
+        // The thread never started: picking stays on, the click can be retried.
+        state.ball_pick_running = false;
     }
 }
 

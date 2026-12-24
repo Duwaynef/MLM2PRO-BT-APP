@@ -379,6 +379,28 @@ pub fn decode_at_least(
     Ok(size)
 }
 
+/// Shrink an RGBA8 frame to `height` through RGB24 — the path the camera's
+/// frames take — returning the new RGBA frame and its size. For code that
+/// holds an RGBA picture (a tracker snapshot) and needs the exact pixels the
+/// detector sees in the tracking size.
+pub fn shrink_rgba_to(
+    rgba: &[u8],
+    (w, h): (usize, usize),
+    height: usize,
+) -> (Vec<u8>, usize, usize) {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut small = Vec::new();
+    let (sw, sh) = shrink_rgb(&rgb, (w, h), height, &mut small);
+    let mut out = Vec::with_capacity(sw * sh * 4);
+    for px in small.as_chunks::<3>().0 {
+        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    (out, sw, sh)
+}
+
 /// Unpack `image` to RGB24 in full size.
 pub fn decode_full(image: &Buffer, out: &mut Vec<u8>) -> Result<(), String> {
     let Resolution { width_x, height_y } = image.resolution();

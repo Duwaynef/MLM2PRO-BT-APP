@@ -28,6 +28,7 @@ pub use camera::{
     NativePuttingTracker, PuttClip, PuttShot, ReplayCallback, ShotCallback, TrackerSnapshot,
 };
 pub use capture::{choose_mode, CameraMode};
+pub(crate) use capture::shrink_rgba_to;
 pub use controls::{
     CameraControl, CameraControls, ControlKind, ControlState, ControlValues, AUTO_EXPOSURE,
     EXPOSURE_MANUAL,

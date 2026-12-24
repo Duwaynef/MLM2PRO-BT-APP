@@ -1086,6 +1086,14 @@ fn ball_hsv_envelope(
 ) -> (u8, u8, u8, u8, u8, u8, bool) {
     let (bcx, bcy, br) = ball;
     let r2 = (br * 0.95).max(0.0).powi(2);
+    // Only the ball's own box (centre ± 1.3 r, the widest the disc and its
+    // rim reach): the envelope says nothing about the rest of the frame, and
+    // a whole-frame scan per frame is most of the envelope's cost.
+    let reach = (1.3 * br.max(0.0)).ceil() as i32;
+    let bx0 = ((bcx - reach as f32).floor().max(0.0)) as usize;
+    let bx1 = ((bcx + reach as f32).ceil().min(w as f32 - 1.0)) as usize;
+    let by0 = ((bcy - reach as f32).floor().max(0.0)) as usize;
+    let by1 = ((bcy + reach as f32).ceil().min(h as f32 - 1.0)) as usize;
     let (mut v_lo, mut v_hi, mut s_lo, mut s_hi) = (255u8, 0u8, 255u8, 0u8);
     let (mut h_lo, mut h_hi, mut h_wraps) = (255u8, 0u8, false);
     let mut any = false;
@@ -1093,9 +1101,9 @@ fn ball_hsv_envelope(
         let mut vs: Vec<u8> = Vec::new();
         let mut ss: Vec<u8> = Vec::new();
         let mut hs: Vec<u8> = Vec::new();
-        for ry in 0..h {
+        for ry in by0..=by1 {
             let dy = ry as f32 - bcy;
-            for x in 0..w {
+            for x in bx0..=bx1 {
                 let dx = x as f32 - bcx;
                 if dx * dx + dy * dy <= r2 {
                     let i = (ry * w + x) * 3;
@@ -1267,6 +1275,11 @@ fn clean_background(
         let mut best: Option<CleanBest> = None;
         for &(sv_step, h_step) in &CLEAN_STEPS {
             for (cmin, cmax) in tighten_candidates(*hsv_min, *hsv_max, white, sv_step, h_step) {
+                // The cheap envelope check first: a move it refuses never
+                // pays for a mask build to measure.
+                if !move_keeps_ball_envelope(cmin, cmax, *hsv_min, *hsv_max, env) {
+                    continue;
+                }
                 cfg.hsv_min = cmin;
                 cfg.hsv_max = cmax;
                 let (cs, cd, bcirc, ok) =
@@ -1275,9 +1288,6 @@ fn clean_background(
                     continue;
                 }
                 if bcirc.is_none_or(|c| c < circ_floor) {
-                    continue;
-                }
-                if !move_keeps_ball_envelope(cmin, cmax, *hsv_min, *hsv_max, env) {
                     continue;
                 }
                 let removed = cur_stray - cs;
@@ -1321,6 +1331,10 @@ fn clean_background(
             let mut best: Option<CleanBest> = None;
             for &(sv_step, h_step) in &CLEAN_STEPS {
                 for (cmin, cmax) in tighten_candidates(*hsv_min, *hsv_max, white, sv_step, h_step) {
+                    // The cheap envelope check first (as in phase 1).
+                    if !move_keeps_ball_envelope(cmin, cmax, *hsv_min, *hsv_max, env) {
+                        continue;
+                    }
                     cfg.hsv_min = cmin;
                     cfg.hsv_max = cmax;
                     let (cs, cd, bcirc, ok) =
@@ -1329,9 +1343,6 @@ fn clean_background(
                         continue;
                     }
                     if bcirc.is_none_or(|c| c < circ_floor) {
-                        continue;
-                    }
-                    if !move_keeps_ball_envelope(cmin, cmax, *hsv_min, *hsv_max, env) {
                         continue;
                     }
                     let (cl_min, cl_max) =
