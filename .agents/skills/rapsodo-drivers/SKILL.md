@@ -5,6 +5,8 @@ description: "Source layout and code notes for the Rapsodo drivers (wire-protoco
 
 # Rapsodo drivers
 
+**Shared-code rule (AGENTS.md):** a FW 6 MLM2PRO and an MLM2XPRO both run the V3 engine. Before editing `mlm2pro/`, `mlm2xpro/` or an identity-gated branch in `v3/`, confirm the change is for that device only and note the evidence; anything both can use goes in shared code with one set of settings/rows. Device gates need evidence, not assumptions. Exception: putting (`"PT"`) is MLM2XPRO-only.
+
 They live under `src/launch_monitor/mlm/`; shared by both: `ids.rs` (service UUID, static values, RDC port, USB address/subnet, air defaults), `gatt_table.rs` (every characteristic UUID of the 3rd-party, native and V3 dialects; the driver modules re-export them under their old names), `wifi_fields.rs` (the Settings page's Wi-Fi picker/name/password fields of both units), `connected_unit.rs` (the V3 connected-unit line both panels show), `file_transfer.rs`, `format.rs`, `native_format.rs`, `profile.rs`, `curvezmq/`, `bootstrap/`.
 
 ## MLM2PRO (`src/launch_monitor/mlm/mlm2pro/`)
