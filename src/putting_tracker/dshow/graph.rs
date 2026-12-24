@@ -822,10 +822,7 @@ fn cap_line(
     } else {
         "size unknown".to_string()
     };
-    let interval = cap.interval.map_or_else(
-        || "interval unknown".to_string(),
-        |i| format!("interval {i}"),
-    );
+    let interval = modes::interval_log_text(cap.interval);
     let verdict = cap.skip.map_or_else(
         || "accepted".to_string(),
         |skip| format!("skipped: {}", skip.label()),

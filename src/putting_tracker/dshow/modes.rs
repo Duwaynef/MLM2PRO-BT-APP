@@ -268,6 +268,20 @@ pub fn effective_interval(interval: Interval) -> Interval {
     }
 }
 
+/// The frame-period part of a capability's log line: the driver's own number,
+/// or — when the driver's is not a real one — what was assumed instead, so the
+/// log says why an unknown-interval mode was accepted rather than skipped.
+#[must_use]
+pub fn interval_log_text(interval: Option<Interval>) -> String {
+    match interval {
+        None => "interval unknown".to_string(),
+        Some(i) if !interval_is_known(i) => {
+            format!("interval {i} unknown, assumed 30 fps")
+        }
+        Some(i) => format!("interval {i}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +416,18 @@ mod tests {
         assert_eq!(interval_to_fps(effective_interval(-5)), 30);
         assert_eq!(interval_to_fps(effective_interval(i64::MAX)), 30);
         assert_eq!(effective_interval(83_333), 83_333);
+        // The log line says what was assumed, so an unknown-interval mode
+        // reads as accepted at 30 fps instead of a skip.
+        assert_eq!(interval_log_text(None), "interval unknown");
+        assert_eq!(interval_log_text(Some(83_333)), "interval 83333");
+        assert_eq!(
+            interval_log_text(Some(0)),
+            "interval 0 unknown, assumed 30 fps"
+        );
+        assert_eq!(
+            interval_log_text(Some(i64::MAX)),
+            format!("interval {} unknown, assumed 30 fps", i64::MAX)
+        );
         assert!(!interval_is_known(0));
         assert!(interval_is_known(333_333));
     }
