@@ -2615,7 +2615,7 @@ const CARD_SECTIONS = {
     article: "putting-card",
     title: "putting-title",
     dot: "dot-putting",
-    fullName: "Putting",
+    fullName: "Webcam Putting",
     // Putting has no status banner of its own: its dot carries the state its
     // pill shows, Enabled in the ok colour and Disabled in the idle grey.
     status: () => (state && state.putting && state.putting.master ? (state.putting.enabled ? "Enabled" : "Disabled") : "Disabled"),

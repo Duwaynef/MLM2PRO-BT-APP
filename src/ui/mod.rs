@@ -4736,7 +4736,7 @@ mod tests {
         let (_, drawn) = test.window(MAIN);
         let has = |t: &str| drawn.iter().any(|d| d.text == t);
         assert!(!has("HAND:"), "the top bar hides the cards");
-        assert!(has("Putting"), "the chips carry the short names");
+        assert!(has("Webcam Putting"), "the chips carry the short names");
         test.egui_ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::new("home_chip_popup"),
@@ -6138,7 +6138,7 @@ mod tests {
                 .application_settings
                 .cockpit_rail_collapsed
         );
-        for label in ["Home", "Settings", "Help", "Putting Cam", "Putting"] {
+        for label in ["Home", "Settings", "Help", "Putting Cam", "Webcam Putting"] {
             assert!(
                 main_has(&test, label) || main_shows(&test, label),
                 "expanded shows {label}"
@@ -6160,7 +6160,7 @@ mod tests {
             "Help",
             "Shot Replays",
             "Putting Cam",
-            "Putting",
+            "Webcam Putting",
         ] {
             assert!(!main_has(&test, label), "collapsed hides {label}");
         }
@@ -6945,7 +6945,7 @@ mod tests {
             .expect("the monitor chip");
         let put = drawn
             .iter()
-            .find(|d| d.text == "Putting" && d.rect.min.y > 300.0)
+            .find(|d| d.text == "Webcam Putting" && d.rect.min.y > 300.0)
             .expect("the putting chip");
         assert!(
             sim.rect.max.y < mon.rect.min.y && mon.rect.max.y < put.rect.min.y,
@@ -7043,7 +7043,11 @@ mod tests {
             for (chip_name, expected_chip, expected_text) in [
                 ("Simulator", crate::ui::home::HomeChip::Simulator, "Connect"),
                 ("MLM2PRO", crate::ui::home::HomeChip::Monitor, "Connect"),
-                ("Putting", crate::ui::home::HomeChip::Putting, "Putting"),
+                (
+                    "Webcam Putting",
+                    crate::ui::home::HomeChip::Putting,
+                    "Webcam Putting",
+                ),
             ] {
                 let rect = find_chip(&test, chip_name);
                 click_at(&mut test, rect.center());

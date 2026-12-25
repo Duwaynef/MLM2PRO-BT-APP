@@ -641,7 +641,7 @@ pub fn putting_card(
         cards_open,
         "putting",
         |ui| {
-            card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
+            card_header_row(ui, "Webcam Putting", HomeChip::Putting, !cards_open, |ui| {
                 // Enable Webcam Putting (the master switch) off: "Off", nothing
                 // else; with it on the pill shows whether putting is running.
                 let (label, color) = if !state.settings.putting.putting_enabled {
@@ -654,9 +654,12 @@ pub fn putting_card(
                 theme::pill(ui, label, color);
             });
             ui.add_space(6.0);
+            // The bar's own state with the master switch on; with it off the
+            // card says so, and a monitor that putts from its own unit reads
+            // as using that putting (status.rs: the one decision table).
             let bar = state
                 .putting_bar
-                .shown(state.settings.putting.putting_enabled);
+                .shown(state.active_monitor, state.settings.putting.putting_enabled);
             theme::status_banner_toned(ui, bar.phrase(), bar.tone(), 16.0, |_ui, _bg| {}, "");
         },
         |ui| {
@@ -2045,7 +2048,7 @@ pub fn status_chips(
     } else {
         format!("{} {}", state.lm_battery, state.lm_rssi)
     };
-    let put_name = "Putting";
+    let put_name = "Webcam Putting";
     let put_info = if state.putting_enabled { "On" } else { "Off" };
     let badge = if state.tournament.active() {
         "T"

@@ -109,7 +109,7 @@ The message under **Enable Connector Relay** explains why. On **Linux**, ports b
 **Putts are detected but do not reach the simulator**
 
 - Putts are only sent when the **putter is selected** in the simulator (**CLUB: PT** on the **Simulator Software** card). For testing, turn on **Allow Test Putts Without Putter**.
-- Make sure **Enable Webcam Putting** is ticked in **Settings** -> **Putting** and the **Putting** card says **Enabled**. If not, click **Connect** on the Putting card.
+- Make sure **Enable Webcam Putting** is ticked in **Settings** -> **Putting** and the **Webcam Putting** card says **Enabled**. If not, click **Connect** on that card.
 
 **Putts go the wrong way, or too short / long**
 
