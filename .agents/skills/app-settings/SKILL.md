@@ -1,6 +1,6 @@
 ---
 name: app-settings
-description: "Code notes for settings and the Settings page. Load before adding, changing or debugging: Settings.json, a setting or settings key, settings.rs, settings_upgrade.rs, CURRENT_VERSION, upgrade step, export/import, Restore Defaults, restore button, Undo bar, settings draft, live save, TextEdits, typed box, form.rs, settings rows, switching the launch monitor."
+description: "Code notes for settings and the Settings page. Load before changing: Settings.json, settings keys, settings.rs, settings_upgrade.rs, CURRENT_VERSION, export/import, Restore Defaults, Undo bar, settings draft, form.rs, settings rows, launch monitor switch."
 ---
 
 # Settings

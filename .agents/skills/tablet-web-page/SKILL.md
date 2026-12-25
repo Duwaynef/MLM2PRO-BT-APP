@@ -1,6 +1,6 @@
 ---
 name: tablet-web-page
-description: "Code notes for the phone and tablet web page in src/web/. Load before reading or changing anything about: phone page, tablet page, web page, web server, pairing, pairing code, QR code, session cookie, HTTPS, HTTPS handoff, handoff code, certificate, CSP, SSE, dto.rs, actions.rs, specs.rs, phone settings, app.js, app.css, index.html, WebManager, device theme, device contrast, This device block, appearance palette table, video window swipe, tap video."
+description: "Code notes for the phone and tablet web page in src/web/. Load before changing: phone/tablet page, web server, pairing, QR code, session cookie, HTTPS handoff, CSP, SSE, dto.rs, actions.rs, specs.rs, app.js, app.css, index.html, WebManager, device theme/contrast, appearance palette table."
 ---
 
 # Tablet web page (opt-in, `src/web/`)

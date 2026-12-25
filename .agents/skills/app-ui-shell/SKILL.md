@@ -1,6 +1,6 @@
 ---
 name: app-ui-shell
-description: "Code notes for the desktop UI and video playback. Load before reading or changing: src/ui/, a window or popup, Home page, Simulator card, status banner, Tournament badge, Last Shot, replay player, replay browser, video tiles, ffmpeg, video decode, window position or scale, Wayland/XWayland, simulator chooser, putting side panel, MonitorUiPanel, pending switch, themes, layout or sizing."
+description: "Code notes for the desktop UI and video playback. Load before changing: src/ui/, windows, popups, Home page, Simulator card, status banner, Last Shot, replay player/browser, ffmpeg, video decode, window position/scale, Wayland/XWayland, simulator chooser, putting side panel, themes, layout."
 ---
 
 # UI

@@ -1,6 +1,6 @@
 ---
 name: rapsodo-drivers
-description: "Source layout and code notes for the Rapsodo drivers (wire-protocol constants are in mlm2pro-protocol). Load before reading or changing: MLM2PRO, MLM2XPRO, XPRO, src/launch_monitor/mlm/, native Wi-Fi driver, 3rd-party BLE, rdc_zmq, curvezmq, RHost, file transfer, alignment window, Tracking Mode, USB mode, RNDIS, macOS USB bridge, TetherKit, link profile, Wi-Fi password, RDC debug env variables."
+description: "Source layout and code notes for the Rapsodo drivers (wire protocol is in mlm2pro-protocol). Load before changing: MLM2PRO, MLM2XPRO, src/launch_monitor/mlm/, native Wi-Fi driver, 3rd-party BLE, rdc_zmq, curvezmq, file transfer, alignment window, USB mode/RNDIS, macOS USB bridge, link profile, RDC debug env variables."
 ---
 
 # Rapsodo drivers
