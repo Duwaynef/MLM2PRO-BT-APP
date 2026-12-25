@@ -4,9 +4,11 @@
 //! pill that says whether the ball is found, out of the area, or ready.
 //!
 //! Safety catch: the camera stops and the window closes at once on a shot
-//! (processing), a disarm and a disconnect, whatever the settings say. Off by
-//! default. The popup has no buttons of its own: its place, close delay and
-//! stay-open come from the Settings page.
+//! (processing), a disarm and a disconnect, whatever the settings say. On by
+//! default. The popup is borderless, like the other video windows: drag the
+//! picture to move it, the x in its corner closes it, and its edges and
+//! corners resize it. It carries no configuration buttons of its own: its
+//! place, close delay and stay-open come from the Settings page.
 
 use crate::launch_monitor::mlm::fw6::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
 use crate::launch_monitor::mlm::fw6::alignment_window::pumps::{stream_dims, CameraStartGate};
@@ -158,7 +160,7 @@ pub fn settings_rows(
     );
     note(
         ui,
-        "Off by default. Opens while the unit waits for the ball and closes on a shot, disarm or disconnect.",
+        "On by default. Opens while the unit waits for the ball and closes on a shot, disarm or disconnect.",
     );
     dirty
 }
@@ -342,14 +344,24 @@ impl BallVideo {
         } else {
             Linger::Secs(identity.ball_video_close_delay(&state.settings))
         };
+        // A GUI-verification knob, and nothing else: with MLM2PRO_FAKE_BALL_VIDEO
+        // set the popup behaves as an armed FW 6 unit over the V3 LAN link
+        // waiting for a ball, so the window itself can be checked without the
+        // unit. There is no camera stream behind it — the pump's status
+        // stands in for the picture — and no camera is ever asked for.
+        let fake = std::env::var_os("MLM2PRO_FAKE_BALL_VIDEO").is_some();
         let wants = Wants {
             enabled: identity.show_ball_position_video(&state.settings),
-            lan_v3: state.mlm2pro().v3_lan_connected,
+            lan_v3: state.mlm2pro().v3_lan_connected || fake,
             blocked: state.mlm2pro().v3_popup_blocked,
-            waiting: wait.waiting(),
+            waiting: wait.waiting() || fake,
             ready: wait.ball == BallState::Locked,
             alignment_open,
-            linger,
+            linger: if fake {
+                Linger::UntilNotWaiting
+            } else {
+                linger
+            },
         };
         let open = self.wants_open(&wants, now);
         if let Some(line) = self.decision_line(open, &wants) {
@@ -371,7 +383,7 @@ impl BallVideo {
         }
         self.window.take_if(|window| !window.follows(&place));
         let window = self.window.get_or_insert_with(|| {
-            PlacedWindow::open(
+            PlacedWindow::open_borderless(
                 egui_ctx,
                 TITLE,
                 false,
@@ -405,15 +417,20 @@ impl BallVideo {
         } = self;
         let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |ctx, ui| {
             save(window.track(ctx));
+            // Up to the edges of the window, past the margin of its panel: the
+            // picture fills the borderless window, as the other video popups
+            // do.
+            let area = ctx.screen_rect();
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            ui.set_clip_rect(area);
             let palette = theme::Palette::of(ctx);
-            let rect = ui.available_rect_before_wrap();
             ui.painter()
-                .rect_filled(rect, 0.0, theme::video_bg(&palette));
+                .rect_filled(area, 0.0, theme::video_bg(&palette));
             if let Some(frame) = pump.next_frame() {
                 upload_texture(ctx, vp_key, tex, size, &frame);
             }
-            let stage = fit_aspect_inside(rect, GS_SENSOR_W as f32 / GS_SENSOR_H as f32);
-            ui.allocate_rect(rect, egui::Sense::hover());
+            let stage = fit_aspect_inside(area, GS_SENSOR_W as f32 / GS_SENSOR_H as f32);
+            ui.allocate_rect(area, egui::Sense::hover());
             match tex.as_ref() {
                 Some(tex) => {
                     ui.painter().image(
@@ -435,7 +452,7 @@ impl BallVideo {
                 None => {
                     let text = error.clone().unwrap_or_else(|| pump.status().label());
                     ui.painter().text(
-                        rect.center(),
+                        area.center(),
                         egui::Align2::CENTER_CENTER,
                         text,
                         egui::FontId::proportional(14.0),
@@ -445,8 +462,39 @@ impl BallVideo {
             }
             // The pill sits on top of the video, near its top edge.
             if let Some((text, tone)) = pill.filter(|_| stage.width() >= MIN_PILL_WIDTH) {
-                paint_pill(ui, stage, text, tone, &palette);
+                paint_pill(&ui, stage, text, tone, &palette);
             }
+            // The borderless chrome, as the shot video popup's: drag the
+            // picture to move the window, the x in its corner closes it, and
+            // the edges and corners resize it. No configuration controls.
+            let body = ui.interact(area, ui.id().with("move"), egui::Sense::drag());
+            let size = egui::Vec2::splat(26.0);
+            let close_rect = egui::Rect::from_min_size(
+                egui::pos2(area.right() - size.x - 6.0, area.top() + 6.0),
+                size,
+            );
+            let close = ui.interact(close_rect, ui.id().with("close"), egui::Sense::click());
+            if body.hovered() && !ui.rect_contains_pointer(close_rect) {
+                ctx.set_cursor_icon(egui::CursorIcon::Move);
+            }
+            let press_over_close = ui
+                .input(|i| i.pointer.press_origin())
+                .is_some_and(|at| close_rect.contains(at));
+            if body.drag_started_by(egui::PointerButton::Primary) && !press_over_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            let painter = ui.painter();
+            painter.rect_filled(close_rect, 6.0, theme::video_scrim(170));
+            let cross = close_rect.shrink(8.0);
+            let stroke = egui::Stroke::new(2.0_f32, theme::video_text());
+            painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
+            painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
+            if close.clicked() {
+                // Closing from inside the viewport's own pass is what makes
+                // the native window go.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            crate::ui::window_chrome::edge_resize_zones(ctx);
         });
         if !still_open {
             if let Some(mut closed) = self.window.take() {
@@ -459,6 +507,12 @@ impl BallVideo {
     /// Ask for the impact camera while the window is open, stop it once it is
     /// not, and keep the decoder in step with the stream.
     fn sync_camera(&mut self, cx: &MonitorUiContext<'_>, open: bool) {
+        // The GUI-verification knob never asks for a camera: there is no
+        // stream behind it, and the pump's status stands in for the picture.
+        if std::env::var_os("MLM2PRO_FAKE_BALL_VIDEO").is_some() {
+            self.stop_decoder();
+            return;
+        }
         if open && !self.camera_on {
             self.camera_on = true;
             cx.ctx

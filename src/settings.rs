@@ -3676,7 +3676,7 @@ pub(crate) mod distinctive {
         s.video.show_ball_tracer = true;
         s.video.show_clubhead_overlay = true;
         s.monitors.mlm2pro.auto_wake = false;
-        s.monitors.mlm2pro.fw6.show_ball_position_video = true;
+        s.monitors.mlm2pro.fw6.show_ball_position_video = false;
         s.monitors.mlm2pro.fw6.ball_video_window.scale = 1.75;
         s.monitors.mlm2pro.fw6.ball_video_close_delay = 6.5;
         s.monitors.mlm2pro.fw6.ball_video_stay_open = true;
@@ -3730,7 +3730,7 @@ pub(crate) mod distinctive {
         s.monitors.mlm2xpro.fw6.send_club_selection = false;
         s.monitors.mlm2xpro.fw6.sleep_seconds = 600;
         s.monitors.mlm2xpro.fw6.turn_off_seconds = 900;
-        s.monitors.mlm2xpro.fw6.show_ball_position_video = true;
+        s.monitors.mlm2xpro.fw6.show_ball_position_video = false;
         s.monitors.mlm2xpro.fw6.ball_video_window.scale = 1.5;
         s.monitors.mlm2xpro.fw6.ball_video_close_delay = 4.5;
         s.monitors.mlm2xpro.fw6.ball_video_stay_open = true;

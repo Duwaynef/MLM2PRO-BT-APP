@@ -15,7 +15,8 @@ pub const MAX_BALL_VIDEO_CLOSE_DELAY: f64 = 10.0;
 #[serde(rename_all = "PascalCase", default)]
 pub struct Fw6Settings {
     /// A live video of the impact camera opens while the unit waits for a
-    /// ball (FW 6 over Wi-Fi or USB). Off by default.
+    /// ball (FW 6 over Wi-Fi or USB). On by default: the popup is borderless
+    /// and closes on a shot, a disarm or a disconnect.
     pub show_ball_position_video: bool,
     /// Where the user left that window.
     pub ball_video_window: SavedPlace,
@@ -39,7 +40,7 @@ pub struct Fw6Settings {
 impl Default for Fw6Settings {
     fn default() -> Self {
         Self {
-            show_ball_position_video: false,
+            show_ball_position_video: true,
             ball_video_window: SavedPlace::default(),
             ball_video_close_delay: DEFAULT_BALL_VIDEO_CLOSE_DELAY,
             ball_video_stay_open: false,

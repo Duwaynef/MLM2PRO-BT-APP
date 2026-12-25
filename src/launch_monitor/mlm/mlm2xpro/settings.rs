@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn ball_video_keys_round_trip_merge_and_restore() {
         let mut live = Mlm2xProSettings::default();
-        assert!(!live.fw6.show_ball_position_video);
+        assert!(live.fw6.show_ball_position_video);
         assert_eq!(
             live.fw6.ball_video_close_delay(),
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
@@ -201,7 +201,7 @@ mod tests {
         assert!(!live.fw6.ball_video_stay_open);
 
         let mut draft = live.clone();
-        draft.fw6.show_ball_position_video = true;
+        draft.fw6.show_ball_position_video = false;
         draft.fw6.ball_video_close_delay = 4.0;
         draft.fw6.ball_video_stay_open = true;
 
@@ -226,12 +226,12 @@ mod tests {
         );
 
         live.merge_draft(&draft);
-        assert!(live.fw6.show_ball_position_video);
+        assert!(!live.fw6.show_ball_position_video);
         assert_eq!(live.fw6.ball_video_close_delay, 4.0);
         assert!(live.fw6.ball_video_stay_open);
 
         let restored = live.restored_defaults();
-        assert!(!restored.fw6.show_ball_position_video);
+        assert!(restored.fw6.show_ball_position_video);
         assert_eq!(
             restored.fw6.ball_video_close_delay,
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(json["Barometer"], 1013.25);
         assert_eq!(json["Temperature"], 21.0);
         assert_eq!(json["SendClubSelection"], true);
-        assert_eq!(json["ShowBallPositionVideo"], false);
+        assert_eq!(json["ShowBallPositionVideo"], true);
         assert_eq!(json["BallVideoCloseDelay"], 1.5);
         assert_eq!(json["BallVideoStayOpen"], false);
         assert_eq!(json["SleepSeconds"], 0);

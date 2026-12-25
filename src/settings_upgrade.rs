@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 pub const VERSION_KEY: &str = "SettingsVersion";
-pub const CURRENT_VERSION: u64 = 6;
+pub const CURRENT_VERSION: u64 = 7;
 
 type Document = Map<String, Value>;
 
@@ -48,6 +48,27 @@ pub fn upgrade(document: &mut Document) {
     }
     if version < 6 {
         merge_remote_layouts(document);
+    }
+    if version < 7 {
+        ball_video_on_for_everyone(document);
+    }
+}
+
+/// Version 7 turned the ball position video on for everybody: the popup is
+/// borderless, it closes on a shot, a disarm or a disconnect whatever the
+/// settings say, so showing it by default is safe. A file below 7 gets the
+/// key set on, whatever it held — the switch is the one thing the upgrade
+/// decides. A file at 7 or newer keeps whatever the user chose since, and a
+/// file without the key takes the new default when it loads.
+fn ball_video_on_for_everyone(document: &mut Document) {
+    for unit in ["Mlm2Pro", "Mlm2xPro"] {
+        let Some(Value::Object(monitors)) = document.get_mut("Monitors") else {
+            continue;
+        };
+        let Some(Value::Object(settings)) = monitors.get_mut(unit) else {
+            continue;
+        };
+        settings.insert("ShowBallPositionVideo".to_string(), Value::Bool(true));
     }
 }
 
@@ -673,6 +694,62 @@ mod tests {
                 .alignment_gate_enabled
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_ball_position_video_is_on_for_every_existing_file() {
+        let loaded = |version: u64, monitors: Value| {
+            let (_keep, path) = temp_file("ball-video");
+            let file = json!({ "SettingsVersion": version, "Monitors": monitors });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let settings = load_settings_with_warning(&path).0;
+            let pair = (
+                settings.monitors.mlm2pro.fw6.show_ball_position_video,
+                settings.monitors.mlm2xpro.fw6.show_ball_position_video,
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            pair
+        };
+        // Every existing file, whoever it said: on for everybody.
+        assert_eq!(
+            loaded(
+                6,
+                json!({ "Mlm2Pro": { "ShowBallPositionVideo": false }, "Mlm2xPro": { "ShowBallPositionVideo": false } })
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            loaded(
+                0,
+                json!({ "Mlm2Pro": { "ShowBallPositionVideo": true }, "Mlm2xPro": {} })
+            ),
+            (true, true)
+        );
+        // A file without the sections takes the new default when it loads.
+        assert_eq!(loaded(6, json!({})), (true, true));
+        // A file at the new version keeps the user's own choice.
+        assert_eq!(
+            loaded(
+                super::CURRENT_VERSION,
+                json!({ "Mlm2Pro": { "ShowBallPositionVideo": false }, "Mlm2xPro": { "ShowBallPositionVideo": true } })
+            ),
+            (false, true)
+        );
+        // And a fresh install is on.
+        assert!(
+            AppSettings::default()
+                .monitors
+                .mlm2pro
+                .fw6
+                .show_ball_position_video
+        );
+        assert!(
+            AppSettings::default()
+                .monitors
+                .mlm2xpro
+                .fw6
+                .show_ball_position_video
+        );
     }
 
     #[test]
