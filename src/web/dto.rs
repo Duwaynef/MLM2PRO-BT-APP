@@ -736,8 +736,16 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         putting: PuttingDto {
             master: state.settings.putting.putting_enabled,
             enabled: state.putting_enabled,
-            status: state.putting_bar.phrase().to_string(),
-            tone: state.putting_bar.tone().key(),
+            status: state
+                .putting_bar
+                .shown(state.settings.putting.putting_enabled)
+                .phrase()
+                .to_string(),
+            tone: state
+                .putting_bar
+                .shown(state.settings.putting.putting_enabled)
+                .tone()
+                .key(),
             auto_close: state.settings.putting.only_launch_when_putting,
         },
         test_shot_allowed,

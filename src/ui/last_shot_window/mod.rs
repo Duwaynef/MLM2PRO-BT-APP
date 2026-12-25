@@ -284,6 +284,16 @@ fn header_right_group_width(ui: &egui::Ui, fullscreen_label: &str) -> f32 {
         + 3.0 * ui.spacing().item_spacing.x
 }
 
+/// Keep the width the right-hand group took, for the next frame's fit check;
+/// a change asks for one more frame.
+fn remember_right_width(vp_ctx: &egui::Context, key: egui::Id, width: f32) {
+    let old = vp_ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+    if (old - width).abs() > 0.5 {
+        vp_ctx.data_mut(|d| d.insert_temp(key, width));
+        vp_ctx.request_repaint();
+    }
+}
+
 /// The three buttons at the row's right, in draw order (Close first: it ends
 /// up rightmost). Returns their rects so the tests can check the pill's painted
 /// text against them.
@@ -391,7 +401,13 @@ fn render_body(
     } else {
         "Full Screen"
     };
-    let right_w = header_right_group_width(ui, right_label);
+    // The estimate is the floor; the width the group really took last frame
+    // (under this theme and scale) raises it, so a button wider than its
+    // galley guess can never be painted over the pill.
+    let right_key = egui::Id::new("ls_header_right_width");
+    let estimate_w = header_right_group_width(ui, right_label);
+    let measured_w = vp_ctx.data(|d| d.get_temp::<f32>(right_key)).unwrap_or(0.0);
+    let right_w = estimate_w.max(measured_w);
     let mut second_row = false;
     let mut details_clicked = false;
     ui.horizontal(|ui| {
@@ -404,7 +420,8 @@ fn render_body(
         let has_slack = !title.is_empty() || labels.show_result;
         if has_slack {
             let rest = ui.available_width();
-            let reserve = header_reserve(ui, browsing, new_shot_arrived, state.fullscreen);
+            let reserve = header_reserve(ui, browsing, new_shot_arrived, state.fullscreen)
+                + (right_w - estimate_w);
             ui.allocate_new_ui(
                 egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
                     ui.cursor().min,
@@ -466,14 +483,18 @@ fn render_body(
         if ui.available_width() >= right_w {
             #[cfg(test)]
             let mut group_rects = Vec::new();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (group, details) = header_right_group(ui, state, vp_ctx, right_label);
-                #[cfg(test)]
-                group_rects.extend(group);
-                #[cfg(not(test))]
-                drop(group);
-                details_clicked = details;
-            });
+            let used = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (group, details) = header_right_group(ui, state, vp_ctx, right_label);
+                    #[cfg(test)]
+                    group_rects.extend(group);
+                    #[cfg(not(test))]
+                    drop(group);
+                    details_clicked = details;
+                    ui.min_rect().width()
+                })
+                .inner;
+            remember_right_width(vp_ctx, right_key, used);
             #[cfg(test)]
             rects.extend(group_rects);
         } else {
@@ -1034,8 +1055,12 @@ mod tests {
     fn the_header_keeps_the_new_shot_pill_inside_the_window() {
         // Both label configurations the window runs with: the shot label and
         // result shown, and the real app's settings with neither shown.
-        for (w, h) in [(640.0, 480.0), (800.0, 600.0), (1000.0, 700.0)] {
-            for (show_shot, show_result, club) in [(true, true, "7I"), (false, false, "3 Wood")] {
+        for (w, h) in (640..=1300).step_by(20).map(|w| (w as f32, 640.0)) {
+            for (show_shot, show_result, club) in [
+                (true, true, "7I"),
+                (false, false, "3 Wood"),
+                (true, true, "Driver"),
+            ] {
                 let guard = crate::testdirs::TempDirGuard::new("lastshot-pill-header");
                 let dir = guard.path().to_path_buf();
                 std::fs::create_dir_all(&dir).unwrap();
@@ -1045,6 +1070,7 @@ mod tests {
                     s.video.auto_load_shot_history = true;
                     s.home_panels.show_shot = show_shot;
                     s.home_panels.show_result = show_result;
+                    s.home_panels.show_date = club == "Driver";
                 });
                 for (id, number, result) in [("pill-new", 2, "Good"), ("pill-old", 1, "Short")] {
                     let at = std::time::UNIX_EPOCH
@@ -1089,11 +1115,16 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                let output = egui_ctx.run(input, |run_ctx| {
-                    egui::CentralPanel::default().show(run_ctx, |ui| {
-                        render_body(&ctx, &mut state, &ui_state, run_ctx, ui);
+                // Three frames: the header remembers the width its right-hand
+                // group took and uses it from the next frame on.
+                let mut output = egui::FullOutput::default();
+                for _ in 0..3 {
+                    output = egui_ctx.run(input.clone(), |run_ctx| {
+                        egui::CentralPanel::default().show(run_ctx, |ui| {
+                            render_body(&ctx, &mut state, &ui_state, run_ctx, ui);
+                        });
                     });
-                });
+                }
                 let mut collect = |shapes: &[egui::epaint::ClippedShape]| {
                     for cs in shapes {
                         match &cs.shape {
@@ -1120,7 +1151,10 @@ mod tests {
                     .iter()
                     .find(|(t, _)| t == "New shot")
                     .unwrap_or_else(|| panic!("{w}x{h} labels={show_shot}: the pill is drawn"))
-                    .1;
+                    .1
+                    // The pill's own frame: the badge's 9-point side margins
+                    // and a little height around the text.
+                    .expand2(egui::vec2(9.0, 2.0));
                 assert!(
                     window.contains_rect(pill),
                     "{w}x{h} labels={show_shot}: the pill {pill:?} leaves the window"

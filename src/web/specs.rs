@@ -182,6 +182,19 @@ fn mlm_lan_mode(settings: &AppSettings) -> bool {
     }
 }
 
+/// The desktop's "Shot Videos" section: the MLM2PRO always has it (folded in
+/// Bluetooth), the MLM2XPRO only in the video-capable Wi-Fi and USB modes
+/// (Bluetooth carries no video), Square Golf never.
+fn shot_videos_section(settings: &AppSettings) -> bool {
+    match settings.monitors.active_monitor {
+        LaunchMonitorKind::Mlm2Pro => true,
+        LaunchMonitorKind::Mlm2xPro => mlm_lan_mode(settings),
+        LaunchMonitorKind::Sgo => false,
+        #[cfg(test)]
+        LaunchMonitorKind::Mock => false,
+    }
+}
+
 fn wifi_local_network(settings: &AppSettings) -> bool {
     native_wifi(settings)
         && settings.monitors.mlm2pro.native_wifi.wifi_mode
@@ -2584,7 +2597,7 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "video",
             None,
-            Some(rapsodo_active),
+            Some(shot_videos_section),
             false,
             "Saves each shot's clip from the launch monitor.",
         ),
@@ -2619,7 +2632,7 @@ fn build() -> Vec<Spec> {
             Kind::Bool,
             "video",
             None,
-            Some(rapsodo_active),
+            Some(shot_videos_section),
             false,
             "Shows the alignment cameras smaller and with fewer pictures per second. Shot \
              replays are not affected.",
@@ -2928,7 +2941,10 @@ pub static LAYOUT: [PageDef; 27] = [
                     "sgoDiscardWithoutSpin",
                     "sgoTargetAngle",
                 ],
-                &[nav("monitor-square-windows", "Square windows")],
+                &[
+                    nav("monitor-alignment", "Alignment"),
+                    nav("monitor-square-windows", "Square windows"),
+                ],
                 "",
                 false,
             ),
@@ -4788,6 +4804,86 @@ mod tests {
         assert!(ids.contains(&"mlm2proTracking"));
         // The square driver's rows do not appear for an MLM unit.
         assert!(!ids.contains(&"sgoSpin"));
+    }
+
+    /// The seven rows that were once thought MLM2PRO-only follow what each
+    /// unit's own desktop page offers. The MLM2XPRO has all seven: the Shot
+    /// Videos section (download, gate, level sensor, live video quality) and
+    /// the Alignment window's centre line in Wi-Fi and USB mode, the replay
+    /// opening and the shot zip on pages every unit has. Bluetooth carries
+    /// no video, so the XPRO's video rows are hidden there; Square Golf
+    /// has none of them.
+    #[test]
+    fn the_video_and_alignment_rows_follow_each_units_desktop_page() {
+        use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as XMode;
+        const SEVEN: [&str; 7] = [
+            "alignmentGate",
+            "alignmentOverlay",
+            "autoResumeTilt",
+            "autoDownloadVideos",
+            "saveImpactZip",
+            "autoOpenReplay",
+            "reduceLiveVideo",
+        ];
+        let shown = |settings: &AppSettings| -> Vec<&'static str> {
+            let specs = build();
+            SEVEN
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let spec = specs.iter().find(|s| s.id == *id).unwrap();
+                    visible(Some(spec), settings)
+                })
+                .collect()
+        };
+
+        let mut xpro = AppSettings::default();
+        xpro.monitors.active_monitor = LaunchMonitorKind::Mlm2xPro;
+        for mode in [XMode::Wifi, XMode::Usb] {
+            xpro.monitors.mlm2xpro.connection_mode = mode;
+            assert_eq!(shown(&xpro), SEVEN, "the XPRO over {mode:?} has all seven");
+        }
+        xpro.monitors.mlm2xpro.connection_mode = XMode::Bluetooth;
+        assert_eq!(
+            shown(&xpro),
+            ["saveImpactZip", "autoOpenReplay"],
+            "over Bluetooth the XPRO keeps only the two rows its desktop shows"
+        );
+
+        let mut pro = AppSettings::default();
+        pro.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro;
+        pro.monitors.mlm2pro.connection_mode = crate::launch_monitor::mlm2pro::ConnectionMode::Usb;
+        assert_eq!(shown(&pro), SEVEN, "the MLM2PRO over USB has all seven");
+        pro.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle;
+        assert_eq!(
+            shown(&pro),
+            [
+                "autoDownloadVideos",
+                "saveImpactZip",
+                "autoOpenReplay",
+                "reduceLiveVideo"
+            ],
+            "the MLM2PRO's Shot Videos section stays (folded) over Bluetooth"
+        );
+
+        let mut sgo = AppSettings::default();
+        sgo.monitors.active_monitor = LaunchMonitorKind::Sgo;
+        assert!(shown(&sgo).is_empty(), "Square Golf has none of the seven");
+    }
+
+    /// The Alignment page is reachable from the Launch Monitor page.
+    #[test]
+    fn the_alignment_page_has_a_link_from_the_monitor_page() {
+        let monitor = LAYOUT.iter().find(|p| p.id == "monitor").unwrap();
+        assert!(
+            monitor
+                .groups
+                .iter()
+                .flat_map(|g| g.navs)
+                .any(|n| n.page == "monitor-alignment"),
+            "no row on the Launch Monitor page opens the Alignment page"
+        );
     }
 
     #[test]

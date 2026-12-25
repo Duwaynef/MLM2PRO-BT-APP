@@ -347,7 +347,7 @@ pub fn render_compare_band(
                 1.0,
             )
             .0;
-            band_h = cap;
+            band_h = whole_rows_height(cap, row_h, gap);
         }
     }
 
@@ -712,6 +712,13 @@ fn badge_card(lines: &[quality_badge::BadgeLine]) -> (StatCard, bool, Option<Str
     )
 }
 
+/// The band's capped height cut down to whole rows (at least one): the
+/// scrolled band never shows a half row at rest.
+fn whole_rows_height(cap: f32, row_h: f32, gap: f32) -> f32 {
+    let rows = ((cap + gap) / (row_h + gap)).floor().max(1.0);
+    rows * row_h + (rows - 1.0) * gap
+}
+
 /// [`render_band`] with an optional shot quality badge card appended when
 /// `show_quality_badge` is on (`Some(lines)`). `None` leaves the band
 /// unchanged; `Some(&[])` keeps the slot with a dim dash so band height never
@@ -754,7 +761,7 @@ pub fn render_band_with_badge(
                 Sizing::Scale(1.0),
             )
             .0;
-            band_h = cap;
+            band_h = whole_rows_height(cap, row_h, gap);
         }
     }
 

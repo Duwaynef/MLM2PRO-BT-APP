@@ -1583,6 +1583,11 @@ fn the_three_status_bars_carry_the_shared_table_s_words_and_tones() {
         };
         ui.putting_bar = crate::status::PuttingBar::Ready;
     });
+    // Enable Webcam Putting off: the bar says so, never an empty bar.
+    let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+    assert_eq!(json["putting"]["status"], "PUTTING OFF");
+    assert_eq!(json["putting"]["tone"], "idle");
+    ctx.update_settings(|s| s.putting.putting_enabled = true);
     let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
     assert_eq!(json["monitor"]["status"], "CONNECTING");
     assert_eq!(json["monitor"]["tone"], "idle");

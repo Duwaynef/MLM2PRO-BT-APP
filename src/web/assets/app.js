@@ -1581,6 +1581,12 @@ function renderSettingsPage() {
     if (field) host.appendChild(segmentRow(field));
   }
   for (const group of page.groups) {
+    // A group whose rows are all hidden for this unit shows no empty heading.
+    if (
+      !group.list && !group.device && group.fields.length > 0 &&
+      !group.fields.some((f) => fields.has(f)) &&
+      !group.navs.some((n) => pageHasRows(n.page, fields))
+    ) continue;
     if (group.title) host.appendChild(element("div", "set-head", group.title));
     else host.appendChild(element("div", "set-gap"));
     // A value list brings its own Shown / Hidden cards; the device's lists
@@ -1628,6 +1634,8 @@ function renderSettingsPage() {
       card.appendChild(settingRow(field));
     }
     for (const nav of group.navs) {
+      // A page with no row on this computer's unit is not offered.
+      if (!pageHasRows(nav.page, fields)) continue;
       card.appendChild(navRow(nav, page));
     }
     host.appendChild(card);
@@ -1854,6 +1862,20 @@ function addListReset(host, field) {
   row.appendChild(button);
   card.appendChild(row);
   host.appendChild(card);
+}
+
+// True when the page (or one of its own nav targets) shows at least one row.
+function pageHasRows(id, fields) {
+  const target = pageById(id);
+  if (!target) return false;
+  return target.groups.some(
+    (g) =>
+      // A device block or a group of its own content is always there.
+      g.device ||
+      (g.fields.length === 0 && g.navs.length === 0) ||
+      g.fields.some((f) => fields.has(f)) ||
+      g.navs.some((n) => pageHasRows(n.page, fields)),
+  );
 }
 
 // A nav row: the name on the left, a chevron on the right, the page opens.

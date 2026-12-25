@@ -484,3 +484,115 @@ fn only_the_gs_view_stops_while_armed_and_rs_keeps_streaming() {
         "the GS pause is over"
     );
 }
+
+/// The replay window's top bar never clips or overlaps: at the window's
+/// minimum size (640x560) and wider, on both tabs, every button is fully
+/// inside the window and none is painted over another (TC-GUI11).
+#[test]
+fn the_top_bar_never_clips_or_overlaps_down_to_the_minimum_size() {
+    let temp_guard = crate::testdirs::TempDirGuard::new("video-top-bar");
+    let dir = temp_guard.path().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+    let mut ui_state = ctx.snapshot();
+    let mut shots = Vec::new();
+    for number in [12, 11] {
+        let mut shot = crate::shot_store::StoredShot::new(
+            format!("shot-{number}"),
+            std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number as u64),
+            crate::measurement::ShotRecord {
+                shot_number: number,
+                club: "7I".into(),
+                ball_speed: 120.0,
+                ..Default::default()
+            },
+        );
+        shot.angle1 = Some("angle_1.mp4".to_string());
+        shots.push(shot);
+    }
+    ui_state.shot_store = shots.into();
+    // The tallest band: every stat drawn in rows, the case a short window cuts.
+    let mut settings = (*ui_state.settings).clone();
+    settings.video.replay_stats.size = crate::settings::ReplayStatsSize::Expanded;
+    ui_state.settings = std::sync::Arc::new(settings);
+    let egui_ctx = egui::Context::default();
+    crate::ui::theme::apply(
+        &egui_ctx,
+        crate::ui::theme::theme_key(&ui_state.settings.application_settings),
+    );
+    let labels = [
+        "Close",
+        "Older",
+        "Newer",
+        "Details",
+        "Saved in",
+        "Customize",
+        "Alignment",
+        "Shot Replays",
+    ];
+    for tab in [VideoTab::Replay, VideoTab::Alignment] {
+        for (w, h) in [
+            (640.0, 560.0),
+            (700.0, 560.0),
+            (800.0, 560.0),
+            (900.0, 600.0),
+            (960.0, 560.0),
+            (1080.0, 760.0),
+            (1400.0, 800.0),
+        ] {
+            let mut state = AlignmentWindowState::default();
+            state.show_tab(tab);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let mut found: Vec<(String, egui::Rect)> = Vec::new();
+            let mut cut: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+            // A few frames: the bar measures its groups, then lays out.
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let output = egui_ctx.run(input, |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        render_inner(&ctx, &mut state, &ui_state, c, ui, false);
+                    });
+                });
+                found.clear();
+                cut.clear();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        let text = t.galley.text().to_string();
+                        // No text is cut by its clip (a half row of the band).
+                        let r = t.visual_bounding_rect();
+                        // (Text wholly outside the clip is scrolled away, not cut.)
+                        let clip = shape.clip_rect.expand(1.0);
+                        if r.is_positive() && clip.intersects(r) && !clip.contains_rect(r) {
+                            cut.push((text.clone(), r, shape.clip_rect));
+                        }
+                        if labels.contains(&text.as_str()) {
+                            found.push((text, t.visual_bounding_rect()));
+                        }
+                    }
+                }
+            }
+            assert!(
+                cut.is_empty(),
+                "{tab:?} at {w}x{h}: text cut by its clip: {cut:?}"
+            );
+            let want = if tab == VideoTab::Replay { 8 } else { 3 };
+            assert_eq!(found.len(), want, "{tab:?} at {w}x{h}: {found:?}");
+            for (i, (text, rect)) in found.iter().enumerate() {
+                assert!(
+                    screen.contains_rect(*rect),
+                    "{tab:?} at {w}x{h}: {text:?} {rect:?} leaves the window"
+                );
+                for (other, orect) in &found[i + 1..] {
+                    assert!(
+                        !rect.intersects(*orect),
+                        "{tab:?} at {w}x{h}: {text:?} {rect:?} overlaps {other:?} {orect:?}"
+                    );
+                }
+            }
+        }
+    }
+}

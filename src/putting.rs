@@ -1042,7 +1042,7 @@ mod tests {
         mgr.start_putting().await;
         assert_eq!(
             shown(),
-            (false, "TURNED OFF".to_string()),
+            (false, "PUTTING OFF".to_string()),
             "turned off again"
         );
         let _ = std::fs::remove_dir_all(&dir);

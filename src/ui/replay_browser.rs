@@ -65,12 +65,21 @@ impl ReplayBrowser {
     /// The host window's top bar controls for this page, left side: the shot
     /// picker with Older / Newer and "n of m", then the "Saved in" link. A
     /// pick is applied by the next [`ReplayBrowser::ui`].
+    #[cfg(test)]
     pub fn render_shot_controls(
         &mut self,
         ui: &mut egui::Ui,
         ui_state: &UiState,
         shots_dir: &Path,
     ) {
+        self.render_shot_picker(ui, ui_state);
+        saved_in_link(ui, shots_dir);
+    }
+
+    /// The shot picker with Older / Newer, "n of m" and Details, without the
+    /// "Saved in" link: a host whose top bar wraps places the link on its own
+    /// ([`ReplayBrowser::render_saved_in`]).
+    pub fn render_shot_picker(&mut self, ui: &mut egui::Ui, ui_state: &UiState) {
         let candidates: Vec<&StoredShot> = ui_state
             .shot_store
             .iter()
@@ -102,6 +111,10 @@ impl ReplayBrowser {
                 self.details_request = Some(target.to_string());
             }
         }
+    }
+
+    /// The "Saved in" link of the top bar.
+    pub fn render_saved_in(&mut self, ui: &mut egui::Ui, shots_dir: &Path) {
         saved_in_link(ui, shots_dir);
     }
 

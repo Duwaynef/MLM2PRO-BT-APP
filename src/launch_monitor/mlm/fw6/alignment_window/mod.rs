@@ -562,6 +562,244 @@ pub fn draw_embedded(
     take_outcome(state, true)
 }
 
+/// Which side of a top-bar row a closure draws.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// One row of the replay window's top bar: `draw` is called for the left
+/// side (left to right), then for the right side (right to left). One
+/// closure serves both, so both may borrow the window state.
+fn bar_row(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Side)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            draw(ui, Side::Left);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw(ui, Side::Right)
+            });
+        },
+    );
+}
+
+/// The replay window's top bar: its pieces and how they are laid out.
+struct TopBar<'a> {
+    ctx: &'a SharedContext,
+    ui_state: &'a UiState,
+    vp_ctx: &'a egui::Context,
+    embedded: bool,
+    stats_overflow: usize,
+}
+
+/// The pieces of the top bar, in the order they give way: A stays on the
+/// first row, then B, D and C move down.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BarPlan {
+    /// A D ... C B on one row.
+    OneRow,
+    /// A D ... B, then C on a row of its own.
+    CBelow,
+    /// A ... B, then D ... C below.
+    DcBelow,
+    /// A, then D ... C B below (the window's minimum width).
+    Stacked,
+}
+
+/// The widest plan whose rows all fit `avail`, from the measured widths.
+fn bar_plan(avail: f32, gap: f32, a: f32, d: f32, b: f32, c: f32) -> BarPlan {
+    let fits = |need: f32| need + 12.0 <= avail;
+    if fits(a + d + c + b + 3.0 * gap) {
+        BarPlan::OneRow
+    } else if fits(a + d + b + 2.0 * gap) {
+        BarPlan::CBelow
+    } else if fits(a + b + gap) {
+        BarPlan::DcBelow
+    } else {
+        BarPlan::Stacked
+    }
+}
+
+impl TopBar<'_> {
+    fn key(&self, name: &str) -> egui::Id {
+        egui::Id::new(("replay_top_bar_width", self.embedded, name))
+    }
+
+    fn width_of(&self, name: &str) -> f32 {
+        self.vp_ctx
+            .data(|d| d.get_temp::<f32>(self.key(name)))
+            .unwrap_or(0.0)
+    }
+
+    /// Draw one group in a scope and remember its width; a changed width asks
+    /// for another frame, which lays the rows out again.
+    fn measured(&self, ui: &mut egui::Ui, name: &str, keep: bool, add: impl FnOnce(&mut egui::Ui)) {
+        let width = ui.scope(add).response.rect.width();
+        if keep {
+            let old = self.width_of(name);
+            if (old - width).abs() > 0.5 {
+                self.vp_ctx
+                    .data_mut(|d| d.insert_temp(self.key(name), width));
+                self.vp_ctx.request_repaint();
+            }
+        }
+    }
+
+    fn group_a(&self, ui: &mut egui::Ui, state: &mut AlignmentWindowState) {
+        let replay = state.tab == VideoTab::Replay;
+        self.measured(ui, "a", replay, |ui| {
+            if !self.embedded
+                && ui
+                    .button("Close")
+                    .on_hover_text("Close (stops all camera streams)")
+                    .clicked()
+            {
+                self.vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if replay {
+                // Shot selection, Older / Newer and Details live here.
+                state.replay.render_shot_picker(ui, self.ui_state);
+                // The picker's Details button: raise the request to the
+                // shell, which opens the shot's details window.
+                if let Some(shot_id) = state.replay.take_details_request() {
+                    self.ctx.update_ui(|ui| ui.details_request = Some(shot_id));
+                }
+            }
+        });
+    }
+
+    fn group_d(&self, ui: &mut egui::Ui, state: &mut AlignmentWindowState) {
+        if state.tab == VideoTab::Replay {
+            let shots_dir = self.ctx.shots_dir();
+            self.measured(ui, "d", true, |ui| {
+                state.replay.render_saved_in(ui, &shots_dir);
+            });
+        }
+    }
+
+    fn group_b(&self, ui: &mut egui::Ui, state: &mut AlignmentWindowState) {
+        self.measured(ui, "b", true, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tabs = [
+                    (VideoTab::Replay, "Shot Replays"),
+                    (VideoTab::Alignment, "Alignment"),
+                ];
+                for (tab, label) in tabs {
+                    // Inside the main window the navigation is the tabs.
+                    if self.embedded || (state.replays_only && tab == VideoTab::Alignment) {
+                        continue;
+                    }
+                    let active = state.tab == tab;
+                    let hover = match tab {
+                        VideoTab::Alignment => {
+                            "Line up and level your launch monitor before hitting"
+                        }
+                        VideoTab::Replay => "Watch saved shot videos",
+                    };
+                    if theme::pill_tab_button(ui, label, active, 32.0)
+                        .on_hover_text(hover)
+                        .clicked()
+                    {
+                        state.show_tab(tab);
+                    }
+                }
+            });
+        });
+    }
+
+    fn group_c(&self, ui: &mut egui::Ui, state: &mut AlignmentWindowState) {
+        if state.tab != VideoTab::Replay {
+            return;
+        }
+        self.measured(ui, "c", true, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(stats) = crate::ui::replay_stats::render_controls(
+                    ui,
+                    &self.ui_state.settings.video.replay_stats,
+                    state.replay.stats_controls_mut(),
+                    self.stats_overflow,
+                ) {
+                    self.ctx.update_settings(|s| s.video.replay_stats = stats);
+                }
+                // The playback menu (video RAM, Lossless), beside the
+                // stats controls.
+                state.replay.render_playback_menu(ui);
+            });
+        });
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, state: &mut AlignmentWindowState) {
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        // The widths are those of the Replay page (the widest), so the tabs
+        // sit in the same place on both pages.
+        let (a, d, b, c) = (
+            self.width_of("a"),
+            self.width_of("d"),
+            self.width_of("b"),
+            self.width_of("c"),
+        );
+        let plan = bar_plan(avail, gap, a, d, b, c);
+        let replay = state.tab == VideoTab::Replay;
+        match plan {
+            BarPlan::OneRow => bar_row(ui, |ui, side| match side {
+                Side::Left => {
+                    self.group_a(ui, state);
+                    self.group_d(ui, state);
+                }
+                Side::Right => {
+                    self.group_b(ui, state);
+                    self.group_c(ui, state);
+                }
+            }),
+            BarPlan::CBelow => {
+                bar_row(ui, |ui, side| match side {
+                    Side::Left => {
+                        self.group_a(ui, state);
+                        self.group_d(ui, state);
+                    }
+                    Side::Right => self.group_b(ui, state),
+                });
+                if replay {
+                    bar_row(ui, |ui, side| {
+                        if side == Side::Right {
+                            self.group_c(ui, state);
+                        }
+                    });
+                }
+            }
+            BarPlan::DcBelow => {
+                bar_row(ui, |ui, side| match side {
+                    Side::Left => self.group_a(ui, state),
+                    Side::Right => self.group_b(ui, state),
+                });
+                if replay {
+                    bar_row(ui, |ui, side| match side {
+                        Side::Left => self.group_d(ui, state),
+                        Side::Right => self.group_c(ui, state),
+                    });
+                }
+            }
+            BarPlan::Stacked => {
+                bar_row(ui, |ui, side| {
+                    if side == Side::Left {
+                        self.group_a(ui, state);
+                    }
+                });
+                bar_row(ui, |ui, side| match side {
+                    Side::Left => self.group_d(ui, state),
+                    Side::Right => {
+                        self.group_b(ui, state);
+                        self.group_c(ui, state);
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn render_inner(
     ctx: &SharedContext,
     state: &mut AlignmentWindowState,
@@ -602,70 +840,19 @@ fn render_inner(
     } else {
         crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats)
     };
-    // The row is the toolbar's own height on both tabs, so the tabs and
-    // everything below them never move between pages.
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            if !embedded
-                && ui
-                    .button("Close")
-                    .on_hover_text("Close (stops all camera streams)")
-                    .clicked()
-            {
-                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if state.tab == VideoTab::Replay {
-                // Shot selection, Older / Newer and "Saved in" live here.
-                let shots_dir = ctx.shots_dir();
-                state.replay.render_shot_controls(ui, ui_state, &shots_dir);
-                // The picker's Details button: raise the request to the
-                // shell, which opens the shot's details window.
-                if let Some(shot_id) = state.replay.take_details_request() {
-                    ctx.update_ui(|ui| ui.details_request = Some(shot_id));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tabs = [
-                    (VideoTab::Replay, "Shot Replays"),
-                    (VideoTab::Alignment, "Alignment"),
-                ];
-                for (tab, label) in tabs {
-                    // Inside the main window the navigation is the tabs.
-                    if embedded || (state.replays_only && tab == VideoTab::Alignment) {
-                        continue;
-                    }
-                    let active = state.tab == tab;
-                    let hover = match tab {
-                        VideoTab::Alignment => {
-                            "Line up and level your launch monitor before hitting"
-                        }
-                        VideoTab::Replay => "Watch saved shot videos",
-                    };
-                    if theme::pill_tab_button(ui, label, active, 32.0)
-                        .on_hover_text(hover)
-                        .clicked()
-                    {
-                        state.show_tab(tab);
-                    }
-                }
-                if state.tab == VideoTab::Replay {
-                    if let Some(stats) = crate::ui::replay_stats::render_controls(
-                        ui,
-                        &ui_state.settings.video.replay_stats,
-                        state.replay.stats_controls_mut(),
-                        stats_overflow,
-                    ) {
-                        ctx.update_settings(|s| s.video.replay_stats = stats);
-                    }
-                    // The playback menu (video RAM, Lossless), beside the
-                    // stats controls.
-                    state.replay.render_playback_menu(ui);
-                }
-            });
-        },
-    );
+    // The bar is four groups: A (Close and the shot picker), D ("Saved in"),
+    // B (the tabs) and C (the stats controls and the playback menu). Their
+    // widths are measured as drawn (kept for the next frame), and the bar
+    // takes as many rows as the window's width needs — never an overlap,
+    // never a button painted under another — down to the window's minimum.
+    let mut bar = TopBar {
+        ctx,
+        ui_state,
+        vp_ctx,
+        embedded,
+        stats_overflow,
+    };
+    bar.show(ui, state);
     ui.separator();
 
     match state.tab {

@@ -167,10 +167,21 @@ pub enum PuttingBar {
 }
 
 impl PuttingBar {
+    /// What the banner shows: with Enable Webcam Putting (the master switch)
+    /// off the bar always says so, whatever was said before, so it is never
+    /// an empty bar on the desktop or the phone.
+    pub fn shown(self, master_enabled: bool) -> PuttingBar {
+        if master_enabled {
+            self
+        } else {
+            PuttingBar::Off
+        }
+    }
+
     pub fn phrase(self) -> &'static str {
         match self {
             PuttingBar::None => "",
-            PuttingBar::Off => "TURNED OFF",
+            PuttingBar::Off => "PUTTING OFF",
             PuttingBar::Disconnected => "DISCONNECTED",
             PuttingBar::Connected => "CONNECTED",
             PuttingBar::Ready => "CONNECTED, READY",
@@ -299,7 +310,7 @@ mod tests {
         }
         let putting = [
             (PuttingBar::None, "", Tone::Idle),
-            (PuttingBar::Off, "TURNED OFF", Tone::Idle),
+            (PuttingBar::Off, "PUTTING OFF", Tone::Idle),
             (PuttingBar::Disconnected, "DISCONNECTED", Tone::Warning),
             (PuttingBar::Connected, "CONNECTED", Tone::Good),
             (PuttingBar::Ready, "CONNECTED, READY", Tone::Good),
@@ -336,6 +347,17 @@ mod tests {
         // The wire keys are the closed set the phone's CSS knows.
         for tone in [Tone::Good, Tone::Warning, Tone::Idle] {
             assert!(matches!(tone.key(), "good" | "warning" | "idle"));
+        }
+    }
+
+    /// With Enable Webcam Putting off the bar always says so (never an empty
+    /// bar), whatever was said before; with it on the bar is untouched.
+    #[test]
+    fn the_putting_bar_says_off_when_the_master_switch_is_off() {
+        for bar in [PuttingBar::None, PuttingBar::Ready, PuttingBar::ShotSent] {
+            assert_eq!(bar.shown(false), PuttingBar::Off);
+            assert_eq!(bar.shown(false).phrase(), "PUTTING OFF");
+            assert_eq!(bar.shown(true), bar);
         }
     }
 }

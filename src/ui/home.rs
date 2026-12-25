@@ -654,14 +654,10 @@ pub fn putting_card(
                 theme::pill(ui, label, color);
             });
             ui.add_space(6.0);
-            theme::status_banner_toned(
-                ui,
-                state.putting_bar.phrase(),
-                state.putting_bar.tone(),
-                16.0,
-                |_ui, _bg| {},
-                "",
-            );
+            let bar = state
+                .putting_bar
+                .shown(state.settings.putting.putting_enabled);
+            theme::status_banner_toned(ui, bar.phrase(), bar.tone(), 16.0, |_ui, _bg| {}, "");
         },
         |ui| {
             ui.add_space(8.0);
