@@ -3104,7 +3104,10 @@ mod tests {
 
         // The shot event alone: out at once, without club data.
         let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
-        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        assert!(matches!(
+            &outputs[..],
+            [Output::Info(_), Output::Shot(_, None, _)]
+        ));
         for output in outputs {
             shared.handle(output);
         }
@@ -3171,7 +3174,10 @@ mod tests {
         let mut session = Session::new(shared.desired(), None);
 
         let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
-        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        assert!(matches!(
+            &outputs[..],
+            [Output::Info(_), Output::Shot(_, None, _)]
+        ));
         for output in outputs {
             shared.handle(output);
         }

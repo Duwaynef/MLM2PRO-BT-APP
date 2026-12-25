@@ -137,7 +137,7 @@ impl FileWorker {
         }
         let count = now - self.reported_drops;
         self.reported_drops = now;
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         self.write_line(&format!(
             "{timestamp}: [WARN] {count} log line(s) dropped - the log queue was full"
         ));
@@ -342,7 +342,7 @@ impl AppLogger {
         if level > self.level() {
             return;
         }
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let line = format!("{}: {} {}", timestamp, level.tag(), message.as_ref());
 
         // The ring buffer and the repaint happen here, at once; the file
@@ -755,8 +755,8 @@ mod tests {
         logger.log_at(LogLevel::Warning, "g");
 
         let snapshot = logger.snapshot_arc();
-        // Strip the fixed-width `YYYY-MM-DD HH:MM:SS` timestamp.
-        let bodies: Vec<&str> = snapshot.lines().map(|l| &l[19..]).collect();
+        // Strip the fixed-width `YYYY-MM-DD HH:MM:SS.mmm` timestamp.
+        let bodies: Vec<&str> = snapshot.lines().map(|l| &l[23..]).collect();
         assert_eq!(
             bodies,
             [
@@ -776,6 +776,22 @@ mod tests {
     }
 
     #[test]
+    fn every_line_has_a_millisecond_timestamp() {
+        let (_log_keep, path) = temp_log_path("millis");
+        let logger = AppLogger::new_with_rotation(path.clone(), true, false);
+        logger.info("x");
+        let snapshot = logger.snapshot_arc();
+        let line = snapshot.lines().next().unwrap();
+        // `YYYY-MM-DD HH:MM:SS.mmm: [INFO] x`
+        let b = line.as_bytes();
+        assert_eq!(b[19], b'.', "{line}");
+        assert!(b[20..23].iter().all(u8::is_ascii_digit), "{line}");
+        assert_eq!(&line[23..], ": [INFO] x");
+        drop(logger);
+        cleanup(&path);
+    }
+
+    #[test]
     fn default_split_size_is_10_mb() {
         // The constructor's default split size; the worker applies it.
         assert_eq!(super::DEFAULT_MAX_FILE_BYTES, 10 * 1024 * 1024);
@@ -784,8 +800,8 @@ mod tests {
     #[test]
     fn live_log_rolls_into_numbered_splits_newest_first() {
         let (_log_keep, path) = temp_log_path("roll");
-        // Each line is 19 + ": [INFO] ".len() + 5 + newline = 34 bytes.
-        let logger = AppLogger::with_max_file_bytes(path.clone(), true, false, 68);
+        // Each line is 23 + ": [INFO] ".len() + 5 + newline = 38 bytes.
+        let logger = AppLogger::with_max_file_bytes(path.clone(), true, false, 76);
         for i in 0..7 {
             logger.info(format!("msg-{i}"));
         }
@@ -797,7 +813,7 @@ mod tests {
             ["appLog.log", "appLog.log.1", "appLog.log.2", "appLog.log.3"]
         );
         let messages = |p: &Path| -> Vec<String> {
-            assert!(fs::metadata(p).unwrap().len() <= 68);
+            assert!(fs::metadata(p).unwrap().len() <= 76);
             fs::read_to_string(p)
                 .unwrap()
                 .lines()
@@ -817,7 +833,7 @@ mod tests {
         fs::write(&path, "x".repeat(60)).unwrap();
         fs::write(split_path(&path, 1), "older").unwrap();
 
-        let logger = AppLogger::with_max_file_bytes(path.clone(), false, false, 68);
+        let logger = AppLogger::with_max_file_bytes(path.clone(), false, false, 76);
         logger.info("new");
         logger.flush_now();
         drop(logger);

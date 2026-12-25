@@ -711,7 +711,7 @@ fn handle_incoming_gspro_message(
     match response.code {
         200 if answered_kind == Some(status::InFlight::Shot) => {
             let since = ctx.read_ui(|ui| ui.shot_gate.since_shot(now));
-            ctx.logger.debug(format!(
+            ctx.logger.info(format!(
                 "OpenConnectTCPClient: 200 \"{}\" acks the shot sent {}",
                 response.message.as_deref().unwrap_or(""),
                 since.map_or("(time unknown)".to_string(), |d| format!(
@@ -2265,7 +2265,10 @@ impl OpenConnectManager {
             .debug(format!("Sending shot payload: {payload}"));
 
         if self.send_raw_json(&payload) {
-            self.ctx.logger.info("message successfully sent!");
+            self.ctx.logger.info(format!(
+                "message successfully sent! (shot #{} written to the simulator)",
+                msg.shot_number
+            ));
             self.ctx
                 .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
             self.remember_sent(&msg);

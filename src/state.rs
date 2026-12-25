@@ -1525,6 +1525,7 @@ impl SharedContext {
     /// never overtake it. Nothing in `shots/` is ever deleted automatically
     /// — only an explicit user delete removes it.
     pub fn record_shot(&self, shot: ShotRecord) {
+        let number = shot.shot_number;
         self.push_shot(shot.clone());
         let grouped = self.read_ui(|ui| ui.settings.video.group_shots_by_session);
         let at = SystemTime::now();
@@ -1553,6 +1554,8 @@ impl SharedContext {
             // lost with the process either way.
             let _ = tx.send(ShotStoreJob::Record(Box::new(stored)));
         }
+        self.logger
+            .info(format!("ShotStore: shot #{number} stored in the UI state"));
     }
 
     /// An id for a new stored shot. This path does no disk checks at all:
