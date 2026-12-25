@@ -3360,6 +3360,131 @@ pub fn load_settings(path: &Path) -> AppSettings {
     load_settings_with_warning(path).0
 }
 
+/// Keys whose value never travels in a log line: the coded secrets, the
+/// network name and the device identities. The SSID is a secret like the
+/// password — the trace masks it as "wifi name" — and a home network name
+/// gives away a household. A change under one of them is told by its key
+/// name alone, and the walk never descends into it, so no serial stored as
+/// a key inside the cache can leak either.
+const SECRET_KEYS: [&str; 8] = [
+    "WifiPassword",
+    "WifiSsid",
+    "WebApiToken",
+    "WebApiUserId",
+    "WebApiDeviceId",
+    "KmsCache",
+    "KnownBluetoothIDs",
+    "BluetoothDeviceName",
+];
+
+/// One log line per changed setting: the key path and the old and new value
+/// for everything that is not secret. The coded values (Wi-Fi password, KMS
+/// cache, Web API token and account ids, device names), anything stored as
+/// `enc:`, MACs and addresses never travel in a line: those keys are told by
+/// their name alone. Called from the single path every live settings change
+/// goes through before it is saved.
+pub fn log_changed_settings(
+    logger: &crate::logger::AppLogger,
+    old: &AppSettings,
+    new: &AppSettings,
+) {
+    for line in changed_lines(old, new) {
+        logger.info(line);
+    }
+}
+
+/// The changed lines, empty while nothing changed: one per key that moved,
+/// secrets and addresses as `(value hidden)`, and at most a screenful of them
+/// so an import cannot flood the log.
+fn changed_lines(old: &AppSettings, new: &AppSettings) -> Vec<String> {
+    let (Ok(old_json), Ok(new_json)) = (serde_json::to_value(old), serde_json::to_value(new))
+    else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    walk_changed("", &old_json, &new_json, &mut lines);
+    if lines.len() > 40 {
+        let extra = lines.len() - 40;
+        lines.truncate(40);
+        lines.push(format!("+{extra} more changed"));
+    }
+    lines
+}
+
+fn walk_changed(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>) {
+    let (Value::Object(old_map), Value::Object(new_map)) = (old, new) else {
+        if old != new {
+            lines.push(format!(
+                "{path}: {} -> {}",
+                render_change(Some(old)),
+                render_change(Some(new))
+            ));
+        }
+        return;
+    };
+    let mut keys: Vec<&String> = old_map.keys().chain(new_map.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let child = format!("{path}/{key}");
+        if SECRET_KEYS.contains(&key.as_str()) {
+            let (o, n) = (old_map.get(key), new_map.get(key));
+            if o != n {
+                lines.push(format!("{child}: (value hidden)"));
+            }
+            continue;
+        }
+        walk_changed(
+            &child,
+            old_map.get(key).unwrap_or(&Value::Null),
+            new_map.get(key).unwrap_or(&Value::Null),
+            lines,
+        );
+    }
+}
+
+/// One side of a changed value: the secret-shaped ones (coded, MACs,
+/// addresses) as `(value hidden)`, quoted pastes without their quotes,
+/// long strings cut, everything else as it is.
+fn render_change(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return "(absent)".to_string();
+    };
+    let Value::String(text) = value else {
+        return value.to_string();
+    };
+    if text.starts_with("enc:") || looks_like_address(text) {
+        return "(value hidden)".to_string();
+    }
+    // A quoted paste ("Copy as path") never travels with its quotes: the
+    // app names the file without them at start-up, and a change line that
+    // carried the quoted form back would undo that.
+    let text = text.replace('"', "");
+    let text = text.trim();
+    if text.chars().count() > 80 {
+        return format!("{}…", text.chars().take(80).collect::<String>());
+    }
+    text.to_string()
+}
+
+/// A MAC (six hex pairs) or an IPv4 address (four decimal octets): the two
+/// shapes that must never travel in a log line, whatever the key.
+fn looks_like_address(value: &str) -> bool {
+    let parts: Vec<&str> = value.split([':', '-']).collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    let octets: Vec<&str> = value.split('.').collect();
+    octets.len() == 4
+        && octets.iter().all(|p| {
+            !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u8>().is_ok()
+        })
+}
+
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
     let mut prepared = settings.clone();
     prepared.monitors.mlm2pro.scramble_coded_values()?;
@@ -3753,6 +3878,69 @@ mod tests {
 
     fn read(json: &str) -> AppSettings {
         parse(read_document(json).unwrap()).settings
+    }
+
+    /// The change log tells what moved with the old and the new value, and
+    /// hides every secret, device id, MAC and address: the key is named, the
+    /// value never travels. Equal settings log nothing.
+    #[test]
+    fn the_change_log_tells_what_moved_and_hides_the_secrets() {
+        let mut old = AppSettings::default();
+        let mut new = AppSettings::default();
+        new.video.reduce_live_video = !new.video.reduce_live_video;
+        new.putting.putting_port = old.putting.putting_port + 1111;
+        old.monitors.mlm2pro.native_wifi.wifi_phrase = "old-phrase".into();
+        new.monitors.mlm2pro.native_wifi.wifi_phrase = "new-phrase".into();
+        old.monitors.mlm2pro.known_bluetooth_ids = vec!["DEV-OLD".into()];
+        new.monitors.mlm2pro.known_bluetooth_ids = vec!["DEV-NEW".into(), "DEV-NEW2".into()];
+        old.open_connect.gs_pro_ip = "192.0.2.11".into();
+        new.open_connect.gs_pro_ip = "198.51.100.77".into();
+        new.monitors.mlm2pro.native_wifi.wifi_ssid = "TestNetSecret".into();
+        old.open_connect.gs_pro_exe = "  \"/old/GSPro.exe\"  ".into();
+        new.open_connect.gs_pro_exe = "  \"/new/GSPro.exe\"  ".into();
+
+        let lines = changed_lines(&old, &new);
+        let joined = lines.join("\n");
+        // The plain changes: the key, the old and the new value.
+        assert!(
+            lines.iter().any(|l| l.contains("ReduceLiveVideo")),
+            "{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("PuttingPort") && l.contains("->")),
+            "{joined}"
+        );
+        // The secret and the device ids: the key, never the values.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("WifiPassword") && l.contains("(value hidden)")),
+            "{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("WifiSsid") && l.contains("(value hidden)")),
+            "{joined}"
+        );
+        assert!(!joined.contains("old-phrase") && !joined.contains("new-phrase"));
+        assert!(!joined.contains("TestNetSecret"));
+        assert!(!joined.contains("DEV-OLD") && !joined.contains("DEV-NEW"));
+        // Addresses never travel, whatever the key; the MAC shape is the
+        // same rule (checked directly, no natural field carries one here).
+        assert!(!joined.contains("192.0.2.11") && !joined.contains("198.51.100.77"));
+        assert!(lines.iter().any(|l| l.contains("GsProIp")));
+        assert!(looks_like_address("AA:BB:CC:DD:EE:FF"));
+        assert!(looks_like_address("84-2F-57-AB-CD-EF"));
+        assert!(!looks_like_address("TestNetSecret"));
+        // A quoted "Copy as path" paste travels without its quotes, the way
+        // the start-up line names the file.
+        assert!(joined.contains("/new/GSPro.exe"), "{joined}");
+        assert!(!joined.contains("GSPro.exe\""), "{joined}");
+        // Equal settings: nothing at all.
+        assert!(changed_lines(&old, &old).is_empty());
     }
 
     /// The guard and the path together: the guard removes the folder when

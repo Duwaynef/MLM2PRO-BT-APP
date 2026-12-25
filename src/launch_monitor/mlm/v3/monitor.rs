@@ -65,6 +65,11 @@ const REPROVISION_COOLDOWN: Duration = Duration::from_secs(60);
 #[derive(Debug, Default, Clone)]
 struct ReconnectState {
     streak: u32,
+    /// Consecutive connect attempts that found no link at all — the USB cable
+    /// case, where there is no loss to count: the same back-off governs them
+    /// so a missing cable neither polls the log nor the reconnect loop every
+    /// ten seconds forever.
+    attempt_streak: u32,
     last_lost_at: Option<Instant>,
     last_lost_in_session: bool,
     connected_since: Option<Instant>,
@@ -72,14 +77,22 @@ struct ReconnectState {
 
 impl ReconnectState {
     fn backoff_delay(&self) -> Duration {
-        if self.streak == 0 {
+        let streak = self.streak.max(self.attempt_streak);
+        if streak == 0 {
             return Duration::ZERO;
         }
-        let shift = self.streak.saturating_sub(1).min(10);
+        let shift = streak.saturating_sub(1).min(10);
         let secs = RECONNECT_BACKOFF_BASE
             .as_secs()
             .saturating_mul(1u64 << shift);
         Duration::from_secs(secs.min(RECONNECT_BACKOFF_CAP.as_secs()))
+    }
+
+    /// A connect attempt that found no link: the count the back-off and the
+    /// rate-limited log line read.
+    fn note_failed_attempt(&mut self) -> u32 {
+        self.attempt_streak = self.attempt_streak.saturating_add(1);
+        self.attempt_streak
     }
 
     /// Whether a CoAP re-provision right now would run too soon after a
@@ -96,6 +109,7 @@ impl ReconnectState {
         if self.connected_since.is_none() {
             self.connected_since = Some(now);
         }
+        self.attempt_streak = 0;
     }
 
     fn note_healthy_tick(&mut self, now: Instant) {
@@ -104,6 +118,7 @@ impl ReconnectState {
             .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_RESET_AFTER)
         {
             self.streak = 0;
+            self.attempt_streak = 0;
         }
     }
 
@@ -128,6 +143,7 @@ impl ReconnectState {
 
     fn note_link_stopped(&mut self) {
         self.streak = 0;
+        self.attempt_streak = 0;
         self.last_lost_at = None;
         self.last_lost_in_session = false;
         self.connected_since = None;
@@ -135,6 +151,7 @@ impl ReconnectState {
 
     fn note_user_connect(&mut self) {
         self.streak = 0;
+        self.attempt_streak = 0;
         self.last_lost_at = None;
         self.connected_since = None;
     }
@@ -1811,6 +1828,7 @@ impl V3Monitor {
         let trace = self.begin_attempt(TAG_USB, "over the USB-C cable");
         self.set_text(MonitorLinkState::Connecting, "LOOKING FOR THE USB LINK");
         let baseline = self.shared.lock().baseline.clone();
+        let mut cancelled = false;
         let result = tokio::select! {
             result = async {
                 let link = match usb::detect(&baseline, &trace) {
@@ -1841,16 +1859,34 @@ impl V3Monitor {
                 self.start_lan(&ip, None, &trace, "the USB link", ConnectionMode::Usb)
                     .await
             } => result,
-            _ = cancel.changed() => Err(anyhow!("cancelled")),
+            _ = cancel.changed() => {
+                cancelled = true;
+                Err(anyhow!("cancelled"))
+            }
         };
         // A successful start leaves the summary to the conversation task.
         if let Err(e) = result {
-            brand_log(
-                self.shared.identity(),
-                &trace,
-                LogLevel::Warning,
-                &format!("MLM2XPRO: not connected - {e:#}"),
-            );
+            // The "not connected" line is rate-limited once attempts repeat:
+            // the first three warn, then every tenth one informs, and the
+            // attempts between stay out of the log (the trace log keeps
+            // every attempt). A cancel is not an attempt: it logs as before.
+            let level = if cancelled {
+                Some(LogLevel::Warning)
+            } else {
+                let attempts = {
+                    let mut inner = self.shared.lock();
+                    inner.reconnect.note_failed_attempt()
+                };
+                usb_attempt_log_level(attempts)
+            };
+            if let Some(level) = level {
+                brand_log(
+                    self.shared.identity(),
+                    &trace,
+                    level,
+                    &format!("MLM2XPRO: not connected - {e:#}"),
+                );
+            }
             trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
             self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
         }
@@ -2194,6 +2230,18 @@ fn marker_offered<'a>(characteristics: impl IntoIterator<Item = &'a Characterist
         .any(|c| c.uuid == protocol::MARKER)
 }
 
+/// The rate the "not connected" line is logged at while connect attempts keep
+/// finding no link: the first three warn, then every tenth one informs, and
+/// the attempts between stay out of the log (the trace log keeps every
+/// attempt). Never zero: the first attempt always warns.
+fn usb_attempt_log_level(attempts: u32) -> Option<LogLevel> {
+    match attempts {
+        1..=3 => Some(LogLevel::Warning),
+        n if n % 10 == 0 => Some(LogLevel::Info),
+        _ => None,
+    }
+}
+
 /// The one INFO line for a unit without the marker, at connect.
 /// The unit's name from its GAP Device Name, for an advertisement that came
 /// without one (Windows often delivers the name only in a later scan
@@ -2314,15 +2362,21 @@ impl LaunchMonitor for V3Monitor {
                     let inner = this.shared.lock();
                     // Only while an auto-reconnect would actually follow:
                     // with `auto_start` off nothing reconnects, however long
-                    // the wait, and the line would say otherwise.
+                    // the wait, and the line would say otherwise. A streak of
+                    // failed attempts that found no link (the USB cable case)
+                    // backs off the same way a lost connection does; the
+                    // "lost connection" wording stays with the lost streak.
                     if settings.auto_start_launch_monitor
                         && !inner.retired
                         && inner.commands.is_none()
                         && inner.stay_connected
                         && !inner.standby
-                        && inner.reconnect.streak > 0
+                        && (inner.reconnect.streak > 0 || inner.reconnect.attempt_streak > 0)
                     {
-                        (inner.reconnect.backoff_delay().max(base), true)
+                        (
+                            inner.reconnect.backoff_delay().max(base),
+                            inner.reconnect.streak > 0,
+                        )
                     } else {
                         (base, false)
                     }
@@ -3846,6 +3900,42 @@ mod tests {
         assert_eq!(state.streak, 0);
         assert_eq!(state.backoff_delay(), Duration::ZERO);
         assert!(!state.suppress_reprovision(healthy_drop + Duration::from_secs(20)));
+    }
+
+    /// A connect attempt that finds no link — the USB cable case, where there
+    /// is no loss to count — backs off like a lost connection does: 3 s
+    /// doubling, capped at 30 s, reset by a connect or a user connect. And
+    /// the "not connected" line is rate-limited: the first three warn, every
+    /// tenth informs, the rest stay out of the log.
+    #[test]
+    fn failed_connect_attempts_back_off_and_their_log_throttles() {
+        let mut state = ReconnectState::default();
+        assert_eq!(state.backoff_delay(), Duration::ZERO);
+        let expected = [3u64, 6, 12, 24, 30, 30];
+        for (i, secs) in expected.iter().enumerate() {
+            assert_eq!(state.note_failed_attempt(), i as u32 + 1);
+            assert_eq!(state.backoff_delay(), Duration::from_secs(*secs));
+        }
+        // A successful connect clears the attempt streak.
+        state.note_connected(Instant::now());
+        assert_eq!(state.attempt_streak, 0);
+        assert_eq!(state.backoff_delay(), Duration::ZERO);
+        assert_eq!(state.note_failed_attempt(), 1);
+        // So does a user connect and a stopped link.
+        state.note_user_connect();
+        assert_eq!(state.backoff_delay(), Duration::ZERO);
+        assert_eq!(state.note_failed_attempt(), 1);
+        state.note_link_stopped();
+        assert_eq!(state.attempt_streak, 0);
+
+        // The log rate: 1-3 warn, every tenth informs, the rest are silent.
+        assert_eq!(usb_attempt_log_level(1), Some(LogLevel::Warning));
+        assert_eq!(usb_attempt_log_level(3), Some(LogLevel::Warning));
+        assert_eq!(usb_attempt_log_level(4), None);
+        assert_eq!(usb_attempt_log_level(9), None);
+        assert_eq!(usb_attempt_log_level(10), Some(LogLevel::Info));
+        assert_eq!(usb_attempt_log_level(11), None);
+        assert_eq!(usb_attempt_log_level(20), Some(LogLevel::Info));
     }
 
     #[test]
