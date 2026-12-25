@@ -329,7 +329,7 @@ mod tests {
         draft.fw6.send_club_selection = false;
         draft.fw6.sleep_seconds = 300;
         draft.fw6.turn_off_seconds = 600;
-        draft.fw6.show_ball_position_video = true;
+        draft.fw6.show_ball_position_video = false;
         draft.fw6.ball_video_close_delay = 3.5;
         draft.fw6.ball_video_stay_open = true;
 
@@ -343,7 +343,7 @@ mod tests {
         assert!(!live.fw6.send_club_selection);
         assert_eq!(live.fw6.sleep_seconds, 300);
         assert_eq!(live.fw6.turn_off_seconds, 600);
-        assert!(live.fw6.show_ball_position_video);
+        assert!(!live.fw6.show_ball_position_video);
         assert_eq!(live.fw6.ball_video_close_delay, 3.5);
         assert!(live.fw6.ball_video_stay_open);
 
@@ -353,7 +353,7 @@ mod tests {
         assert!(restored.fw6.send_club_selection);
         assert_eq!(restored.fw6.sleep_seconds, 0);
         assert_eq!(restored.fw6.turn_off_seconds, 0);
-        assert!(!restored.fw6.show_ball_position_video);
+        assert!(restored.fw6.show_ball_position_video);
         assert_eq!(
             restored.fw6.ball_video_close_delay,
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(json["Barometer"], 1013.25);
         assert_eq!(json["Temperature"], 21.0);
         assert_eq!(json["SendClubSelection"], true);
-        assert_eq!(json["ShowBallPositionVideo"], false);
+        assert_eq!(json["ShowBallPositionVideo"], true);
         assert_eq!(json["BallVideoCloseDelay"], 1.5);
         assert_eq!(json["BallVideoStayOpen"], false);
         assert_eq!(json["SleepSeconds"], 0);

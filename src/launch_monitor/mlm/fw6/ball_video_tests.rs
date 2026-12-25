@@ -156,22 +156,25 @@ fn the_popup_decision_is_logged_once_per_change() {
     assert_eq!(video.decision_line(false, &aligned), None);
 }
 
-/// The popup draws no button or other control: its content is one painted,
-/// hover-only area, so placement and closing come from Settings (and the
-/// window's own title bar).
+/// The borderless popup carries only its chrome — the corner x that closes
+/// it, the drag that moves it and the edge/corner resize zones — and no
+/// configuration buttons: its place, close delay and stay-open come from
+/// Settings, like every other video popup.
 #[test]
-fn the_popup_source_has_no_buttons() {
+fn the_popup_carries_only_its_chrome_and_no_config_buttons() {
     let source = include_str!("ball_video.rs");
     let body =
         &source[source.find("pub fn show(").unwrap()..source.find("fn sync_camera").unwrap()];
-    for forbidden in [
-        "Button",
-        ".clicked()",
-        "Sense::click",
-        "toggle_pin",
-        "ui.put(",
-    ] {
+    for forbidden in ["egui::Button", "ui.button", "ui.put(", "toggle_pin"] {
         assert!(!body.contains(forbidden), "popup draws {forbidden}");
+    }
+    for required in [
+        "open_borderless",
+        "edge_resize_zones",
+        "ViewportCommand::Close",
+        "Sense::drag",
+    ] {
+        assert!(body.contains(required), "popup lacks {required}");
     }
 }
 
@@ -214,7 +217,7 @@ fn when_turned_off_draws_nothing_and_starts_no_camera() {
         let guard = crate::testdirs::TempDirGuard::new("ball-video-off");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(guard.path().to_path_buf(), tx);
-        assert!(!identity.show_ball_position_video(&ctx.get_settings()));
+        assert!(identity.show_ball_position_video(&ctx.get_settings()));
         ctx.update_settings(|s| *identity.show_ball_position_video_mut(s) = false);
         ctx.update_ui(|ui| {
             ui.mlm2pro_mut().v3_lan_connected = true;

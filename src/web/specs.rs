@@ -1357,7 +1357,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             Some(mlm_lan_mode),
             false,
-            "FW 6 over Wi-Fi or USB. Off by default. Opens while the unit waits \
+            "FW 6 over Wi-Fi or USB. On by default. Opens while the unit waits \
              for the ball, closes on a shot, a disarm or a disconnect.",
         ),
         spec(
@@ -1395,7 +1395,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2xPro),
             Some(mlm_lan_mode),
             false,
-            "FW 6 over Wi-Fi or USB. Off by default. Opens while the unit waits \
+            "FW 6 over Wi-Fi or USB. On by default. Opens while the unit waits \
              for the ball, closes on a shot, a disarm or a disconnect. Hidden \
              over Bluetooth, which carries no cameras.",
         ),
