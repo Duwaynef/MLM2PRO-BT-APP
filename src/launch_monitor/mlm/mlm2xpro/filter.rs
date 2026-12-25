@@ -45,16 +45,8 @@ pub fn auto_filter(extra_name: &str) -> DeviceFilter {
 mod tests {
     use super::*;
     use crate::ble::MatchStrength;
-    use crate::launch_monitor::mlm::ids::SERVICE_UUID;
+    use crate::launch_monitor::mlm::test_helpers::advert;
     use btleplug::api::PeripheralProperties;
-
-    fn advert(name: &str) -> PeripheralProperties {
-        PeripheralProperties {
-            local_name: Some(name.to_string()),
-            services: vec![SERVICE_UUID],
-            ..PeripheralProperties::default()
-        }
-    }
 
     #[test]
     fn takes_the_xpro_and_leaves_the_mlm2pro_alone() {

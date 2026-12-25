@@ -11,10 +11,13 @@ pub mod fw6;
 pub mod gatt_table;
 pub mod ids;
 pub mod link_quality;
+pub mod mdns;
 pub mod mlm2pro;
 pub mod mlm2xpro;
 pub mod native_format;
 pub mod profile;
+#[cfg(test)]
+pub(crate) mod test_helpers;
 pub mod tracking_mode;
 pub mod usb_link_info;
 pub mod v3;

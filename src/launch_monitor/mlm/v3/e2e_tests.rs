@@ -30,6 +30,7 @@ use crate::launch_monitor::mlm::curvezmq::zmtp::ZMTP_FLAG_COMMAND;
 use crate::launch_monitor::mlm::curvezmq::{z85_encode, BOX_PREFIX_MSG_CLIENT};
 use crate::launch_monitor::mlm::file_transfer::crc32;
 use crate::launch_monitor::mlm::ids;
+use crate::launch_monitor::mlm::test_helpers::{event_plain, run_coap_mock, CoapMockConfig};
 use crate::launch_monitor::MonitorEvent;
 use crate::logger::LogLevel;
 use crate::open_connect::{OpenConnectApiMessage, Provenance};
@@ -188,12 +189,6 @@ impl DeviceLog {
     fn count(&self, id: u64) -> usize {
         self.commands.iter().filter(|(cid, _)| *cid == id).count()
     }
-}
-
-fn event_plain(event: &Value) -> Vec<u8> {
-    let mut plain = vec![0u8];
-    plain.extend_from_slice(event.to_string().as_bytes());
-    plain
 }
 
 /// A V3 command result envelope carrying the unit's CommandID. The real unit
@@ -483,37 +478,6 @@ async fn run_xpro_device(
     }
 }
 
-/// A loopback CoAP unit: `/cert` gets an empty 2.04, `/dh` a 2.05 "ok".
-/// Every request is recorded in the shared order.
-async fn run_coap_mock(sock: tokio::net::UdpSocket, log: Arc<Mutex<DeviceLog>>) {
-    let mut buf = [0u8; 2048];
-    loop {
-        let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
-            return;
-        };
-        if n < 4 {
-            continue;
-        }
-        let packet = &buf[..n];
-        let echo = [packet[2], packet[3]];
-        // The client sends no token, so the Uri-Path option follows the
-        // 4-byte header: `0xB4 "cert"` or `0xB2 "dh"`.
-        let is_cert = packet.get(4..9) == Some(&b"\xB4cert"[..]);
-        log.lock()
-            .unwrap()
-            .order
-            .push(if is_cert { "coap /cert" } else { "coap /dh" }.into());
-        let reply = if is_cert {
-            vec![0x60, 0x44, echo[0], echo[1]]
-        } else {
-            let mut r = vec![0x60, 0x45, echo[0], echo[1], 0xFF];
-            r.extend_from_slice(b"ok");
-            r
-        };
-        let _ = sock.send_to(&reply, peer).await;
-    }
-}
-
 /// The chunked file server, as the real unit serves one client at a time.
 async fn run_file_server(
     listener: TcpListener,
@@ -668,7 +632,22 @@ impl Harness {
             }
         }));
         if let Some(sock) = coap_sock {
-            tasks.push(tokio::spawn(run_coap_mock(sock, Arc::clone(&device_log))));
+            let coap_log = Arc::clone(&device_log);
+            let cfg = CoapMockConfig {
+                header_byte: 0x60, // ACK
+                empty_204_for_cert: true,
+                echo_token: false,
+            };
+            tasks.push(tokio::spawn(run_coap_mock(sock, cfg, move |packet| {
+                // The client sends no token, so the Uri-Path option follows the
+                // 4-byte header: `0xB4 "cert"` or `0xB2 "dh"`.
+                let is_cert = packet.get(4..9) == Some(&b"\xB4cert"[..]);
+                coap_log
+                    .lock()
+                    .unwrap()
+                    .order
+                    .push(if is_cert { "coap /cert" } else { "coap /dh" }.into());
+            })));
         }
         if serve_files {
             tasks.push(tokio::spawn(run_file_server(

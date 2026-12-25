@@ -8,19 +8,17 @@
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
-use tokio::net::UdpSocket;
 
-/// RFC 6762 mDNS multicast group (port 5353).
-const MDNS_MULTICAST_ADDR: &str = "224.0.0.251:5353";
-const MDNS_PORT: u16 = 5353;
-/// DNS record types used here.
-const TYPE_A: u16 = 1;
-const TYPE_PTR: u16 = 12;
-const TYPE_SRV: u16 = 33;
-/// RFC 1035 §2.3.4 limits.
-const MAX_DNS_LABEL_LEN: usize = 63;
-const MAX_DNS_NAME_LEN: usize = 255;
-const MAX_DNS_POINTER_HOPS: usize = 16;
+use crate::launch_monitor::mlm::mdns::{self, DecodeOptions, TYPE_A, TYPE_PTR, TYPE_SRV};
+pub use crate::launch_monitor::mlm::mdns::{encode_name, Record};
+
+/// `v3::wifi_dns` expects trailing dots on decoded names, rejects empty root
+/// names, and does not enforce the total wire-length limit while decoding.
+const DECODE_OPTS: DecodeOptions = DecodeOptions {
+    trailing_dot: true,
+    reject_empty: true,
+    enforce_name_len: false,
+};
 
 /// Why a browse ended without an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,168 +30,30 @@ impl std::fmt::Display for NoAnswer {
     }
 }
 
-/// Encode a DNS query name: length-prefixed labels, ending at the root.
-pub fn encode_name(name: &str) -> Option<Vec<u8>> {
-    let trimmed = name.trim().trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > MAX_DNS_NAME_LEN {
-        return None;
-    }
-    let mut out = Vec::with_capacity(trimmed.len() + 2);
-    for label in trimmed.split('.') {
-        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
-            return None;
-        }
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
-    }
-    out.push(0);
-    Some(out)
-}
-
 /// A standard header with RD=0 and one question.
 fn build_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
-    let qname = encode_name(name)?;
-    let mut out = Vec::with_capacity(12 + qname.len() + 4);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&[0x00, 0x00]); // flags: standard query
-    out.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
-    out.extend_from_slice(&[0x00, 0x00]); // ANCOUNT
-    out.extend_from_slice(&[0x00, 0x00]); // NSCOUNT
-    out.extend_from_slice(&[0x00, 0x00]); // ARCOUNT
-    out.extend_from_slice(&qname);
-    out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&[0x00, 0x01]); // QCLASS = IN
-    Some(out)
-}
-
-/// One decoded resource record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
-    pub owner: String,
-    pub rtype: u16,
-    pub rdata: Vec<u8>,
-    /// SRV only: the target name, decoded against the whole packet so
-    /// compression pointers inside it work.
-    pub target: Option<String>,
+    mdns::build_query(id, name, qtype, false)
 }
 
 /// Decode one DNS name, following compression pointers. Returns the name and
 /// the position after it in the packet.
-pub fn decode_name(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut hops = 0;
-    let mut jumped = false;
-    let mut after = pos;
-    loop {
-        if pos >= buf.len() {
-            return None;
-        }
-        let len = usize::from(buf[pos]);
-        if len == 0 {
-            if !jumped {
-                after = pos + 1;
-            }
-            break;
-        }
-        if len & 0xC0 == 0xC0 {
-            // A compression pointer: the next 14 bits are the offset.
-            if pos + 1 >= buf.len() {
-                return None;
-            }
-            let offset = ((len & 0x3F) << 8) | usize::from(buf[pos + 1]);
-            if !jumped {
-                after = pos + 2;
-                jumped = true;
-            }
-            hops += 1;
-            if hops > MAX_DNS_POINTER_HOPS {
-                return None;
-            }
-            pos = offset;
-            continue;
-        }
-        if len & 0xC0 != 0 {
-            return None; // Reserved label types.
-        }
-        if len > MAX_DNS_LABEL_LEN || pos + 1 + len > buf.len() {
-            return None;
-        }
-        labels.push(
-            std::str::from_utf8(&buf[pos + 1..pos + 1 + len])
-                .ok()?
-                .to_ascii_lowercase(),
-        );
-        pos += 1 + len;
-    }
-    if labels.is_empty() {
-        return None;
-    }
-    Some((format!("{}.", labels.join(".")), after))
+pub fn decode_name(buf: &[u8], pos: usize) -> Option<(String, usize)> {
+    mdns::decode_name_with(buf, pos, DECODE_OPTS)
 }
 
 /// Decode every record of a response packet (answer, authority and extra
 /// sections). Malformed packets yield nothing.
 pub fn parse_records(buf: &[u8]) -> Vec<Record> {
-    if buf.len() < 12 || buf[2] & 0x80 == 0 {
-        return Vec::new(); // Not a response.
-    }
-    let counts = |a: usize, b: usize| u16::from_be_bytes([buf[a], buf[b]]) as usize;
-    let qdcount = counts(4, 5);
-    let total = counts(6, 7) + counts(8, 9) + counts(10, 11);
-    let mut pos = 12usize;
-    let mut records = Vec::new();
-    for _ in 0..qdcount {
-        let (_, after) = match decode_name(buf, pos) {
-            Some(pair) => pair,
-            None => return Vec::new(),
-        };
-        pos = after + 4;
-        if pos > buf.len() {
-            return Vec::new();
-        }
-    }
-    for _ in 0..total {
-        let (owner, after) = match decode_name(buf, pos) {
-            Some(pair) => pair,
-            None => break,
-        };
-        if after + 10 > buf.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([buf[after], buf[after + 1]]);
-        let rdlength = u16::from_be_bytes([buf[after + 8], buf[after + 9]]) as usize;
-        let rdata_start = after + 10;
-        if rdata_start + rdlength > buf.len() {
-            break;
-        }
-        let target = if rtype == TYPE_SRV && rdlength >= 7 {
-            decode_name(buf, rdata_start + 6)
-                .map(|(name, _)| name)
-                .filter(|name| name != ".")
-        } else {
-            None
-        };
-        records.push(Record {
-            owner,
-            rtype,
-            rdata: buf[rdata_start..rdata_start + rdlength].to_vec(),
-            target,
-        });
-        pos = rdata_start + rdlength;
-    }
-    records
+    mdns::parse_records_with(buf, DECODE_OPTS)
 }
 
 /// An A record's address.
 fn a_record(rdata: &[u8]) -> Option<Ipv4Addr> {
-    if rdata.len() != 4 {
-        return None;
-    }
-    Some(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))
+    mdns::a_record(rdata)
 }
 
 fn usable(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_link_local()
+    mdns::is_usable_ipv4(ip, true)
 }
 
 /// Pick the best instance out of the records: a name that looks like the
@@ -245,34 +105,16 @@ pub async fn browse_service_ip(
     window: Duration,
     serial: &str,
 ) -> Result<Ipv4Addr, NoAnswer> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|_| NoAnswer)?;
-    let _ = socket.set_broadcast(true);
     let query = build_query(rand::random::<u16>(), service, TYPE_PTR).ok_or(NoAnswer)?;
-    for _ in 0..2 {
-        let _ = socket.send_to(&query, MDNS_MULTICAST_ADDR).await;
-    }
-    let deadline = tokio::time::Instant::now() + window;
+    let queries = [query.clone(), query];
     let mut records: Vec<Record> = Vec::new();
-    let mut buf = [0u8; 65535];
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(left, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, src))) => {
-                if src.port() != MDNS_PORT {
-                    continue;
-                }
-                records.extend(parse_records(&buf[..len]));
-                if let Some(ip) = pick(&records, serial) {
-                    return Ok(ip);
-                }
-            }
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
-    Err(NoAnswer)
+    // Accumulate records across packets so PTR/SRV/A can arrive separately.
+    mdns::query_multicast(&queries, window, 65535, |pkt| {
+        records.extend(parse_records(pkt));
+        pick(&records, serial)
+    })
+    .await
+    .ok_or(NoAnswer)
 }
 
 #[cfg(test)]
@@ -384,12 +226,5 @@ mod tests {
         let mut short = sample_response();
         short.truncate(short.len() - 2);
         let _ = parse_records(&short);
-    }
-
-    #[test]
-    fn pointer_loops_are_bounded() {
-        // A name pointing at itself.
-        let buf = [0xC0, 0x00];
-        assert!(decode_name(&buf, 0).is_none());
     }
 }

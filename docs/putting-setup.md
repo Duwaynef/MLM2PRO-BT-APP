@@ -36,7 +36,7 @@ Most people should use **Built-in Putting**.
 **Step 1: Turn putting on**
 
 1. Open **Settings** -> **Putting**.
-2. Tick **Enable Putting** — it saves as soon as you tick it.
+2. Tick **Enable Webcam Putting** — it saves as soon as you tick it. With it off nothing putting-related runs (no camera, no window, no program).
 3. Make sure **Use Built-in Putting** is ticked.
 
 The **Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY**. If it does not, click **Connect** on that card.
@@ -140,7 +140,7 @@ You can still open or close the window yourself; it follows the club again at th
 Use this only if you already rely on the standalone tracker.
 
 1. Download **ball_tracking** from the [cam-putting-py releases](https://github.com/alleexx/cam-putting-py/releases) and unzip it. By default the app looks for `./ball_tracking/ball_tracking.exe` (a **ball_tracking** folder next to this app).
-2. In **Settings** -> **Putting**, tick **Enable Putting** and **untick Use Built-in Putting**. The **External Putting App** options appear.
+2. In **Settings** -> **Putting**, tick **Enable Webcam Putting** and **untick Use Built-in Putting**. The **External Putting App** options appear.
 3. Set **External Putting App Path** to your **ball_tracking.exe** if it is somewhere else.
 4. Set **Camera Number** (0 is usually the first webcam), **Ball Color** (for example `white`, `yellow`, or `orange`), and **Camera Preview Width**.
 5. Optional settings:

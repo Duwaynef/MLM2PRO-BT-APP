@@ -218,16 +218,7 @@ mod tests {
 mod v3_scan_tests {
     use super::*;
     use crate::ble::MatchStrength;
-    use crate::launch_monitor::mlm::ids::SERVICE_UUID;
-    use btleplug::api::PeripheralProperties;
-
-    fn advert(name: &str) -> PeripheralProperties {
-        PeripheralProperties {
-            local_name: Some(name.to_string()),
-            services: vec![SERVICE_UUID],
-            ..PeripheralProperties::default()
-        }
-    }
+    use crate::launch_monitor::mlm::test_helpers::advert;
 
     #[test]
     fn the_mlm2pro_v3_scan_takes_mlm2pro_names_only() {

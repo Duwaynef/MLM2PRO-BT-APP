@@ -28,7 +28,10 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 - An area placed in the layout (e.g. the Shot Optimizer) shows; no separate enable button overrides the layout.
 
 ## Putting
-- Built-in putting has no Connect/Disconnect.
+- **Two separate settings.** *Enable Webcam Putting* (`putting_enabled`) is the master switch: off means nothing putting-related runs (no camera, tracker, popup, `ball_tracking.exe`, listener or READY bar; selecting the putter does nothing); on turns it all on. *Use Built-in Putting* (`use_native_putting`) only picks the engine (native Rust tracker or the old Python `ball_tracking.exe`) and never implies on or off.
+- The Home Putting card has no toggle or Enable button. Master off: pill "Off", no Connect/Disconnect, Auto Close greyed out, same size and grid slot. Master on + built-in: status only, no Connect/Disconnect (built-in putting has no Connect/Disconnect, master on). Master on + Python engine: Connect/Disconnect as before. The phone page card follows the same rules; its settings row "Webcam Putting" is the switch.
+- With the master off, the toolbar's Putting Cam button, Settings' Open Putting and the Putting page open no window and start no camera (greyed out; hover: "Turn on Enable Webcam Putting in Settings first").
+- **'Auto Close' on the Home Putting card is the same setting as 'Open and Close Putting Window With the Putter' in Settings** (`putting.OnlyLaunchWhenPutting`): one key, two labels. The popup closes on any non-putter club and whenever the guard goes off (master off, engine changed, Auto Close off, putting not wanted); it stays only while the simulator reports no club. Every open/close is logged at INFO with its reason, and a close ends the native window.
 - The putting popup (auto open/close when the club is the putter) shows only the video, borderless, at a place chosen like the shot video popup; the place is set both in the putting window and in Settings.
 
 ## Home cards (AGENTS.md GUI rules)

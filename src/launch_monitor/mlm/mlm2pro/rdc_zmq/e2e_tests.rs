@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::launch_monitor::mlm::test_helpers::{event_plain, run_coap_mock, CoapMockConfig};
 use crate::launch_monitor::mlm2pro::bootstrap::{self, LinkProfile};
 use crate::launch_monitor::mlm2pro::curvezmq::tests::{
     accept_curve_handshake, read_frame_raw, send_message, unseal_server_message,
@@ -129,14 +130,6 @@ where
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-}
-
-/// Wrap an event envelope into the MESSAGE plain the client `recv()`
-/// expects: `[inner flags octet = 0 (final frame)][payload]`.
-fn event_plain(event: &Value) -> Vec<u8> {
-    let mut plain = vec![0u8];
-    plain.extend_from_slice(event.to_string().as_bytes());
-    plain
 }
 
 /// Scripted FW 4.x device: CurveZMQ handshake, then reactive RDC command
@@ -306,43 +299,6 @@ async fn run_fake_device(
         for event in out_events {
             nonce += 1;
             send_message(&mut stream, &curve_box, nonce, &event_plain(&event)).await;
-        }
-    }
-}
-
-/// Minimal mock CoAP server (RFC 7252 subset): answers every CON POST with
-/// `2.05 Content` + `"ok"`, recording request payloads for assertions.
-async fn run_coap_mock(socket: UdpSocket, log: Arc<Mutex<Vec<String>>>) {
-    let mut buf = [0u8; 2048];
-    loop {
-        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
-            return;
-        };
-        let req = &buf[..n];
-        if req.len() < 4 {
-            continue;
-        }
-        let tkl = (req[0] & 0x0F) as usize;
-        // Scan for the 0xFF payload marker after the fixed header + token.
-        let mut i = 4 + tkl;
-        while i < req.len() && req[i] != 0xFF {
-            i += 1;
-        }
-        let payload = if i < req.len() {
-            String::from_utf8_lossy(&req[i + 1..]).to_string()
-        } else {
-            String::new()
-        };
-        log.lock().expect("coap log lock").push(payload);
-
-        // 2.05 Content response echoing msg id + token.
-        let token_end = (4 + tkl).min(req.len());
-        let mut resp = vec![0x40, 0x45, req[2], req[3]];
-        resp.extend_from_slice(&req[4..token_end]);
-        resp.push(0xFF);
-        resp.extend_from_slice(b"ok");
-        if socket.send_to(&resp, peer).await.is_err() {
-            return;
         }
     }
 }
@@ -735,7 +691,26 @@ async fn tc_e2e02_handshake_failure_triggers_coap_repair_then_success() {
     let coap_socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind coap");
     h.use_coap(&coap_socket);
     let coap_log: Arc<Mutex<Vec<String>>> = Arc::default();
-    let coap_task = tokio::spawn(run_coap_mock(coap_socket, coap_log.clone()));
+    let coap_log_cb = coap_log.clone();
+    let coap_cfg = CoapMockConfig {
+        header_byte: 0x40, // CON
+        empty_204_for_cert: false,
+        echo_token: true,
+    };
+    let coap_task = tokio::spawn(run_coap_mock(coap_socket, coap_cfg, move |req| {
+        let tkl = (req[0] & 0x0F) as usize;
+        // Scan for the 0xFF payload marker after the fixed header + token.
+        let mut i = 4 + tkl;
+        while i < req.len() && req[i] != 0xFF {
+            i += 1;
+        }
+        let payload = if i < req.len() {
+            String::from_utf8_lossy(&req[i + 1..]).to_string()
+        } else {
+            String::new()
+        };
+        coap_log_cb.lock().expect("coap log lock").push(payload);
+    }));
     h.connect().await;
 
     // First 10001 -> 9034 -> CoAP repair -> resent 10001 -> 9039 -> 10002.

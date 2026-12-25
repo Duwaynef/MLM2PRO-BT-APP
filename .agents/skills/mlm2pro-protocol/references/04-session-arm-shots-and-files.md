@@ -22,6 +22,7 @@ Command/event IDs, enums, and JSON schemas live in [01-constants-and-schemas.md]
 ### 1.2 Session Commands, Cameras & Sleep
 - **Arm intent (with camera state):**
   1. If sleeping: `WakeupDevice` (`10006`), ≤3.
+     **Connector (V3 session, `v3/session.rs`):** it now wakes too — one `WakeupDevice` (`10006`, empty `Data`, no answer awaited) right before an Arm attempt while the unit is known to sleep (sleeping is set by the unit's `2010` sleep-mode / `2011` power-off events, which the connector reads as its Sleep/PowerOff; the APK table's `2024`/`2025` ids are used for the disarm alias and the ball view on the wire, so they are not read as sleep), and again before attempts 2 and 3 of an unconfirmed Arm (≤3 wakes per intent). Never on connect, never for Disarm. Assumption: there is no FW 6 sleep capture yet, so the wake payload and its effect are unverified.
   2. If not armed: `ArmDevice` (`10004`), ≤3. (Sleeping only controls step 1; arming and camera switching always run.)
   3. Camera switch per requested state (below).
 - **Camera states:**
