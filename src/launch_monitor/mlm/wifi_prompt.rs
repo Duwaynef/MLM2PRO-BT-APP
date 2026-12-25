@@ -53,6 +53,9 @@ pub struct WifiPrompt {
     /// "Other network…" is picked: the name box stays up for a hidden or
     /// unscanned name even while the name box would otherwise be hidden.
     other: bool,
+    /// Set by Save when the typed network is not the computer's: the line is
+    /// drawn in the window (if it is still up) and shown as a message.
+    warning: Option<String>,
 }
 
 /// Which unit the window serves.
@@ -199,20 +202,16 @@ impl WifiPrompt {
                 pressed = Some(Button::Cancel);
             }
         });
-        // Not blocking: the unit and this PC have to share a network, so a
-        // different name is pointed out, and Save stays possible.
-        if self.choice == Some(WifiMode::LocalNetwork) {
-            let pc = crate::launch_monitor::mlm::wifi_current::cached();
-            if let Some(warning) = network_mismatch_warning(&self.ssid, pc.as_deref()) {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(warning)
-                            .color(theme::warn(ui.ctx()))
-                            .size(13.0),
-                    )
-                    .wrap(),
-                );
-            }
+        // Only after Save (never while typing): see `save_and_connect`.
+        if let Some(warning) = &self.warning {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(warning)
+                        .color(theme::warn(ui.ctx()))
+                        .size(13.0),
+                )
+                .wrap(),
+            );
         }
         if let Some(problem) = self.problem() {
             ui.label(egui::RichText::new(problem).weak().size(13.0));
@@ -337,10 +336,21 @@ impl WifiPrompt {
     }
 
     fn save_and_connect(&mut self, ctx: &SharedContext) {
+        let Some(mode) = self.choice else { return };
+        // Not blocking, one press: the network is saved and connected as
+        // always. If it is not the computer's, the line goes out as a message
+        // too, because this window closes with the save. Read before the
+        // refresh below empties the cached name.
+        if mode == WifiMode::LocalNetwork {
+            let pc = crate::launch_monitor::mlm::wifi_current::cached();
+            self.warning = network_mismatch_warning(&self.ssid, pc.as_deref());
+            if let Some(warning) = &self.warning {
+                ctx.show_snackbar(warning.clone(), 10);
+            }
+        }
         // Read the computer's network once more: the preselect started from
         // the first read, when the window opened.
         crate::launch_monitor::mlm::wifi_current::refresh();
-        let Some(mode) = self.choice else { return };
         let xpro = self.unit == PromptUnit::Mlm2xPro;
         ctx.update_settings(|s| {
             if mode == WifiMode::LocalNetwork {
@@ -747,33 +757,52 @@ mod tests {
         assert_eq!(network_mismatch_warning("  ", Some("HomeNet")), None);
     }
 
-    /// A different network is pointed out in the window, and Save still goes.
+    /// Save-only: nothing is said while typing; a Save with a network that
+    /// is not the computer's saves in the same press and says so in a
+    /// message (the window closes with the save); a match or an unknown
+    /// computer network says nothing.
     #[test]
-    fn a_different_network_is_warned_about_and_still_saved() {
-        let mut t = Test::new("wrong-net");
-        assert!(t.connect());
-        t.click("Home Wi-Fi");
-        crate::launch_monitor::mlm::wifi_current::set_runner(Some(fake_current_ssid));
-        t.ctx.set_wifi_scan_results(vec![("Cafe".into(), 71)]);
-        t.panel.wifi_prompt.as_mut().unwrap().ssid = "Cafe".into();
-        t.panel.wifi_prompt.as_mut().unwrap().prefilled = true;
-        let mut shown = false;
-        for _ in 0..100 {
-            shown = t.shows("This is not the network this computer is on (HomeNet).");
-            if shown {
-                break;
+    fn the_wrong_network_warning_comes_only_with_save() {
+        const WARNING: &str = "This is not the network this computer is on (HomeNet).";
+        for (typed, runner, warned) in [
+            ("Cafe", true, true),
+            ("HomeNet", true, false),
+            ("homenet ", true, false),
+            ("Cafe", false, false),
+        ] {
+            let mut t = Test::new("wrong-net");
+            assert!(t.connect());
+            t.click("Home Wi-Fi");
+            if runner {
+                crate::launch_monitor::mlm::wifi_current::set_runner(Some(fake_current_ssid));
+                for _ in 0..200 {
+                    if crate::launch_monitor::mlm::wifi_current::cached().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            t.ctx.set_wifi_scan_results(vec![(typed.into(), 71)]);
+            let prompt = t.panel.wifi_prompt.as_mut().unwrap();
+            prompt.ssid = typed.into();
+            prompt.prefilled = true;
+            assert!(!t.shows(WARNING), "{typed}: nothing before Save");
+            assert!(t.ctx.snapshot().snackbar.is_none());
+            t.click("Save & Connect");
+            assert_eq!(
+                t.wifi().wifi_ssid,
+                typed.trim(),
+                "{typed}: saved in one press"
+            );
+            assert!(t.sent().iter().any(|c| c.contains("Connect")));
+            let message = t.ctx.snapshot().snackbar.map(|(m, _, _)| m);
+            match (warned, message) {
+                (true, Some(m)) => assert!(m.contains(WARNING), "{m}"),
+                (false, None) => {}
+                (w, m) => panic!("{typed}: warned {w} but message {m:?}"),
+            }
+            crate::launch_monitor::mlm::wifi_current::set_runner(None);
         }
-        assert!(shown, "the warning is drawn");
-        t.click("Save & Connect");
-        assert_eq!(
-            t.wifi().wifi_ssid,
-            "Cafe",
-            "the warning does not block Save"
-        );
-        assert!(t.sent().iter().any(|c| c.contains("Connect")));
-        crate::launch_monitor::mlm::wifi_current::set_runner(None);
     }
 
     #[test]
@@ -915,6 +944,7 @@ mod tests {
             choice: Some(WifiMode::LocalNetwork),
             ssid: name,
             scanned: true,
+            warning: network_mismatch_warning("Cafe", Some("HomeNet")),
             ..Default::default()
         };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 420.0));
