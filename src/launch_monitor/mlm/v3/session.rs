@@ -20,11 +20,16 @@ const CLUB_DATA_WAIT: Duration = Duration::from_millis(1000);
 /// Club data older than this belongs to an earlier swing.
 const CLUB_DATA_AGE: Duration = Duration::from_secs(3);
 const NO_READ_AFTER: Duration = Duration::from_secs(10);
-/// Pause before arming again after the unit disarmed by itself.
-const REARM_WAIT: Duration = Duration::from_secs(2);
-/// Pause before asking again after the unit refused a disarm (it is still
-/// armed, e.g. busy processing a shot, and disarms itself when done).
-const DISARM_RETRY_WAIT: Duration = Duration::from_secs(2);
+/// How long an Arm or Disarm command waits for the unit's confirmation (its
+/// result or its `2007`/`2008` event) before it is sent once more: the
+/// official app's 10 s wait. A BUSY refusal is retried after `BUSY_WAIT`, up
+/// to `BUSY_ATTEMPTS` in all; any other refusal stops the intent.
+const CONFIRM_WAIT: Duration = Duration::from_secs(10);
+/// Commands for one Arm or Disarm intent in all: no-answer and BUSY attempts
+/// share this budget (the official app's three).
+const MAX_ATTEMPTS: u8 = 3;
+/// The "unit did it by itself" log line comes at most this often.
+const SELF_NOTE_GAP: Duration = Duration::from_secs(10);
 /// The real interval is not known.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_MISSED_HEARTBEATS: u32 = 5;
@@ -80,6 +85,10 @@ pub enum Output {
     /// Something the user should read.
     Notice(String),
     Log(String),
+    /// A line for the app log at INFO (the debug-level `Log` is for chatter).
+    Info(String),
+    /// A line for the app log at WARN.
+    Warn(String),
     /// The connection is of no use; do not reconnect.
     Unusable(String),
     Lost(&'static str),
@@ -123,7 +132,9 @@ pub const CAMERA_DISARMED: u8 = 1;
 pub fn camera_command_allowed(command: Command, camera_id: u8, armed: bool) -> bool {
     match command {
         Command::StartCameraStream if camera_id == CAMERA_DISARMED => !armed,
-        Command::StartCameraStream => armed,
+        // Shot Vision streams in either state: the official wizard runs it
+        // disarmed (DISARM_RS). A unit that refuses it is not armed for it.
+        Command::StartCameraStream => true,
         _ => true,
     }
 }
@@ -204,6 +215,29 @@ struct Heartbeat {
     answered: bool,
 }
 
+/// What the session owes the unit about arming: ONE command per intent (a
+/// change of what is wanted, the user's ARM, or the post-shot re-arm), then
+/// done. Nothing is sent again while the unit is in the wanted state, whatever
+/// it does by itself later. The official app's rule: commands are not
+/// re-sent per tick or polled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArmIntent {
+    want: bool,
+    phase: IntentPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentPhase {
+    /// To send; `attempt` is the number of this try (1 to [`MAX_ATTEMPTS`]).
+    Todo { attempt: u8 },
+    /// Sent at `at`, waiting for the unit's result or event.
+    Sent { at: Instant, attempt: u8 },
+    /// The unit is in the wanted state.
+    Done,
+    /// Refused, or not confirmed after the retry: nothing more is sent.
+    Stopped,
+}
+
 pub struct Session {
     desired: Desired,
     handshake: VecDeque<(Command, Value)>,
@@ -221,9 +255,27 @@ pub struct Session {
     sleep_sent: Option<Value>,
     /// Arming failed or the unit asked for a rest; wait for the user.
     held: bool,
-    arm_after: Option<Instant>,
-    /// A disarm was refused; the next one waits until then.
-    disarm_after: Option<Instant>,
+    /// The Arm or Disarm the session owes the unit: one command per intent
+    /// (see [`ArmIntent`]), never repeated while the unit is in the wanted
+    /// state, whatever it does by itself later.
+    intent: Option<ArmIntent>,
+    /// When the "unit did it by itself" line was last written.
+    last_self_note: Option<Instant>,
+    /// The unit told us it went to sleep (event 2010) or is switching off
+    /// (2011). Cleared by any command it accepts, by `2007`/`2001` showing
+    /// it up, and when the wake goes out.
+    sleeping: bool,
+    /// The attempt of the current Arm intent a wake was sent for.
+    woken_attempt: Option<u8>,
+    /// The current Arm intent started with a wake: every later attempt gets
+    /// one too (three wakes at most, like the three attempts).
+    woke_for_intent: bool,
+    /// The unit's first reported state of this session was looked at (see
+    /// [`Self::check_start_state`]): later changes are the unit's own doing.
+    start_state_seen: bool,
+    /// Lines for the log, handed out by [`Session::tick`]: INFO unless the
+    /// flag says warning.
+    notes: Vec<(bool, String)>,
     processing: Option<Instant>,
     club_data: Option<(ClubParameters, Instant)>,
     /// The shot waiting for its club data: payload, the deadline it goes out
@@ -325,6 +377,7 @@ impl Session {
         let partner_id = peer_id.clone();
         let mut handshake: VecDeque<(Command, Value)> = prejoin_handshake(peer_id).into();
         handshake.push_back((Command::CheckBattery, Value::Null));
+        let wants_armed = desired.armed;
         Self {
             desired,
             handshake,
@@ -338,8 +391,17 @@ impl Session {
             club_sent: None,
             sleep_sent: None,
             held: false,
-            arm_after: None,
-            disarm_after: None,
+            // Born wanting the unit armed: that is the first intent.
+            intent: wants_armed.then_some(ArmIntent {
+                want: true,
+                phase: IntentPhase::Todo { attempt: 1 },
+            }),
+            last_self_note: None,
+            sleeping: false,
+            woken_attempt: None,
+            woke_for_intent: false,
+            start_state_seen: false,
+            notes: Vec::new(),
             processing: None,
             club_data: None,
             shot: None,
@@ -380,7 +442,9 @@ impl Session {
 
     /// The ball position video's impact camera: unlike
     /// [`Self::request_camera`], the start may go out while the unit is
-    /// armed (proven on FW 6 by a live run: accepted, 15 fps, ARM kept).
+    /// armed. Proven on the owner's MLM2PRO FW 6.0.9 (live log 2026-12-24:
+    /// accepted, 15 fps, ARM kept); MLM2XPRO unproven; official-app photos
+    /// 2026-12-22 (Jake, MLM2XPRO) show the impact tile in game.
     pub fn request_ball_view_camera(&mut self, start: bool) {
         self.request_camera(start, CAMERA_DISARMED);
         self.impact_armed_ok = start;
@@ -403,6 +467,191 @@ impl Session {
             (*command == Command::StartCameraStream && !self.camera_allowed(*command, *id))
                 .then_some(*id == CAMERA_ARMED)
         })
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.notes.push((false, text.into()));
+    }
+
+    /// A new intent: the desired arm state changed, or the user asked again.
+    /// A unit that is in the wanted state needs no command.
+    fn start_intent(&mut self, want: bool) {
+        self.woken_attempt = None;
+        self.woke_for_intent = false;
+        // A command for the opposite state still on its way (ARM clicked, then
+        // DISARM) needs its own command even though the unit is not there yet.
+        let opposite_on_its_way = self.intent.is_some_and(|i| {
+            i.want != want && matches!(i.phase, IntentPhase::Todo { .. } | IntentPhase::Sent { .. })
+        });
+        self.intent = (self.armed != want || opposite_on_its_way).then_some(ArmIntent {
+            want,
+            phase: IntentPhase::Todo { attempt: 1 },
+        });
+    }
+
+    /// The first state the unit reports in a session. A unit that is armed
+    /// (State 4; a shot in progress is State 5 and left alone) while the app
+    /// wants it disarmed gets ONE disarm intent. Never again in this
+    /// session: later changes are the unit's own.
+    fn check_start_state(&mut self, params: &DeviceParams) {
+        if self.start_state_seen || params.state.is_none() {
+            return;
+        }
+        self.start_state_seen = true;
+        if params.state == Some(protocol::DEVICE_STATE_ARMED) && !self.desired.armed && !self.armed
+        {
+            self.mark_armed();
+            self.note("unit was already armed at session start; disarming once");
+            self.start_intent(false);
+        }
+    }
+
+    /// The command of an intent still to send; its attempt number.
+    fn intent_todo(&self, want: bool) -> Option<u8> {
+        match self.intent {
+            Some(ArmIntent {
+                want: w,
+                phase: IntentPhase::Todo { attempt },
+            }) if w == want => Some(attempt),
+            _ => None,
+        }
+    }
+
+    /// The unit is (now) in the state the intent wants: the intent is done,
+    /// whether the command's result or the unit's event said so.
+    fn confirm_intent(&mut self, armed: bool) -> bool {
+        match self.intent {
+            Some(intent) if intent.want == armed && intent.phase != IntentPhase::Done => {
+                self.intent = Some(ArmIntent {
+                    want: armed,
+                    phase: IntentPhase::Done,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The unit's arm state changed by its own event. What the session asked
+    /// for is confirmed; the shot rule arms again once; anything else is the
+    /// unit's own doing: logged (at most every [`SELF_NOTE_GAP`]) and left
+    /// as it is.
+    fn unit_changed(&mut self, armed: bool, after_shot: bool, now: Instant) {
+        if self.confirm_intent(armed) {
+            return;
+        }
+        if !armed && after_shot && self.desired.armed {
+            // The one exception: the unit disarms itself after a shot and
+            // the simulator still wants it armed. One Arm per shot.
+            self.start_intent(true);
+            return;
+        }
+        // An opposite intent still on its way is not "by itself".
+        if self.intent.is_some_and(|i| {
+            matches!(i.phase, IntentPhase::Todo { .. } | IntentPhase::Sent { .. })
+                && i.want != armed
+        }) {
+            return;
+        }
+        if self
+            .last_self_note
+            .is_some_and(|at| now.saturating_duration_since(at) < SELF_NOTE_GAP)
+        {
+            return;
+        }
+        self.last_self_note = Some(now);
+        self.note(format!(
+            "unit {} itself (not requested); leaving it as is",
+            if armed { "armed" } else { "disarmed" }
+        ));
+    }
+
+    /// The intent's command was refused for good: no retry.
+    fn stop_intent(&mut self, want: bool) {
+        if self.intent.is_some_and(|i| i.want == want) {
+            self.intent = Some(ArmIntent {
+                want,
+                phase: IntentPhase::Stopped,
+            });
+        }
+    }
+
+    /// An intent that waits for a state the unit is in already is done.
+    fn settle_intent(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.command, Command::Arm | Command::Disarm))
+        {
+            return;
+        }
+        if let Some(intent) = self.intent {
+            if matches!(intent.phase, IntentPhase::Todo { .. }) && self.armed == intent.want {
+                self.intent = Some(ArmIntent {
+                    want: intent.want,
+                    phase: IntentPhase::Done,
+                });
+            }
+        }
+    }
+
+    /// The Arm or Disarm of the intent just went out.
+    fn intent_sent(&mut self, command: Command, now: Instant) {
+        let want = command == Command::Arm;
+        let attempt = self.intent_todo(want).unwrap_or(1);
+        self.intent = Some(ArmIntent {
+            want,
+            phase: IntentPhase::Sent { at: now, attempt },
+        });
+        if attempt == 1 {
+            self.note(if want {
+                "Arm sent by the session (desired: armed)"
+            } else {
+                "Disarm sent by the session (desired: disarmed)"
+            });
+        }
+    }
+
+    /// An Arm or Disarm that nothing confirmed within [`CONFIRM_WAIT`]: sent
+    /// again, up to [`MAX_ATTEMPTS`] in all (BUSY retries share that budget),
+    /// then a warning and no more. A superseded intent is not looked at: the
+    /// newer one replaced it.
+    fn intent_timeout(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some(ArmIntent {
+            want,
+            phase: IntentPhase::Sent { at, attempt },
+        }) = self.intent
+        else {
+            return;
+        };
+        if now.saturating_duration_since(at) < CONFIRM_WAIT {
+            return;
+        }
+        let name = if want { "ARM" } else { "DISARM" };
+        let command = if want { Command::Arm } else { Command::Disarm };
+        // The unanswered command is dropped so that the retry can go out.
+        self.pending.take_if(|p| p.command == command);
+        if attempt >= MAX_ATTEMPTS {
+            self.intent = Some(ArmIntent {
+                want,
+                phase: IntentPhase::Stopped,
+            });
+            out.push(Output::Warn("unit did not confirm Arm/Disarm".to_string()));
+            if want {
+                out.push(notice(
+                    "The launch monitor did not get ready. Click ARM to try again.",
+                ));
+            }
+        } else {
+            let next = attempt + 1;
+            self.intent = Some(ArmIntent {
+                want,
+                phase: IntentPhase::Todo { attempt: next },
+            });
+            out.push(Output::Info(format!(
+                "{name} not confirmed after 10 s; retrying ({next}/{MAX_ATTEMPTS})"
+            )));
+        }
     }
 
     /// The first camera command the arm state allows, taken off the queue.
@@ -468,8 +717,11 @@ impl Session {
         self.in_session = false;
         self.armed = false;
         self.held = false;
-        self.arm_after = None;
-        self.disarm_after = None;
+        // A new session: the unit is armed again if the simulator wants it.
+        self.intent = self.desired.armed.then_some(ArmIntent {
+            want: true,
+            phase: IntentPhase::Todo { attempt: 1 },
+        });
     }
 
     pub fn is_armed(&self) -> bool {
@@ -551,9 +803,15 @@ impl Session {
         let asked_again = desired.arm_requests != self.desired.arm_requests;
         if asked_again || (desired.armed && !self.desired.armed) {
             self.held = false;
-            self.arm_after = None;
         }
+        let changed = asked_again || desired.armed != self.desired.armed;
+        let want = desired.armed;
         self.desired = desired;
+        // One command per intent: only a change of what is wanted (or the
+        // user's repeated ARM) starts one.
+        if changed {
+            self.start_intent(want);
+        }
     }
 
     /// The round-ended cancel ([`LinkCommand::CancelPendingArm`](super::link::LinkCommand::CancelPendingArm)):
@@ -569,7 +827,6 @@ impl Session {
         {
             self.retry = None;
         }
-        self.arm_after = None;
     }
 
     /// Commands sent after the whole handshake, for a transport that must
@@ -667,6 +924,7 @@ impl Session {
 
     /// The next command to send, if it is time for one.
     pub fn next_message(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.settle_intent();
         if self.pending.is_some() {
             return None;
         }
@@ -681,7 +939,19 @@ impl Session {
                     Some(step) => step.clone(),
                     None => match self.next_camera_command() {
                         Some(step) => step,
-                        None => self.wanted(now)?,
+                        None => {
+                            let step = self.wanted()?;
+                            if matches!(step.0, Command::Arm | Command::Disarm) {
+                                self.intent_sent(step.0, now);
+                            }
+                            if step.0 == Command::Wake {
+                                self.woken_attempt = self.intent_todo(true);
+                                self.woke_for_intent = true;
+                                self.sleeping = false;
+                                self.note("Wake sent: the unit was asleep");
+                            }
+                            step
+                        }
                     },
                 };
                 (command, data, 1)
@@ -689,6 +959,11 @@ impl Session {
         };
         self.number += 1;
         let message = protocol::encode_with_key(command, self.number, &data, &self.comm_key);
+        // The wake is fire-and-forget: the unit never answers it, so nothing
+        // waits for it and the Arm follows at once.
+        if command == Command::Wake {
+            return Some(message);
+        }
         self.pending = Some(Pending {
             command,
             number: self.number,
@@ -717,7 +992,7 @@ impl Session {
     }
 
     /// The command that brings the unit closer to [`Desired`].
-    fn wanted(&self, now: Instant) -> Option<(Command, Value)> {
+    fn wanted(&self) -> Option<(Command, Value)> {
         // The Bluetooth authentication ended without the unit taking a
         // form: the session setup and the arm commands would only be
         // refused with code 2, so nothing more goes out.
@@ -734,11 +1009,10 @@ impl Session {
                 return Some((Command::ConfigureSleep, data));
             }
         }
-        if !desired.armed && self.armed {
-            let rested = self.disarm_after.is_none_or(|at| now >= at);
-            return rested.then_some((Command::Disarm, Value::Null));
+        if self.intent_todo(false).is_some() && self.armed {
+            return Some((Command::Disarm, Value::Null));
         }
-        let arming = desired.armed && !self.armed && !self.held;
+        let arming = self.intent_todo(true).is_some() && !self.armed && !self.held;
         // A camera start waiting for its arm state also needs the session
         // open, which the arm normally opens: open it without arming.
         let camera_wants_session = !self.held
@@ -766,14 +1040,28 @@ impl Session {
                 return Some((Command::SetClub, json!({ "ClubType": club })));
             }
         }
-        let rested = self.arm_after.is_none_or(|at| now >= at);
-        (arming && rested).then_some((Command::Arm, Value::Null))
+        if arming {
+            // A sleeping unit is woken first (never for a disarm, never when
+            // it is not known to sleep): once before the first Arm, and
+            // again before every retry of an intent that needed one.
+            if let Some(attempt) = self.intent_todo(true) {
+                let needs = if attempt == 1 {
+                    self.sleeping
+                } else {
+                    self.woke_for_intent
+                };
+                if needs && self.woken_attempt != Some(attempt) {
+                    return Some((Command::Wake, Value::Null));
+                }
+            }
+        }
+        arming.then_some((Command::Arm, Value::Null))
     }
 
     /// A command is done with, one way or the other. Failed settings are not
     /// repeated, or they would block arming for good. What counts as sent is the
     /// command's own data: [`Desired`] may have changed since.
-    fn finish(&mut self, pending: &Pending, error: Option<i32>, now: Instant) {
+    fn finish(&mut self, pending: &Pending, error: Option<i32>) {
         let ok = error.is_none();
         if let Some(code) = error.filter(|_| {
             !matches!(
@@ -791,6 +1079,10 @@ impl Session {
                 // answer of this very handshake can carry the stale
                 // report — must not skip the arm the new session needs.
                 self.armed = false;
+                if self.desired.armed {
+                    // The new session needs its arm, whatever was settled.
+                    self.start_intent(true);
+                }
             }
             Command::SetSessionInfo => self.info_sent = Some(pending.data.clone()),
             Command::SetClub => {
@@ -800,18 +1092,28 @@ impl Session {
             // Even refused, do not ask again: the unit is told to arm anyway.
             Command::StartSession => self.in_session = true,
             Command::Arm => {
-                if ok && !self.armed {
-                    self.mark_armed();
+                if ok {
+                    if !self.armed {
+                        self.mark_armed();
+                    }
+                    self.confirm_intent(true);
+                } else {
+                    // A refusal other than BUSY (those were retried) stops
+                    // the intent at once; the unit's own state decides later.
+                    self.held = !self.armed;
+                    self.stop_intent(true);
                 }
-                self.held = !ok && !self.armed;
             }
             // A refused disarm (e.g. "Device is shot processing") leaves the
             // unit armed: only a success or its `2008`/`2024` event clears it.
-            Command::Disarm if ok => {
-                self.armed = false;
-                self.disarm_after = None;
+            Command::Disarm => {
+                if ok {
+                    self.armed = false;
+                    self.confirm_intent(false);
+                } else {
+                    self.stop_intent(false);
+                }
             }
-            Command::Disarm => self.disarm_after = Some(now + DISARM_RETRY_WAIT),
             _ => {}
         }
         if self
@@ -836,10 +1138,30 @@ impl Session {
             return;
         }
         let code = result.error_code;
+        let arm_command = matches!(pending.command, Command::Arm | Command::Disarm);
+        // An Arm or Disarm is retried only while its own intent is still the
+        // current one, and only within the intent's budget of attempts.
+        let intent_attempt = match self.intent {
+            Some(ArmIntent {
+                want,
+                phase: IntentPhase::Sent { attempt, .. },
+            }) if want == (pending.command == Command::Arm) => Some(attempt),
+            _ => None,
+        };
         if code == protocol::BUSY
             && pending.command != Command::EndSession
             && pending.attempts < BUSY_ATTEMPTS
+            && (!arm_command || intent_attempt.is_some_and(|a| a < MAX_ATTEMPTS))
         {
+            if let Some(attempt) = intent_attempt {
+                self.intent = Some(ArmIntent {
+                    want: pending.command == Command::Arm,
+                    phase: IntentPhase::Sent {
+                        at: now + BUSY_WAIT,
+                        attempt: attempt + 1,
+                    },
+                });
+            }
             self.retry = Some(Retry {
                 command: pending.command,
                 data: pending.data,
@@ -883,6 +1205,8 @@ impl Session {
         let auth_finished = (pending.command == Command::ApiAuthenticate)
             .then(|| Output::AuthFinished(ok, code, result.message.clone()));
         if ok {
+            // The unit took a command: it is awake.
+            self.sleeping = false;
             if let Some(finished) = auth_finished {
                 out.push(finished);
             }
@@ -935,7 +1259,7 @@ impl Session {
                 ));
             }
         }
-        self.finish(&pending, (!ok).then_some(code), now);
+        self.finish(&pending, (!ok).then_some(code));
         // The Bluetooth walk: a real refusal of the form — the unit knows
         // the command but not these keys — puts the next form at the front;
         // the last form's refusal ends the walk, and the session with it.
@@ -1016,7 +1340,11 @@ impl Session {
     fn command_data(&mut self, command: Command, data: &Value, out: &mut Vec<Output>) {
         match command {
             Command::GetDeviceInfo => self.device_info(data, out),
-            Command::CheckBattery => out.push(Output::Params(DeviceParams::parse(data))),
+            Command::CheckBattery => {
+                let params = DeviceParams::parse(data);
+                self.check_start_state(&params);
+                out.push(Output::Params(params));
+            }
             _ => {}
         }
     }
@@ -1057,37 +1385,43 @@ impl Session {
             event::SET_PARTNER_ID_RESULT => {
                 if let Some(pending) = self.pending.take_if(|p| p.command == Command::SetPartnerId)
                 {
-                    self.finish(&pending, None, now);
+                    self.finish(&pending, None);
                 }
             }
             event::HEARTBEAT_SIGNAL => self.on_heartbeat(),
             event::DEVICE_INFO => self.device_info(&data, &mut out),
             event::DEVICE_PARAMS => {
                 let params = DeviceParams::parse(&data);
+                if params.state.is_some() {
+                    self.sleeping = false;
+                }
+                self.check_start_state(&params);
                 if params.is_armed_state() && self.desired.armed && !self.armed {
                     self.mark_armed();
+                    self.confirm_intent(true);
                 }
                 out.push(Output::Params(params));
             }
             event::DEVICE_DISCONNECTED => out.push(Output::Lost("the unit hung up")),
             // The arm confirmation. It never starts shot processing.
             event::DEVICE_ARMED | event::DEVICE_ARMED_ALT => {
+                self.sleeping = false;
                 if !self.armed {
                     self.mark_armed();
+                    self.unit_changed(true, false, now);
                 }
             }
             // The disarm confirmation, also the unit's own disarm right after
             // every shot: the session must stop counting itself armed, or
             // the next shot is never armed for.
             event::DEVICE_DISARMED | event::DEVICE_DISARMED_ALT => {
-                if self.armed {
-                    // After a shot the unit may be armed again at once; a
-                    // disarm out of the blue (a rest the unit took) waits.
-                    self.arm_after = (!self.shot_since_arm).then(|| now + REARM_WAIT);
-                }
+                let was_armed = self.armed;
+                let after_shot = self.shot_since_arm;
                 self.armed = false;
-                self.disarm_after = None;
                 self.shot_since_arm = false;
+                if was_armed {
+                    self.unit_changed(false, after_shot, now);
+                }
             }
             event::SHOT_TRIGGERED => {
                 self.shot_since_arm = true;
@@ -1149,8 +1483,14 @@ impl Session {
                 self.hold(&mut out, "The launch monitor's battery is nearly empty.");
             }
             event::HEAT_WARNING => self.hold(&mut out, "The launch monitor is too hot."),
-            event::SLEEP_MODE => self.hold(&mut out, "The launch monitor went to sleep."),
-            event::POWER_OFF_MODE => self.hold(&mut out, "The launch monitor is switching off."),
+            event::SLEEP_MODE => {
+                self.sleeping = true;
+                self.hold(&mut out, "The launch monitor went to sleep.")
+            }
+            event::POWER_OFF_MODE => {
+                self.sleeping = true;
+                self.hold(&mut out, "The launch monitor is switching off.")
+            }
             id => out.push(Output::Log(format!(
                 "ignored event {id} ({})",
                 envelope.event_name
@@ -1201,7 +1541,17 @@ impl Session {
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Output> {
-        let mut out = Vec::new();
+        let mut out: Vec<Output> = std::mem::take(&mut self.notes)
+            .into_iter()
+            .map(|(warn, text)| {
+                if warn {
+                    Output::Warn(text)
+                } else {
+                    Output::Info(text)
+                }
+            })
+            .collect();
+        self.intent_timeout(now, &mut out);
         // The Bluetooth auth stopped before the link task ran (no forms
         // prepared): the notice goes out through the stream like every other,
         // and the attempt ends with it.
@@ -1230,7 +1580,7 @@ impl Session {
                     "The launch monitor did not get ready. Click ARM to try again.",
                 ));
             }
-            self.finish(&pending, Some(-1), now);
+            self.finish(&pending, Some(-1));
             // A silent 6000 never skips 4029 (SetPartnerId): 10001 on a
             // session with no registered partner id gets no answer at all.
             if pending.command == Command::ApiAuthenticate {
@@ -1714,8 +2064,9 @@ mod tests {
     }
 
     /// A refused `10005 DisarmDevice` (code -1, "Device is shot processing")
-    /// leaves the unit armed: the session keeps counting itself armed, asks
-    /// again only after a pause, and clears on the unit's `2008` event.
+    /// leaves the unit armed: the session keeps counting itself armed, stops
+    /// at once (no retry, as the official app does for a non-busy refusal)
+    /// and clears on the unit's `2008` event.
     #[test]
     fn a_refused_disarm_keeps_the_session_armed() {
         let mut talk = Talk::new(desired());
@@ -1732,19 +2083,14 @@ mod tests {
         assert_eq!(disarm["CommandID"], 10005);
         talk.answer(&disarm, -1, Value::Null);
         assert!(talk.session.is_armed(), "a refused disarm does not disarm");
-        assert!(talk.sent().is_none(), "no disarm again at once");
-
-        talk.wait(DISARM_RETRY_WAIT.as_millis() as u64);
-        let again = talk
-            .sent()
-            .expect("the disarm is asked again after the pause");
-        assert_eq!(again["CommandID"], 10005);
-        talk.answer(&again, -1, Value::Null);
-        assert!(talk.session.is_armed());
+        for _ in 0..10 {
+            talk.wait(1_000);
+            assert!(talk.sent().is_none(), "a refused disarm is not asked again");
+        }
 
         talk.receive(&fixtures::event(2008, Value::Null));
         assert!(!talk.session.is_armed(), "2008 clears the armed state");
-        talk.wait(DISARM_RETRY_WAIT.as_millis() as u64);
+        talk.wait(2_000);
         assert!(talk.sent().is_none(), "nothing more to disarm");
     }
 
@@ -2841,6 +3187,504 @@ mod tests {
         assert!(!ignored(&no_tilt));
     }
 
+    /// The log lines (INFO and WARN) of these outputs.
+    fn lines(outputs: &[Output]) -> Vec<String> {
+        outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Info(t) | Output::Warn(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count_sent(talk: &mut Talk, id: u64) -> usize {
+        let mut n = 0;
+        while let Some(command) = talk.sent() {
+            if command["CommandID"] == id {
+                n += 1;
+            }
+            talk.answer(&command, 0, Value::Null);
+        }
+        n
+    }
+
+    /// (a) One intent, one ArmDevice; confirmed, nothing more goes out however
+    /// long the session runs.
+    #[test]
+    fn an_arm_intent_sends_one_command_and_a_confirmed_arm_is_never_repeated() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        let mut arms = 0;
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            if id == 10004 {
+                arms += 1;
+            }
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        talk.receive(&fixtures::event(2007, Value::Null));
+        assert_eq!(arms, 1);
+        for _ in 0..30 {
+            talk.wait(1_000);
+            assert!(talk.sent().is_none());
+        }
+        // The unit loses its arm state by itself (no shot): left as it is.
+        let outputs = talk.receive(&fixtures::event(2008, Value::Null));
+        assert!(!talk.session.is_armed());
+        let outputs = [outputs, talk.wait(10)].concat();
+        assert!(talk.sent().is_none(), "no ARM for an unrequested disarm");
+        assert!(
+            lines(&outputs)
+                .contains(&"unit disarmed itself (not requested); leaving it as is".to_string()),
+            "{outputs:?}"
+        );
+    }
+
+    /// (b) The 2026-12-24 loop: after the one Disarm the unit re-arms itself
+    /// every 270 ms for 60 s of session time; there is exactly one
+    /// DisarmDevice, and the "armed itself" line is rate-limited.
+    #[test]
+    fn a_unit_that_rearms_itself_after_a_disarm_gets_exactly_one_disarm() {
+        let mut talk = Talk::new(desired());
+        talk.run();
+        let mut wanted = desired();
+        wanted.armed = true;
+        talk.session.set_desired(wanted.clone());
+        talk.run();
+        assert!(talk.session.is_armed());
+        wanted.armed = false;
+        talk.session.set_desired(wanted);
+        let mut disarms = 0;
+        let mut notes: Vec<String> = Vec::new();
+        for _ in 0..(60_000 / 270) {
+            if let Some(command) = talk.sent() {
+                if command["CommandID"] == 10005 {
+                    disarms += 1;
+                    talk.answer(&command, 0, Value::Null);
+                    talk.receive(&fixtures::event(2008, Value::Null));
+                }
+            }
+            talk.receive(&fixtures::event(2007, Value::Null));
+            notes.extend(lines(&talk.wait(270)));
+            // The unit disarms and re-arms itself again and again.
+            talk.receive(&fixtures::event(2008, Value::Null));
+        }
+        assert_eq!(disarms, 1, "one command for the one intent");
+        let armed_itself = notes
+            .iter()
+            .filter(|t| t.as_str() == "unit armed itself (not requested); leaving it as is")
+            .count();
+        assert!(
+            (1..=7).contains(&armed_itself),
+            "rate-limited to one per 10 s: {armed_itself} {notes:?}"
+        );
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|t| t.as_str() == "Disarm sent by the session (desired: disarmed)")
+                .count(),
+            1
+        );
+    }
+
+    /// (c) No confirmation within 10 s: up to three attempts in all, then a
+    /// warning and stop.
+    #[test]
+    fn an_unconfirmed_arm_is_tried_three_times_then_warned_about() {
+        let mut talk = Talk::new(desired());
+        talk.run();
+        let mut wanted = desired();
+        wanted.armed = true;
+        talk.session.set_desired(wanted);
+        let mut arms = 0;
+        let mut notes: Vec<String> = Vec::new();
+        let mut outputs_all: Vec<Output> = Vec::new();
+        for _ in 0..60 {
+            // Setup commands are answered; the ArmDevice is never answered.
+            while let Some(command) = talk.sent() {
+                if command["CommandID"] == 10004 {
+                    arms += 1;
+                } else {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+            let outputs = talk.wait(1_000);
+            notes.extend(lines(&outputs));
+            outputs_all.extend(outputs);
+        }
+        assert_eq!(arms, 3, "the command and its two retries");
+        for line in [
+            "ARM not confirmed after 10 s; retrying (2/3)",
+            "ARM not confirmed after 10 s; retrying (3/3)",
+        ] {
+            assert!(notes.contains(&line.to_string()), "{notes:?}");
+        }
+        assert!(outputs_all
+            .iter()
+            .any(|o| matches!(o, Output::Warn(t) if t == "unit did not confirm Arm/Disarm")));
+        assert!(
+            outputs_all
+                .iter()
+                .any(|o| matches!(o, Output::Notice(t) if t.contains("did not get ready"))),
+            "the existing notice style"
+        );
+    }
+
+    /// Confirmed on the second attempt: two commands; a superseded intent
+    /// is not retried; any confirmation ends the attempts.
+    #[test]
+    fn the_attempts_stop_on_a_confirmation_or_a_newer_intent() {
+        let arms_until = |talk: &mut Talk, rounds: usize, on_round: Option<(usize, &[u8])>| {
+            let mut arms = 0;
+            for round in 0..rounds {
+                while let Some(command) = talk.sent() {
+                    if command["CommandID"] == 10004 {
+                        arms += 1;
+                    } else {
+                        talk.answer(&command, 0, Value::Null);
+                    }
+                }
+                if let Some((at, message)) = on_round {
+                    if round == at {
+                        talk.receive(message);
+                    }
+                }
+                talk.wait(1_000);
+            }
+            arms
+        };
+        let mut wanted = desired();
+        wanted.armed = true;
+
+        // Confirmed by 2007 after the second attempt went out (about 11 s).
+        let mut talk = Talk::new(desired());
+        talk.run();
+        talk.session.set_desired(wanted.clone());
+        let event = serde_json::to_vec(&json!({
+            "EventID": 2007, "EventName": "APIEvent::DeviceArmed", "EventNumber": 1,
+            "DeviceID": 0, "IsEncrypted": false, "Data": null,
+        }))
+        .unwrap();
+        assert_eq!(arms_until(&mut talk, 60, Some((12, &event))), 2);
+
+        // DeviceParams showing the armed state confirms as well.
+        let mut talk = Talk::new(desired());
+        talk.run();
+        talk.session.set_desired(wanted.clone());
+        let params = params_event(protocol::DEVICE_STATE_ARMED);
+        assert_eq!(arms_until(&mut talk, 60, Some((12, &params))), 2);
+
+        // A newer intent (DISARM clicked) ends the ARM attempts.
+        let mut talk = Talk::new(desired());
+        talk.run();
+        talk.session.set_desired(wanted.clone());
+        let mut arms = arms_until(&mut talk, 12, None);
+        assert_eq!(arms, 2);
+        let mut off = wanted.clone();
+        off.armed = false;
+        talk.session.set_desired(off);
+        arms += arms_until(&mut talk, 40, None);
+        assert_eq!(arms, 2, "no more ArmDevice once superseded");
+    }
+
+    /// (d) A refusal other than BUSY stops the intent at once; BUSY is retried
+    /// after 1 s, three attempts in all.
+    #[test]
+    fn a_refused_command_stops_and_a_busy_one_is_tried_three_times() {
+        let mut talk = Talk::new(desired());
+        talk.run();
+        let mut wanted = desired();
+        wanted.armed = true;
+        talk.session.set_desired(wanted.clone());
+        let mut arms = 0;
+        while let Some(command) = talk.sent() {
+            if command["CommandID"] == 10004 {
+                arms += 1;
+                talk.answer(&command, -1, Value::Null);
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        assert_eq!(arms, 1);
+        for _ in 0..30 {
+            talk.wait(1_000);
+            assert!(talk.sent().is_none(), "a refused arm is not repeated");
+        }
+
+        // BUSY: attempts one second apart, three in all.
+        let mut talk = Talk::new(desired());
+        talk.run();
+        talk.session.set_desired(wanted);
+        let mut busy_arms = 0;
+        for _ in 0..40 {
+            while let Some(command) = talk.sent() {
+                if command["CommandID"] == 10004 {
+                    busy_arms += 1;
+                    talk.answer(&command, protocol::BUSY, Value::Null);
+                } else {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+            talk.wait(1_000);
+        }
+        assert_eq!(busy_arms, 3);
+    }
+
+    /// (e) The unit disarms itself after a shot and the simulator still
+    /// wants it armed: one ArmDevice per shot.
+    #[test]
+    fn the_post_shot_rearm_is_one_arm_per_shot() {
+        let (mut talk, _) = armed_talk();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        for shot in 1..=3 {
+            talk.receive(&fixtures::event(9043, Value::Null));
+            talk.receive(&fixtures::event(2008, Value::Null));
+            let arms = count_sent(&mut talk, 10004);
+            assert_eq!(arms, 1, "shot {shot}");
+            talk.receive(&fixtures::event(2007, Value::Null));
+            for _ in 0..5 {
+                talk.wait(1_000);
+                assert!(talk.sent().is_none());
+            }
+        }
+    }
+
+    /// Two quick user clicks, ARM then DISARM: one command each, in order.
+    #[test]
+    fn arm_then_disarm_clicks_send_two_commands_in_order() {
+        let mut talk = Talk::new(desired());
+        talk.run();
+        let mut wanted = desired();
+        wanted.armed = true;
+        wanted.arm_requests = 1;
+        talk.session.set_desired(wanted.clone());
+        let mut ids = Vec::new();
+        // Run the setup up to the ArmDevice, then click DISARM before the
+        // unit has answered it.
+        loop {
+            let command = talk.sent().expect("a command");
+            let id = command["CommandID"].as_u64().unwrap();
+            ids.push(id);
+            if id == 10004 {
+                wanted.armed = false;
+                talk.session.set_desired(wanted.clone());
+                talk.answer(&command, 0, Value::Null);
+                break;
+            }
+            talk.answer(&command, 0, Value::Null);
+        }
+        let disarm = talk.sent().expect("the disarm follows");
+        assert_eq!(disarm["CommandID"], 10005);
+        talk.answer(&disarm, 0, Value::Null);
+        assert!(talk.sent().is_none());
+        assert_eq!(ids.iter().filter(|i| **i == 10004).count(), 1);
+    }
+
+    fn params_event(state: u8) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "EventID": 2006,
+            "EventName": "APIEvent::DeviceParams",
+            "EventNumber": 1,
+            "DeviceID": 0,
+            "IsEncrypted": false,
+            "Data": { "State": state },
+        }))
+        .unwrap()
+    }
+
+    /// Runs the setup to the end; the ids sent and the log lines seen.
+    fn run_logged(talk: &mut Talk) -> (Vec<u64>, Vec<String>) {
+        let mut ids = Vec::new();
+        let mut notes = Vec::new();
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            ids.push(id);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+            notes.extend(lines(&talk.wait(10)));
+        }
+        (ids, notes)
+    }
+
+    /// A unit already armed when the session starts, the app wanting it
+    /// disarmed: one DisarmDevice, then nothing, even when the unit arms
+    /// itself again or reports its state again.
+    #[test]
+    fn a_unit_armed_at_session_start_is_disarmed_once() {
+        let mut talk = Talk::new(desired());
+        talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
+        let (ids, notes) = run_logged(&mut talk);
+        assert_eq!(ids.iter().filter(|i| **i == 10005).count(), 1, "{ids:?}");
+        assert!(
+            notes.contains(&"unit was already armed at session start; disarming once".to_string()),
+            "{notes:?}"
+        );
+        assert!(notes.contains(&"Disarm sent by the session (desired: disarmed)".to_string()));
+        talk.receive(&fixtures::event(2008, Value::Null));
+        for _ in 0..20 {
+            talk.receive(&fixtures::event(2007, Value::Null));
+            // The same session reports its state again (a reconnect of the
+            // link): no second disarm.
+            talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
+            talk.wait(1_000);
+            assert!(talk.sent().is_none(), "never repeated");
+            talk.receive(&fixtures::event(2008, Value::Null));
+        }
+    }
+
+    #[test]
+    fn a_unit_armed_at_start_that_is_wanted_armed_or_disarmed_at_start_needs_no_command() {
+        // Armed at start, the app wants it armed: no ArmDevice, no disarm.
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
+        let (ids, _) = run_logged(&mut talk);
+        assert!(!ids.contains(&10004) && !ids.contains(&10005), "{ids:?}");
+        // Disarmed at start, the app wants it disarmed: no command.
+        let mut talk = Talk::new(desired());
+        talk.receive(&params_event(1));
+        let (ids, notes) = run_logged(&mut talk);
+        assert!(!ids.contains(&10004) && !ids.contains(&10005), "{ids:?}");
+        assert!(!notes.iter().any(|n| n.contains("already armed")));
+        // ... and a later self-arm is only logged by the unit-changed path.
+        talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
+        talk.wait(1_000);
+        assert!(talk.sent().is_none());
+        // A shot in progress (State 5) at start is left alone.
+        let mut talk = Talk::new(desired());
+        talk.receive(&params_event(protocol::DEVICE_STATE_TRIGGERED));
+        let (ids, _) = run_logged(&mut talk);
+        assert!(!ids.contains(&10005), "{ids:?}");
+    }
+
+    /// Everything sent while the clock runs `secs` seconds: setup answered,
+    /// Wake and Arm left unanswered. The command ids in order.
+    fn ids_over(talk: &mut Talk, secs: usize) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for _ in 0..secs {
+            while let Some(command) = talk.sent() {
+                let id = command["CommandID"].as_u64().unwrap();
+                ids.push(id);
+                if id != 10004 && id != 10006 {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+            talk.wait(1_000);
+        }
+        ids
+    }
+
+    /// A session whose setup is done and whose unit is disarmed and asleep:
+    /// the next ARM needs nothing but the Arm (and the wake).
+    fn sleeping_talk() -> Talk {
+        let mut talk = Talk::new(arm_wish());
+        talk.run();
+        let mut off = arm_wish();
+        off.armed = false;
+        talk.session.set_desired(off);
+        talk.run();
+        assert!(!talk.session.is_armed());
+        talk.receive(&fixtures::event(2010, Value::Null));
+        talk
+    }
+
+    fn arm_again() -> Desired {
+        Desired {
+            arm_requests: 2,
+            ..arm_wish()
+        }
+    }
+
+    fn arm_wish() -> Desired {
+        let mut wanted = desired();
+        wanted.armed = true;
+        wanted.arm_requests = 1;
+        wanted
+    }
+
+    /// A sleeping unit is woken once before the first Arm (fire-and-forget:
+    /// the Arm follows at once); an awake one is not woken.
+    #[test]
+    fn a_sleeping_unit_is_woken_once_before_the_arm_and_an_awake_one_is_not() {
+        let mut talk = sleeping_talk();
+        talk.session.set_desired(arm_again());
+        // The Arm is answered this time.
+        let mut ids = Vec::new();
+        let mut notes = Vec::new();
+        for _ in 0..3 {
+            while let Some(command) = talk.sent() {
+                let id = command["CommandID"].as_u64().unwrap();
+                ids.push(id);
+                if id == 10006 {
+                    assert!(command["Data"].is_null() || command.get("Data").is_none());
+                } else {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+            notes.extend(lines(&talk.wait(10)));
+        }
+        let wakes = ids.iter().filter(|i| **i == 10006).count();
+        assert_eq!(wakes, 1, "{ids:?}");
+        let at = ids.iter().position(|i| *i == 10006).unwrap();
+        assert_eq!(ids[at + 1], 10004, "the Arm follows the wake: {ids:?}");
+        assert_eq!(ids.iter().filter(|i| **i == 10004).count(), 1);
+        assert!(
+            notes.contains(&"Wake sent: the unit was asleep".to_string()),
+            "{notes:?}"
+        );
+
+        // Awake: no wake. A disarm never wakes either.
+        let mut talk = sleeping_talk();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        talk.receive(&fixtures::event(2008, Value::Null));
+        talk.session.set_desired(arm_again());
+        let ids = ids_over(&mut talk, 3);
+        assert!(ids.contains(&10004) && !ids.contains(&10006), "{ids:?}");
+        // Asleep, but a DISARM never wakes: the unit is armed by itself first.
+        let mut talk = sleeping_talk();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        let mut off = arm_again();
+        off.armed = false;
+        talk.session.set_desired(off);
+        let ids = ids_over(&mut talk, 3);
+        assert!(ids.contains(&10005) && !ids.contains(&10006), "{ids:?}");
+    }
+
+    /// An Arm nobody confirms while the unit sleeps: a wake before each of
+    /// the three attempts, no more.
+    #[test]
+    fn an_unconfirmed_arm_of_a_sleeping_unit_wakes_before_each_attempt() {
+        let mut talk = sleeping_talk();
+        talk.session.set_desired(arm_again());
+        let ids = ids_over(&mut talk, 60);
+        let pairs: Vec<u64> = ids
+            .into_iter()
+            .filter(|i| *i == 10004 || *i == 10006)
+            .collect();
+        assert_eq!(pairs, vec![10006, 10004, 10006, 10004, 10006, 10004]);
+    }
+
+    /// `2007` shows the unit up: the sleeping flag is gone.
+    #[test]
+    fn the_sleeping_flag_is_cleared_by_2007() {
+        let mut talk = sleeping_talk();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        talk.receive(&fixtures::event(2008, Value::Null));
+        talk.session.set_desired(arm_again());
+        let ids = ids_over(&mut talk, 3);
+        assert!(ids.contains(&10004) && !ids.contains(&10006), "{ids:?}");
+    }
+
     /// An armed session: the whole setup answered with success.
     fn armed_talk() -> (Talk, Desired) {
         let mut wanted = desired();
@@ -2922,21 +3766,40 @@ mod tests {
         assert_eq!(shots(&outputs), 1, "shot #2: {outputs:?}");
     }
 
-    /// A disarm without a shot (the unit took a rest) still waits before
-    /// arming again.
+    /// A disarm without a shot (the unit took a rest) is the unit's own
+    /// doing: logged, left as it is, no ARM follows.
     #[test]
-    fn a_disarm_without_a_shot_waits_before_rearming() {
+    fn a_disarm_without_a_shot_is_left_alone() {
         let (mut talk, _) = armed_talk();
         talk.receive(&fixtures::event(2008, Value::Null));
         assert!(!talk.session.is_armed());
-        assert!(talk.sent().is_none(), "no ARM before the rest is over");
-        talk.now += REARM_WAIT;
-        assert_eq!(talk.sent().unwrap()["CommandID"], 10004);
+        for _ in 0..10 {
+            talk.wait(1_000);
+            assert!(talk.sent().is_none(), "no ARM for the unit's own disarm");
+        }
     }
 
     /// `10009`/`10010` go out when the arm state allows them: Shot Vision
     /// starts only while armed, Impact Vision only while disarmed; a stop
     /// always. `9000`/`9001` come back as camera outputs.
+    /// Impact Vision on a disarmed unit streams without any Arm or Disarm.
+    #[test]
+    fn impact_vision_while_disarmed_sends_no_arm_or_disarm() {
+        let mut talk = Talk::new(desired());
+        talk.run();
+        talk.session.request_camera(true, CAMERA_DISARMED);
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            while let Some(c) = talk.sent() {
+                ids.push(c["CommandID"].as_u64().unwrap());
+                talk.answer(&c, 0, Value::Null);
+            }
+            talk.wait(10);
+        }
+        assert!(ids.contains(&10009), "{ids:?}");
+        assert!(!ids.contains(&10004) && !ids.contains(&10005), "{ids:?}");
+    }
+
     #[test]
     fn camera_streams_follow_the_arm_state() {
         let mut talk = Talk::new(desired());
@@ -2970,11 +3833,10 @@ mod tests {
             assert_ne!(next["CommandID"], 10009, "no second start");
             talk.answer(&next, 0, Value::Null);
         }
-        // Disarmed: Shot Vision waits for the arm.
+        // Disarmed: Shot Vision starts at once (the official DISARM_RS view)
+        // and no ARM goes out for it.
         talk.session.request_camera(true, CAMERA_ARMED);
-        assert_eq!(talk.session.camera_waits_for(), Some(true));
-        assert!(talk.sent().is_none(), "nothing until the unit is armed");
-        talk.receive(&fixtures::event(2007, Value::Null));
+        assert_eq!(talk.session.camera_waits_for(), None);
         let start = talk.sent().unwrap();
         assert_eq!(
             (
@@ -2984,6 +3846,9 @@ mod tests {
             (Some(10009), Some(0))
         );
         talk.answer(&start, 0, Value::Null);
+        assert!(talk.sent().is_none(), "no ARM for Shot Vision");
+        // The unit is armed by someone else (the simulator, in game).
+        talk.receive(&fixtures::event(2007, Value::Null));
         // Armed: Impact Vision waits for the disarm; a stop goes at once.
         talk.session.request_camera(true, CAMERA_DISARMED);
         assert_eq!(talk.session.camera_waits_for(), Some(false));

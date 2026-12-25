@@ -1026,13 +1026,6 @@ impl ReplayPlayer {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             let rect = fit_aspect_inside(video_rect, w as f32 / h.max(1) as f32);
             ui.painter().image(tex.id(), rect, uv, theme::image_tint());
-            // The quality badge over the first tile's pane: painted over the
-            // picture, never laid out, so it moves nothing; only once the
-            // tile carries a picture, and only with lines the shot carries.
-            if index == 0 && self.overlays_on.badge && has_picture {
-                let lines = quality_badge::lines(&shot.shot, self.overlay_a.as_deref());
-                quality_badge::draw(ui.painter(), ui.ctx(), video_rect, &lines);
-            }
             // The Impact Vision overlays over the picture itself.
             if let Some((overlay, frame)) = &impact[index] {
                 crate::impact_overlay::draw_tile(
@@ -1126,12 +1119,16 @@ impl ReplayPlayer {
         stats: &crate::settings::ReplayStatsSettings,
         angle_row_extra: Option<&mut dyn FnMut(&mut egui::Ui)>,
     ) {
+        let badge = self
+            .overlays_on
+            .badge
+            .then(|| quality_badge::lines(&shot.shot, self.overlay_a.as_deref()));
         if self.ffmpeg_missing() {
             // Clips opened now would stay unreadable after FFmpeg is installed.
             let play = self.play_when_ready || self.playing;
             self.close();
             self.play_when_ready = play;
-            crate::ui::replay_stats::render_band(ui, shot, stats);
+            crate::ui::replay_stats::render_band_with_badge(ui, shot, stats, badge.as_deref());
             ui.separator();
             ffmpeg_notice::show(ui);
             return;
@@ -1143,16 +1140,16 @@ impl ReplayPlayer {
         // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
         // The compare band shows both shots' values and their difference;
-        // the single band the one shot's.
+        // the single band the one shot's (plus the quality badge when on).
         if let Some(c) = self.compare.as_ref() {
             crate::ui::replay_stats::render_compare_band(ui, shot, &c.shot, stats);
         } else {
-            crate::ui::replay_stats::render_band(ui, shot, stats);
+            crate::ui::replay_stats::render_band_with_badge(ui, shot, stats, badge.as_deref());
         }
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir, id_prefix, angle_row_extra);
         ui.separator();
-        if self.render_tiles(ui, id_prefix, shot) {
+        if self.render_tiles(ui, id_prefix) {
             self.toggle_play(shot, shots_dir);
         }
         self.render_transport(ui, shot, shots_dir);
@@ -2423,25 +2420,13 @@ impl ReplayPlayer {
     /// Single or side-by-side video tiles filling the available width, packed
     /// by the slots' preset aspects, leaving room below for
     /// [`Self::render_transport`]. Returns whether a video was clicked.
-    pub(crate) fn render_tiles(
-        &mut self,
-        ui: &mut egui::Ui,
-        id_prefix: &str,
-        shot: &StoredShot,
-    ) -> bool {
+    pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str) -> bool {
         let mut clicked = false;
         let frame = ui.available_size();
         // Both panes whenever the angle shows both or the two shots are
         // compared, even while a clip is still on its way: the layout is
         // laid out from the start.
         let two_up = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
-        // The quality badge's lines, measured once for the first tile: the
-        // badge is painted over that tile's picture, never laid out.
-        let badge = if self.overlays_on.badge {
-            Some(quality_badge::lines(&shot.shot, self.overlay_a.as_deref()))
-        } else {
-            None
-        };
         // The Impact Vision overlays' data per tile, computed up front: the
         // tiles below borrow the player mutably while they draw.
         let impact = [self.tile_impact(0), self.tile_impact(1)];
@@ -2492,7 +2477,6 @@ impl ReplayPlayer {
                                 size_a,
                                 TileExtras {
                                     missing: self.tile_empty[0],
-                                    badge: badge.as_deref(),
                                     impact: impact[0].clone(),
                                     toggles,
                                 },
@@ -2513,7 +2497,6 @@ impl ReplayPlayer {
                                 size_b,
                                 TileExtras {
                                     missing: self.tile_empty[1],
-                                    badge: None,
                                     impact: impact[1].clone(),
                                     toggles,
                                 },
@@ -2541,7 +2524,6 @@ impl ReplayPlayer {
                                 size_a,
                                 TileExtras {
                                     missing: self.tile_empty[0],
-                                    badge: badge.as_deref(),
                                     impact: impact[0].clone(),
                                     toggles,
                                 },
@@ -2562,7 +2544,6 @@ impl ReplayPlayer {
                                 size_b,
                                 TileExtras {
                                     missing: self.tile_empty[1],
-                                    badge: None,
                                     impact: impact[1].clone(),
                                     toggles,
                                 },
@@ -2589,7 +2570,6 @@ impl ReplayPlayer {
                 egui::vec2(frame.x.max(200.0), avail_h),
                 TileExtras {
                     missing: self.tile_empty[0],
-                    badge: badge.as_deref(),
                     impact: impact[0].clone(),
                     toggles,
                 },
@@ -3037,14 +3017,10 @@ pub(crate) fn render_compare_button(
 }
 
 /// What one tile's drawing needs beyond the pump: whether its clip is
-/// missing, the quality badge's lines (the first tile only), and the Impact
-/// Vision overlays (the tile showing the Impact clip).
-struct TileExtras<'a> {
+/// missing and the Impact Vision overlays (the tile showing the Impact clip).
+struct TileExtras {
     /// The clip is not on disk: the tile reads "No video".
     missing: bool,
-    /// The quality badge's lines, painted over the tile's picture, never
-    /// laid out.
-    badge: Option<&'a [quality_badge::BadgeLine]>,
     /// The shot's side car and the clip frame index at the playhead.
     impact: Option<(std::sync::Arc<ImpactOverlay>, usize)>,
     /// The three overlay toggles.
@@ -3061,7 +3037,7 @@ fn replay_tile_ui(
     pump: &FramePump,
     playing: bool,
     max_size: egui::Vec2,
-    extras: TileExtras<'_>,
+    extras: TileExtras,
 ) -> bool {
     let mut clicked = false;
     ui.push_id(id, |ui| {
@@ -3089,13 +3065,6 @@ fn replay_tile_ui(
                     }
                     None => resp.rect,
                 };
-                // The badge over the tile's pane: only with lines the shot
-                // carries.
-                if let Some(lines) = &extras.badge {
-                    if !lines.is_empty() {
-                        quality_badge::draw(ui.painter(), ui.ctx(), resp.rect, lines);
-                    }
-                }
                 // The Impact Vision overlays over the picture itself.
                 if let Some((overlay, frame)) = &extras.impact {
                     crate::impact_overlay::draw_tile(
@@ -3345,7 +3314,7 @@ mod tests {
             let _ = egui_ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().min.y;
-                    player.render_tiles(ui, "test_replay", &shot);
+                    player.render_tiles(ui, "test_replay");
                     let video = egui::Rect::from_min_max(
                         egui::pos2(ui.min_rect().min.x, before),
                         egui::pos2(ui.min_rect().max.x, ui.cursor().min.y),
@@ -3860,6 +3829,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
+        // The byte comparison below needs the store's pixels in the same
+        // packing as the pump's rgb24 decode, so the mode is pinned here
+        // instead of following the app-wide default.
+        player.preload = PreloadMode::Preload512;
         player.open_clips(&shot, &dir, None);
         crate::video::clip_tests::wait_done(player.clip_a.as_ref().unwrap());
         let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot, &dir));
@@ -4733,12 +4706,12 @@ mod tests {
                         ..Default::default()
                     };
                     let draw_tiled =
-                        |player: &mut ReplayPlayer, shot: &StoredShot| -> Vec<egui::Rect> {
+                        |player: &mut ReplayPlayer, _shot: &StoredShot| -> Vec<egui::Rect> {
                             let ctx = egui::Context::default();
                             let mut rects = Vec::new();
                             let _ = ctx.run(mk_input(), |ctx| {
                                 egui::CentralPanel::default().show(ctx, |ui| {
-                                    player.render_tiles(ui, "preset", shot);
+                                    player.render_tiles(ui, "preset");
                                 });
                                 rects = player.tile_rects_for_tests.clone();
                             });
@@ -4908,7 +4881,7 @@ mod tests {
             let mut used = 0.0;
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    player.render_tiles(ui, "fit", &shot);
+                    player.render_tiles(ui, "fit");
                     let top = ui.cursor().min.y;
                     player.render_transport(ui, &shot, &dir);
                     used = (ui.cursor().min.y - top).max(0.0);

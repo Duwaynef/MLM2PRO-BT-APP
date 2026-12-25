@@ -28,6 +28,9 @@ pub enum Command {
     EndSession,
     Arm,
     Disarm,
+    /// `WakeupDevice`, wire id 10006: empty payload, no answer. Sent before an
+    /// Arm while the unit sleeps.
+    Wake,
     CheckBattery,
     SetSessionInfo,
     ConfigureSleep,
@@ -64,6 +67,7 @@ impl Command {
             Self::EndSession => 10003,
             Self::Arm => 10004,
             Self::Disarm => 10005,
+            Self::Wake => 10006,
             Self::CheckBattery => 10007,
             Self::SetSessionInfo => 10008,
             Self::StartCameraStream => 10009,
@@ -90,6 +94,7 @@ impl Command {
             Self::EndSession => "APICommand::EndSession",
             Self::Arm => "APICommand::ArmDevice",
             Self::Disarm => "APICommand::DisarmDevice",
+            Self::Wake => "APICommand::WakeupDevice",
             Self::CheckBattery => "APICommand::CheckBattery",
             Self::SetSessionInfo => "APICommand::SetSessionInfo",
             Self::StartCameraStream => "APICommand::StartCameraStream",
@@ -154,6 +159,7 @@ mod documented_wire_ids {
             (Command::EndSession, 10003),
             (Command::Arm, 10004),
             (Command::Disarm, 10005),
+            (Command::Wake, 10006),
             (Command::CheckBattery, 10007),
             (Command::SetSessionInfo, 10008),
             (Command::StartCameraStream, 10009),
@@ -567,7 +573,7 @@ pub fn auth_refusal_wants_plaintext(code: i32) -> bool {
 
 /// `data[key]`, or its camelCase spelling (`BallSpeed` -> `ballSpeed`): the
 /// 9xxx events of FW 6.0.9 may spell the same fields either way.
-fn field<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn field<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
     data.get(key).or_else(|| {
         let mut chars = key.chars();
         let first = chars.next()?;

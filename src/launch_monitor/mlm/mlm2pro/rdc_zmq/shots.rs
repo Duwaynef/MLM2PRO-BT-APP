@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -984,7 +984,10 @@ impl RdcZmqClient {
                 announcement.fps
             ));
             let started = Instant::now();
-            let dest = temp_clip_path(&file_name);
+            let dest = file_transfer::temp_clip_path(
+                crate::launch_monitor::mlm::v3::V3Identity::Mlm2Pro.clip_prefix(),
+                &file_name,
+            );
             let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip).with_ports(ports);
             let fetched = source.fetch_clip(announcement, dest).await;
             release_transfer(permit);
@@ -1203,27 +1206,12 @@ fn release_transfer(permit: tokio::sync::OwnedSemaphorePermit) {
     });
 }
 
-static TEMP_CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// A unique temporary path for one downloaded shot clip. The file is a
-/// transfer scratch space only: [`BackendCommand::ShotClipReady`] hands it to
-/// the shot store, which moves it into `shots/` and deletes it on every
-/// failure path.
-fn temp_clip_path(file_name: &str) -> PathBuf {
-    let safe = file_transfer::safe_file_name(file_name);
-    let seq = TEMP_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "mlm2pro-shot-{pid}-{seq}-{safe}",
-        pid = std::process::id()
-    ))
-}
-
 /// Unique temporary paths for one `9002` RIFF download: the zip itself and a
 /// work directory for its extracted frames and the generated Impact Vision
 /// mp4. Both are removed once handled.
 fn temp_riff_paths(file_name: &str) -> (PathBuf, PathBuf) {
     let safe = file_transfer::safe_file_name(file_name);
-    let seq = TEMP_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = file_transfer::next_temp_seq();
     let pid = std::process::id();
     let zip = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}-{safe}"));
     let work = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}.d"));

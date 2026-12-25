@@ -658,22 +658,14 @@ impl NativeWifiManager {
         // networks and send the unit the Wi-Fi settings.
         if ap_mode_needs_wifi_setup(dev_conn_mode, resolved_ip.as_deref()) {
             let ssid = settings.monitors.mlm2pro.native_wifi.wifi_ssid.trim();
-            let (saved, hint) = if ssid.is_empty() {
-                (
-                    "no",
-                    "The MLM2PRO is not on your Wi-Fi yet. Choose your network in Settings > Wi-Fi Setup.",
-                )
-            } else {
-                (
-                    "unsent",
-                    "The MLM2PRO is not on your Wi-Fi yet. Click \"Send Wi-Fi to MLM2PRO\" in Settings.",
-                )
-            };
+            let unsent = !ssid.is_empty();
+            let saved = if unsent { "unsent" } else { "no" };
             self.ctx.logger.warn(format!(
                 "Native BLE: device is in AP mode and there are {saved} saved Wi-Fi networks - not dialing the direct-AP address; configure Wi-Fi in Settings",
             ));
-            self.ctx.set_lm_status("WI-FI SETUP NEEDED, OPEN SETTINGS");
-            self.ctx.show_snackbar(hint, 8);
+            crate::launch_monitor::mlm::wifi_prompt::notify_wifi_setup_needed(
+                &self.ctx, "MLM2PRO", unsent,
+            );
             return true;
         }
 

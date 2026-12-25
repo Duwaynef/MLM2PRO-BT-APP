@@ -19,6 +19,7 @@ use crate::settings::{ReplayStat, ReplayStatsSettings, ReplayStatsSize};
 use crate::shot_store::StoredShot;
 use crate::ui::last_shot_window::cards;
 use crate::ui::metric_picker;
+use crate::ui::quality_badge;
 use crate::ui::shot_metrics::{self, MetricId, ShotMetric};
 use crate::ui::theme;
 use eframe::egui;
@@ -639,12 +640,95 @@ pub(crate) fn pack(
 /// the turned-on order, for the tests that hold them inside the window and
 /// read their order. The controls live in the window's own top bar
 /// ([`render_controls`]), not beside the band.
+#[cfg(test)]
 pub fn render_band(
     ui: &mut egui::Ui,
     shot: &StoredShot,
     stats: &ReplayStatsSettings,
 ) -> Vec<egui::Rect> {
-    let cards = stat_cards(shot, &stats.stats);
+    render_band_with_badge(ui, shot, stats, None)
+}
+
+/// Build the extra Quality card for [`render_band_with_badge`]. Uses a fixed
+/// `worst_value` so the band's height and packing never depend on the shot.
+/// When `lines` is empty, the card shows a dim dash (`—`).
+fn badge_card(lines: &[quality_badge::BadgeLine]) -> (StatCard, bool, Option<String>) {
+    if lines.is_empty() {
+        return (
+            StatCard {
+                label: "Quality",
+                metric: Some(ShotMetric {
+                    id: None,
+                    label: "Quality",
+                    value: "—".to_string(),
+                    unit: "",
+                    hover: Some("No shot quality data reported by the unit."),
+                }),
+                id: None,
+                worst_value: "Estimated",
+                worst_unit: "",
+            },
+            false,
+            None,
+        );
+    }
+    let warning = lines.iter().any(|l| l.warning);
+    let summary = if let Some(first_warn) = lines.iter().find(|l| l.warning) {
+        if first_warn.text.contains("Radar") {
+            "Radar warn"
+        } else if first_warn.text.contains("Spin") {
+            "Spin warn"
+        } else {
+            "Warning"
+        }
+    } else if lines.iter().any(|l| l.text.contains("measured")) {
+        "Measured"
+    } else if lines.iter().any(|l| l.text.contains("estimated")) {
+        "Estimated"
+    } else {
+        lines[0].text.as_str()
+    };
+    let hover = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (
+        StatCard {
+            label: "Quality",
+            metric: Some(ShotMetric {
+                id: None,
+                label: "Quality",
+                value: summary.to_string(),
+                unit: "",
+                hover: None,
+            }),
+            id: None,
+            worst_value: "Estimated",
+            worst_unit: "",
+        },
+        warning,
+        Some(hover),
+    )
+}
+
+/// [`render_band`] with an optional shot quality badge card appended when
+/// `show_quality_badge` is on (`Some(lines)`). `None` leaves the band
+/// unchanged; `Some(&[])` keeps the slot with a dim dash so band height never
+/// jumps between shots.
+pub fn render_band_with_badge(
+    ui: &mut egui::Ui,
+    shot: &StoredShot,
+    stats: &ReplayStatsSettings,
+    badge: Option<&[quality_badge::BadgeLine]>,
+) -> Vec<egui::Rect> {
+    let mut cards = stat_cards(shot, &stats.stats);
+    let badge_info = badge.map(|lines| {
+        let (card, warning, hover) = badge_card(lines);
+        let idx = cards.len();
+        cards.push(card);
+        (idx, warning, hover)
+    });
     let gap = cards::GAP;
     let cards_w = ui.available_width();
     let avail_h = ui.available_height();
@@ -713,6 +797,27 @@ pub fn render_band(
             }
         },
     );
+    if let Some((idx, warning, hover)) = badge_info {
+        if let Some(&rect) = rects.get(idx) {
+            if warning {
+                let palette = theme::Palette::of(ui.ctx());
+                let stripe = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + 5.0, rect.min.y + 6.0),
+                    egui::vec2(3.0, (rect.height() - 12.0).max(4.0)),
+                );
+                ui.painter()
+                    .rect_filled(stripe, egui::CornerRadius::same(2), palette.warning);
+            }
+            if let Some(hover) = hover {
+                ui.interact(
+                    rect,
+                    ui.id().with("quality_badge_hover"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(hover);
+            }
+        }
+    }
     rects
 }
 
@@ -1178,6 +1283,65 @@ mod tests {
         assert!(
             !menu_open(&ctx),
             "a completed outside click must close the menu"
+        );
+    }
+
+    #[test]
+    fn quality_badge_card_keeps_band_height_independent_of_shot() {
+        let ctx = egui::Context::default();
+        let shot = StoredShot::new(
+            "s1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord {
+                shot_number: 1,
+                club: "7I".into(),
+                ball_speed: 120.0,
+                ..Default::default()
+            },
+        );
+        let stats = ReplayStatsSettings {
+            size: ReplayStatsSize::Compact,
+            stats: vec![ReplayStat::Club],
+        };
+        let empty_badge = quality_badge::lines(&shot.shot, None);
+        assert!(empty_badge.is_empty());
+        let measured_shot = crate::measurement::ShotRecord {
+            club_est_type: Some(0),
+            club_num_gs_obs: Some(5),
+            ..Default::default()
+        };
+        let filled_badge = quality_badge::lines(&measured_shot, None);
+        assert!(!filled_badge.is_empty());
+
+        let draw = |badge: Option<&[quality_badge::BadgeLine]>| {
+            let mut rects = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rects = render_band_with_badge(ui, &shot, &stats, badge);
+                    });
+                },
+            );
+            rects
+        };
+
+        let off = draw(None);
+        let on_empty = draw(Some(&empty_badge));
+        let on_filled = draw(Some(&filled_badge));
+        assert_eq!(off.len(), 1, "setting off adds no quality card");
+        assert_eq!(on_empty.len(), 2, "setting on keeps the empty slot");
+        assert_eq!(on_filled.len(), 2, "setting on shows the quality card");
+        assert_eq!(
+            on_empty[1].height(),
+            on_filled[1].height(),
+            "band height must not depend on the shot's quality data"
         );
     }
 }

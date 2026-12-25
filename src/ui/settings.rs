@@ -3818,7 +3818,13 @@ fn render_putting_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 if ui
                     .checkbox(
                         &mut app.settings_draft.putting.putting_enabled,
-                        "Enable Putting",
+                        "Enable Webcam Putting",
+                    )
+                    .on_hover_text(
+                        "The master switch for everything putting: the camera, the tracker, \
+                         the putting window and popup, the external program, the listener and \
+                         the READY bar. Off means none of it runs. \"Use Built-in Putting\" \
+                         only picks which tracker runs.",
                     )
                     .changed()
                 {
@@ -3888,7 +3894,7 @@ fn render_putting_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         "Use Built-in Putting",
                     )
                     .on_hover_text(
-                        "Use the app's built-in webcam putting tracker instead of an \
+                        "Chooses the engine only: the app's built-in webcam putting tracker instead of an \
                          external putting app.",
                     )
                     .changed()
@@ -3907,11 +3913,14 @@ fn render_putting_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &["/Putting/UseNativePutting"],
                 "",
             );
+            let master = state.settings.putting.putting_enabled;
             let open_window = setting_row(right, "", |ui| {
-                ui.button("Open Putting").on_hover_text(
-                    "Open or focus the built-in putting tracker window (same as the Putting \
-                     Cam button in the top bar)",
-                )
+                ui.add_enabled(master, egui::Button::new("Open Putting"))
+                    .on_hover_text(
+                        "Open or focus the built-in putting tracker window (same as the Putting \
+                         Cam button in the top bar)",
+                    )
+                    .on_disabled_hover_text(super::PUTTING_OFF_HINT)
             })
             .0
             .clicked();
@@ -4394,12 +4403,12 @@ fn render_overlays_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
                 "Shot Quality Badge",
             )
             .on_hover_text(
-                "Show a small badge over the replay and Last Shot videos \
-                 with what the unit says about the shot: whether the club \
-                 data was measured or estimated, how many club readings it \
-                 was measured from, and the unit's own warning flags (radar \
-                 interference, spin not confident). Off by default; shots \
-                 without the data show nothing.",
+                "Show a Quality card in the replay stats band with what the \
+                 unit says about the shot: whether the club data was measured \
+                 or estimated, how many club readings it was measured from, \
+                 and the unit's own warning flags (radar interference, spin \
+                 not confident). Off by default; shots without the data show \
+                 a dim dash so the band height stays fixed.",
             )
             .changed()
         {
@@ -5014,6 +5023,8 @@ pub(super) fn open_dialog(
 /// the path in force.
 fn remember_picked_program(draft: &mut AppSettings, path: &str) {
     let oc = &mut draft.open_connect;
+    let path = crate::settings::clean_program_path(path);
+    let path = path.as_str();
     oc.gs_pro_exe = path.to_string();
     let choice = oc.simulator;
     oc.simulator_slots.remember(choice, path, oc.gs_pro_port);
@@ -5154,6 +5165,27 @@ mod tests {
     use crate::settings::AppSettings;
     use eframe::egui;
     use std::collections::BTreeSet;
+
+    /// A pick that carries quotes is stored clean, in force and remembered.
+    #[test]
+    fn a_browsed_path_with_quotes_is_stored_clean() {
+        use crate::settings::Simulator;
+        let mut draft = AppSettings::default();
+        draft.open_connect.simulator = Simulator::MaxBogey;
+        super::remember_picked_program(&mut draft, "\"D:\\Max Bogey\\MaxBogey Sim.exe\"");
+        assert_eq!(
+            draft.open_connect.gs_pro_exe,
+            r"D:\Max Bogey\MaxBogey Sim.exe"
+        );
+        assert_eq!(
+            draft
+                .open_connect
+                .simulator_slots
+                .get(Simulator::MaxBogey)
+                .map(|r| r.exe.as_str()),
+            Some(r"D:\Max Bogey\MaxBogey Sim.exe")
+        );
+    }
 
     /// A program picked with Browse becomes the path in force and — for a
     /// named choice — its remembered entry too, so switching away and back

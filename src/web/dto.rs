@@ -662,6 +662,9 @@ pub struct UpdateProgressDto {
 /// The Home page's putting card: the state its buttons act on.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PuttingDto {
+    /// "Enable Webcam Putting", the master switch. Off: the card shows "Off"
+    /// and starts nothing.
+    pub master: bool,
     pub enabled: bool,
     /// The putting bar's fixed words and colour family, the same the
     /// desktop banner shows.
@@ -731,6 +734,7 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         shots,
         settings_rev: ctx.settings_revision(),
         putting: PuttingDto {
+            master: state.settings.putting.putting_enabled,
             enabled: state.putting_enabled,
             status: state.putting_bar.phrase().to_string(),
             tone: state.putting_bar.tone().key(),

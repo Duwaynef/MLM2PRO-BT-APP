@@ -306,7 +306,7 @@ fn licence_comm_key() -> [u8; 32] {
     ids::factory_null_licence()
         .ok()
         .and_then(|l| protocol::decode_comm_key(&l.comm_key).ok())
-        .or_else(|| static_comm_key().ok())
+        .or_else(|| ids::static_comm_key().ok())
         .unwrap_or([0u8; 32])
 }
 
@@ -760,14 +760,14 @@ pub(crate) fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
         // The cloud mints SessionKey/SessionSecret for `peer_id()`, so `10001`
         // must carry that same id (as on the working MLM2PRO path).
         let peer = bootstrap::peer_id().unwrap_or_default();
-        if let Some(key) = decode_key(&profile.comm_seed).or(static_comm_key().ok()) {
+        if let Some(key) = decode_key(&profile.comm_seed).or(ids::static_comm_key().ok()) {
             // The keys under the static comm key go first: on FW 6.0.9 (V3)
             // an activated unit took this form at once (code 0, one round
             // trip), while the same keys under the profile's comm key drew
             // code 14. The profile-key form and the plain JSON one (like
             // `rdc_zmq`) stay behind it as fallbacks, all on this DEALER
             // before any CoAP reset.
-            if let Ok(static_key) = static_comm_key() {
+            if let Ok(static_key) = ids::static_comm_key() {
                 commands.push(AuthCommand {
                     variant: AuthVariant::ProfileKeysStatic,
                     data: protocol::auth_body_encrypted(
@@ -1025,11 +1025,6 @@ fn decode_key(b64: &str) -> Option<[u8; 32]> {
         .decode(b64.trim())
         .ok()?;
     bytes.try_into().ok()
-}
-
-fn static_comm_key() -> Result<[u8; 32]> {
-    let text = String::from_utf8(ids::unscramble_embedded(ids::STATIC_COMM_SEED_HEX)?)?;
-    decode_key(&text).context("the static comm key has the wrong size")
 }
 
 /// A serial-looking string: long enough and alphanumeric.
@@ -1611,6 +1606,10 @@ impl LanConnection {
                     );
                 }
                 shared.handle(Output::Log(text));
+                Flow::Continue
+            }
+            Output::Info(_) | Output::Warn(_) => {
+                shared.handle(output);
                 Flow::Continue
             }
             Output::Lost(reason) => Flow::Stop(RunEnd::Lost(reason.to_string())),
@@ -2242,7 +2241,7 @@ mod tests {
         assert_eq!(commands[1].variant, AuthVariant::ProfileKeys);
         assert_eq!(commands[2].variant, AuthVariant::ProfileKeysPlaintext);
         // The static form opens under the static key and wins that key.
-        let static_key = static_comm_key().unwrap();
+        let static_key = ids::static_comm_key().unwrap();
         assert_eq!(commands[0].key, static_key);
         let body = open_auth_body(&commands[0].data, &static_key).expect("the body opens");
         assert_eq!(body["ApiKey"], "key-a");
@@ -2321,7 +2320,7 @@ mod tests {
             ]
         );
         let commands = auth_commands(Some(&profile));
-        assert_eq!(commands[0].key, static_comm_key().unwrap());
+        assert_eq!(commands[0].key, ids::static_comm_key().unwrap());
         assert_eq!(commands[0].variant.key_label(), "static");
         assert_eq!(commands[1].key, [3u8; 32]);
         assert!(open_auth_body(&commands[1].data, &[3u8; 32]).is_some());

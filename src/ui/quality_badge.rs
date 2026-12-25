@@ -1,19 +1,16 @@
-//! The shot quality badge: a small card drawn over the replay and Last Shot
-//! videos with what the unit itself says about the shot's quality — the club
-//! data's provenance (measured or estimated), how many GS club observations
-//! it was measured from, and the unit's own clear warning flags (radar
-//! interference, spin not confident).
+//! The shot quality badge: a card in the replay stats band with what the unit
+//! itself says about the shot's quality — the club data's provenance (measured
+//! or estimated), how many GS club observations it was measured from, and the
+//! unit's own clear warning flags (radar interference, spin not confident).
 //!
 //! Nothing here invents a score or interprets a value whose unit is unknown:
 //! `ClubDataProjError` is stored with the shot and never displayed, and no
-//! threshold turns the flags into a grade. A shot that carries none of this
-//! shows no badge at all — the same as the setting being off — and the badge
-//! is painted over the video, so it never moves a single pixel of layout.
+//! threshold turns the flags into a grade. When `show_quality_badge` is on, a
+//! shot that carries none of this keeps its card slot with a dim dash so the
+//! band height never jumps between shots.
 
 use crate::impact_overlay::ImpactOverlay;
 use crate::measurement::ShotRecord;
-use crate::ui::theme;
-use eframe::egui;
 
 /// One line of the badge.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,77 +62,6 @@ pub fn lines(shot: &ShotRecord, overlay: Option<&ImpactOverlay>) -> Vec<BadgeLin
         }
     }
     out
-}
-
-/// The badge's text size and spacing, in points.
-const FONT_SIZE: f32 = 12.0;
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 6.0;
-const LINE_GAP: f32 = 2.0;
-/// The gap the badge keeps from the video's edges.
-const MARGIN: f32 = 8.0;
-
-/// Paint the badge in the top-right corner of `area` (the tile's picture
-/// rect), in the theme's card design. Draws nothing when there are no lines
-/// or the badge would not fit without clipping — a badge never covers more
-/// of the picture than the corner it was given.
-pub fn draw(painter: &egui::Painter, ctx: &egui::Context, area: egui::Rect, lines: &[BadgeLine]) {
-    if lines.is_empty() || area.width() < 40.0 || area.height() < 40.0 {
-        return;
-    }
-    let palette = theme::Palette::of(ctx);
-    let font = egui::FontId::proportional(FONT_SIZE);
-    let galleys: Vec<std::sync::Arc<egui::Galley>> = lines
-        .iter()
-        .map(|l| {
-            let color = if l.warning {
-                palette.warning
-            } else {
-                palette.text
-            };
-            painter.layout_no_wrap(l.text.clone(), font.clone(), color)
-        })
-        .collect();
-    let text_w = galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
-    let text_h: f32 = galleys.iter().map(|g| g.size().y).sum::<f32>()
-        + LINE_GAP * lines.len().saturating_sub(1) as f32;
-    // The card's own stripe width, as in `last_shot_window::cards`.
-    let w = text_w + 2.0 * PAD_X + 5.0;
-    let h = text_h + 2.0 * PAD_Y;
-    if w + 2.0 * MARGIN > area.width() || h + 2.0 * MARGIN > area.height() {
-        return;
-    }
-    let rect = egui::Rect::from_min_size(
-        area.max - egui::vec2(MARGIN + w, MARGIN + h),
-        egui::vec2(w, h),
-    );
-    // The card's chrome: the rounded fill, the stroke and the accent stripe.
-    painter.rect(
-        rect,
-        egui::CornerRadius::same(theme::CORNER_RADIUS.round() as u8),
-        palette.card,
-        theme::tile_stroke(&palette),
-        egui::StrokeKind::Middle,
-    );
-    let stripe = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x + 5.0, rect.min.y + 6.0),
-        egui::vec2(3.0, (rect.height() - 12.0).max(4.0)),
-    );
-    painter.rect_filled(stripe, egui::CornerRadius::same(2), palette.accent);
-    let mut y = rect.min.y + PAD_Y;
-    for (line, galley) in lines.iter().zip(galleys.iter()) {
-        let color = if line.warning {
-            palette.warning
-        } else {
-            palette.text
-        };
-        painter.galley(
-            egui::pos2(rect.min.x + PAD_X + 5.0, y),
-            galley.clone(),
-            color,
-        );
-        y += galley.size().y + LINE_GAP;
-    }
 }
 
 #[cfg(test)]

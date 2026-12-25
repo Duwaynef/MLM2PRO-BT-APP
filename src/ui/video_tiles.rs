@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn tile_header_labels_truncate_instead_of_reflowing() {
         assert_eq!(truncate_label("RS (radar)", 400.0), "RS (radar)");
-        let long = "GS (impact) · device rejected StartCameraStream (9034 MLMCommandFailed)";
+        let long = "GS (impact) · the unit refused the camera start (code 9034)";
         let out = truncate_label(long, 120.0);
         assert!(out.ends_with('…'));
         assert!(out.chars().count() <= (120.0 / 6.2) as usize);

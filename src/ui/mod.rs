@@ -259,6 +259,9 @@ pub struct AppShell {
     putting_window_state: putting_window::PuttingWindowState,
     /// The borderless video-only putting popup, while the putter is selected.
     putting_popup: Option<putting_window::PuttingPopup>,
+    /// A popup `retire_putting_popup` closed, drawn once more to send its
+    /// viewport the Close command.
+    putting_popup_closing: Option<putting_window::PuttingPopup>,
     /// Every launch monitor the user can choose from.
     monitors: MonitorRegistry,
     /// The one the backend is driving, see [`Self::sync_monitor`].
@@ -414,6 +417,7 @@ impl AppShell {
             putting_follow: None,
             putting_window_state,
             putting_popup: None,
+            putting_popup_closing: None,
             monitors,
             monitor,
             monitor_panel: (monitor.ui_panel)(),
@@ -549,6 +553,10 @@ impl AppShell {
     /// Show the built-in Putting viewport and raise it (shared by the top-bar
     /// "Putting Cam" button and the Settings page "Open Putting Window").
     fn open_putting_window(&mut self, egui_ctx: &egui::Context) {
+        if !putting_master_on(&self.ctx) {
+            // Nothing putting-related opens with Enable Webcam Putting off.
+            return;
+        }
         if self.inline_layout && !self.putting_popped_out {
             // The page in the main window is the putting camera's place; the
             // window is its pop-out only.
@@ -580,6 +588,9 @@ impl AppShell {
 
     /// Open the Putting viewport with the camera running.
     fn show_putting(&mut self) {
+        if !putting_master_on(&self.ctx) {
+            return;
+        }
         self.show_putting_window = true;
         putting_window::start_camera(&self.ctx, &self.putting_tracker, &self.putting_window_state);
     }
@@ -596,7 +607,63 @@ impl AppShell {
     /// open or close the full Putting window in between; the popup and the
     /// window share the one camera.
     fn sync_putting_window(&mut self, state: &UiState) {
+        let putting = &state.settings.putting;
+        if !putting.putting_enabled {
+            // The master switch went off (or was never on): the camera, the
+            // popup and the window all go, and nothing follows the putter.
+            if self.show_putting_window
+                || self.putting_popup.is_some()
+                || self.putting_tracker.is_running()
+            {
+                if let Some(popup) = self.putting_popup.take() {
+                    self.ctx
+                        .logger
+                        .info("Putting popup closed: Enable Webcam Putting is off");
+                    self.retire_putting_popup(popup);
+                }
+                self.close_putting();
+            }
+            self.putting_follow = None;
+            return;
+        }
+        // "Auto Close" on the Home card and "Open and Close Putting Window
+        // With the Putter" in Settings are this one key. When the guard goes
+        // off, an open popup closes and its camera stops: auto close always
+        // closes.
+        let reason = if !putting.use_native_putting {
+            Some("the built-in putting engine is off")
+        } else if !putting.only_launch_when_putting {
+            Some("Auto Close is off")
+        } else if !state.putting_wanted {
+            Some("putting is not wanted")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if let Some(popup) = self.putting_popup.take() {
+                self.ctx
+                    .logger
+                    .info(format!("Putting popup closed: {reason}"));
+                self.retire_putting_popup(popup);
+                if self.show_putting_window || self.putting_tracker.is_running() {
+                    self.close_putting();
+                }
+            }
+            self.putting_follow = None;
+            return;
+        }
         let follow = putting_follows_club(state);
+        // The simulator went silent (no club): the popup stays as it is.
+        if follow.is_none() && self.putting_follow.is_some() && self.putting_popup.is_some() {
+            self.ctx
+                .logger
+                .info("Putting popup kept open: the simulator reports no club");
+        }
+        // Level trigger: a popup that is open while the club says "not the
+        // putter" is closed whatever the edge memory says.
+        if follow == Some(false) && self.putting_popup.is_some() {
+            self.putting_follow = None;
+        }
         if follow == self.putting_follow {
             return;
         }
@@ -605,8 +672,12 @@ impl AppShell {
             // Not raised: the simulator keeps the keyboard.
             Some(true) => self.open_putting_popup(),
             Some(false) => {
-                if let Some(mut popup) = self.putting_popup.take() {
-                    popup.close(&self.ctx);
+                if let Some(popup) = self.putting_popup.take() {
+                    self.ctx.logger.info(format!(
+                        "Putting popup closed: club changed to {}",
+                        state.gspro_club
+                    ));
+                    self.retire_putting_popup(popup);
                 }
                 // The full window or a popped-out page still wants the camera:
                 // closing the popup alone leaves it running for them.
@@ -614,7 +685,15 @@ impl AppShell {
                     self.close_putting();
                 }
             }
-            _ => {}
+            None => {}
+        }
+    }
+
+    /// Closes a popup taken out of `putting_popup`: one that was drawn is kept
+    /// for its last frame, which sends its viewport the Close command.
+    fn retire_putting_popup(&mut self, mut popup: putting_window::PuttingPopup) {
+        if popup.close(&self.ctx) {
+            self.putting_popup_closing = Some(popup);
         }
     }
 
@@ -623,6 +702,9 @@ impl AppShell {
     fn open_putting_popup(&mut self) {
         if self.putting_popup.is_none() {
             self.putting_popup = Some(putting_window::PuttingPopup::new());
+            self.ctx
+                .logger
+                .info("Putting popup opened: the putter is selected");
             putting_window::start_camera(
                 &self.ctx,
                 &self.putting_tracker,
@@ -1310,11 +1392,22 @@ fn auto_switch_action(
     }
 }
 
+/// What a disabled putting control says: the master switch is off.
+pub(crate) const PUTTING_OFF_HINT: &str = "Turn on Enable Webcam Putting in Settings first";
+
+/// "Enable Webcam Putting", the master switch, as saved.
+pub(crate) fn putting_master_on(ctx: &SharedContext) -> bool {
+    ctx.read_ui(|ui| ui.settings.putting.putting_enabled)
+}
+
 /// Whether the built-in Putting window should be open for the selected club.
 /// `None` if it does not depend on it, or no simulator has told the club.
 fn putting_follows_club(state: &UiState) -> Option<bool> {
     let putting = &state.settings.putting;
-    let follows = putting.use_native_putting
+    // The master switch first: with Enable Webcam Putting off nothing follows
+    // the putter, whatever the engine says.
+    let follows = putting.putting_enabled
+        && putting.use_native_putting
         && putting.only_launch_when_putting
         && state.putting_wanted
         && !state.gspro_club.is_empty();
@@ -1706,7 +1799,8 @@ impl eframe::App for AppShell {
                                             "Putting Cam"
                                         };
                                         if ui
-                                        .add(
+                                        .add_enabled(
+                                            ui_state.settings.putting.putting_enabled,
                                             egui::Button::new(
                                                 egui::RichText::new(putting_label).strong(),
                                             )
@@ -1715,6 +1809,7 @@ impl eframe::App for AppShell {
                                         .on_hover_text(
                                             "Open or focus the native Rust putting tracker window",
                                         )
+                                        .on_disabled_hover_text(PUTTING_OFF_HINT)
                                         .clicked()
                                     {
                                         self.open_putting_window(egui_ctx);
@@ -1920,7 +2015,20 @@ impl eframe::App for AppShell {
             );
             if still_open {
                 self.putting_popup = Some(popup);
+            } else {
+                self.ctx
+                    .logger
+                    .info("Putting popup closed: closed by the user");
             }
+        }
+
+        if let Some(mut closing) = self.putting_popup_closing.take() {
+            closing.render(
+                &self.ctx,
+                &self.putting_tracker,
+                &mut self.putting_window_state,
+                egui_ctx,
+            );
         }
 
         if let Some(tester) = &mut self.tester {
@@ -2982,6 +3090,21 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
+
+        // The master switch is off: the putter, a forced "wanted" flag, the
+        // toolbar's and Settings' manual opens all leave the camera alone.
+        ctx.update_settings(|s| s.putting.use_native_putting = true);
+        ctx.set_putting_wanted(true);
+        ctx.set_gspro_club("PT");
+        app.sync_putting_window(&ctx.snapshot());
+        assert!(app.putting_popup.is_none(), "no popup with the master off");
+        assert!(!app.putting_tracker.is_running(), "no camera either");
+        app.open_putting_window(&egui::Context::default());
+        app.show_putting();
+        assert!(!app.show_putting_window && !app.putting_tracker.is_running());
+        ctx.set_putting_wanted(false);
+        ctx.update_settings(|s| s.putting.putting_enabled = true);
+
         let mut select = |club: &str| {
             ctx.set_gspro_club(club);
             app.sync_putting_window(&ctx.snapshot());
@@ -3003,9 +3126,12 @@ mod tests {
         assert!(select("PT"));
         assert!(select(""), "the simulator went away");
         auto(false);
-        assert!(select("DR"), "no longer its business");
+        assert!(
+            !select("DR"),
+            "Auto Close off closes it: auto close always closes"
+        );
         auto(true);
-        assert!(!select("DR"), "closes at once when turned on");
+        assert!(!select("DR"), "stays closed on a non-putter club");
         ctx.update_settings(|s| s.putting.use_native_putting = false);
         assert!(!select("PT"), "the external tracker has its own window");
 
@@ -3019,6 +3145,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// "Auto Close" (Home) and "Open and Close Putting Window With the Putter"
+    /// (Settings) are one key. The popup closes on any non-putter club and
+    /// whenever the guard goes off (master, engine, Auto Close); it stays only
+    /// while the simulator is silent. Every transition is logged and every
+    /// close sends the viewport's own Close command.
+    #[test]
+    fn the_putting_popup_closes_on_every_guard_change_and_says_why() {
+        use crate::settings::UiLayout;
+        use crate::ui::window_place::set_monitors_for_test;
+        set_monitors_for_test(Some(vec![(0.0, 0.0, 1920.0, 1080.0, true)]));
+        let mut test = WindowTest::with_putting("putting-popup-close");
+        test.resize(1280.0, 720.0);
+        let ctx = test.ctx.clone();
+        ctx.update_settings(|s| {
+            s.application_settings.onboarded_v2 = true;
+            s.application_settings.ui_layout = UiLayout::Classic;
+            s.putting.native_putting.camera_index = 99;
+            s.putting.use_native_putting = true;
+            s.putting.only_launch_when_putting = true;
+        });
+        ctx.set_putting_wanted(true);
+        let id = putting_window::putting_popup_viewport_id();
+        let closes = |test: &WindowTest| {
+            test.screen.borrow().viewport_cmds.get(&id).map_or(0, |c| {
+                c.iter()
+                    .filter(|c| matches!(c, egui::ViewportCommand::Close))
+                    .count()
+            })
+        };
+        let logged = || ctx.logger.snapshot_arc().to_string();
+        let open = |test: &WindowTest| test.app.putting_popup.is_some();
+
+        // The putter opens it; Auto Close unchecked closes it.
+        ctx.set_gspro_club("PT");
+        test.frame(Vec::new());
+        assert!(open(&test), "opens on PT");
+        assert!(logged().contains("Putting popup opened"), "{}", logged());
+        assert_eq!(closes(&test), 0);
+        ctx.update_settings(|s| s.putting.only_launch_when_putting = false);
+        test.frame(Vec::new());
+        assert!(!open(&test), "Auto Close off closes it");
+        assert_eq!(closes(&test), 1, "the viewport got its Close command");
+        assert!(
+            logged().contains("Putting popup closed: Auto Close is off"),
+            "{}",
+            logged()
+        );
+        assert!(
+            logged().contains("Putting popup: window closed"),
+            "{}",
+            logged()
+        );
+        assert!(!test.app.putting_tracker.is_running(), "its camera stopped");
+        assert!(
+            test.app.putting_popup_closing.is_none(),
+            "closed after its last draw"
+        );
+
+        // Off -> on with a non-putter club: nothing opens.
+        ctx.set_gspro_club("DR");
+        ctx.update_settings(|s| s.putting.only_launch_when_putting = true);
+        test.frame(Vec::new());
+        assert!(!open(&test));
+
+        // Engine changed while open: closes.
+        ctx.set_gspro_club("PT");
+        test.frame(Vec::new());
+        assert!(open(&test));
+        ctx.update_settings(|s| s.putting.use_native_putting = false);
+        test.frame(Vec::new());
+        assert!(!open(&test), "engine off closes it");
+        assert_eq!(closes(&test), 1, "the viewport got its Close command");
+        assert!(
+            logged().contains("Putting popup closed: the built-in putting engine is off"),
+            "{}",
+            logged()
+        );
+        ctx.update_settings(|s| s.putting.use_native_putting = true);
+
+        // Master off while open: closes.
+        test.frame(Vec::new());
+        assert!(open(&test));
+        ctx.update_settings(|s| s.putting.putting_enabled = false);
+        test.frame(Vec::new());
+        assert!(!open(&test), "master off closes it");
+        assert_eq!(closes(&test), 1, "the viewport got its Close command");
+        assert!(
+            logged().contains("Putting popup closed: Enable Webcam Putting is off"),
+            "{}",
+            logged()
+        );
+        ctx.update_settings(|s| s.putting.putting_enabled = true);
+
+        // A silent simulator (club "") keeps it; any other club closes it.
+        test.frame(Vec::new());
+        assert!(open(&test));
+        ctx.set_gspro_club("");
+        test.frame(Vec::new());
+        assert!(open(&test), "kept while the simulator is silent");
+        assert!(
+            logged().contains("Putting popup kept open: the simulator reports no club"),
+            "{}",
+            logged()
+        );
+        ctx.set_gspro_club("DR");
+        test.frame(Vec::new());
+        assert!(!open(&test), "DR closes it");
+        assert_eq!(closes(&test), 1, "the viewport got its Close command");
+        assert!(
+            logged().contains("Putting popup closed: club changed to DR"),
+            "{}",
+            logged()
+        );
+        // Several frames later nothing reopens, the popup is not kept for
+        // another draw, and no second Close goes out.
+        for _ in 0..3 {
+            test.frame(Vec::new());
+        }
+        assert!(!open(&test));
+        assert!(test.app.putting_popup_closing.is_none());
+        assert_eq!(closes(&test), 1);
+        set_monitors_for_test(None);
+    }
+
     /// The putter opens a borderless video-only popup at the chosen place in
     /// every layout — Classic included — and leaves it with the putter. A
     /// corner picked in the settings moves it while the putter is selected.
@@ -3026,7 +3276,7 @@ mod tests {
     fn the_putting_popup_opens_at_its_chosen_corner_in_every_layout() {
         use crate::ui::window_place::{set_monitors_for_test, Corner, SavedPlace};
         set_monitors_for_test(Some(vec![(0.0, 0.0, 1920.0, 1080.0, true)]));
-        let mut test = WindowTest::new("putting-popup");
+        let mut test = WindowTest::with_putting("putting-popup");
         test.resize(1280.0, 720.0);
         let ctx = test.ctx.clone();
         ctx.update_settings(|s| {
@@ -5678,7 +5928,7 @@ mod tests {
                 ActivePage::Alignment,
                 ActivePage::Putting,
             ] {
-                let mut test = WindowTest::new("pop-out");
+                let mut test = WindowTest::with_putting("pop-out");
                 set_layout(&mut test, layout);
                 test.resize(1280.0, 720.0);
                 let (replays, alignment, putting) = inline_labels(layout);
@@ -5960,6 +6210,15 @@ mod tests {
     }
 
     impl WindowTest {
+        /// A test app with Enable Webcam Putting (the master switch) on, for
+        /// the tests of the putting windows.
+        fn with_putting(tag: &str) -> Self {
+            let test = Self::new(tag);
+            test.ctx
+                .update_settings(|s| s.putting.putting_enabled = true);
+            test
+        }
+
         fn new(tag: &str) -> Self {
             let temp_guard = crate::testdirs::TempDirGuard::new(&format!("ui-windows-{tag}"));
             let dir = temp_guard.path().to_path_buf();
@@ -6093,12 +6352,12 @@ mod tests {
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
             });
-            // The experimental ball position video, as an armed unit over
+            // The ball position video, as an armed unit over
             // the V3 LAN link waiting for a ball leaves it open: every
             // window test draws it too.
             use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView;
             self.ctx.update_settings(|s| {
-                s.monitors.mlm2pro.show_ball_position_video = true;
+                s.monitors.mlm2pro.fw6.show_ball_position_video = true;
             });
             self.ctx.update_ui(|ui| {
                 ui.mlm2pro_mut().v3_lan_connected = true;
@@ -9911,7 +10170,7 @@ mod tests {
             (
                 Page::Putting,
                 &[
-                    "Enable Putting",
+                    "Enable Webcam Putting",
                     "Use Built-in Putting",
                     "Only Run When Putter Is Selected",
                     "Hide External App Console Window",
@@ -10018,7 +10277,8 @@ mod tests {
     /// note style wraps inside the card when the column is narrow.
     #[test]
     fn the_simulator_page_notes_that_the_program_path_is_per_simulator() {
-        const NOTE: &str = "Each simulator remembers its own program path. Pick the simulator first, then Browse.";
+        const NOTE: &str =
+            "Each simulator remembers its own program path. Pick the simulator first, then Browse.";
         let mut test = WindowTest::new("sim-path-note");
         test.app.page = ActivePage::Settings;
         for width in [960.0, 1280.0] {
@@ -12526,11 +12786,158 @@ mod tests {
         );
     }
 
+    /// The test shot button's centre in the current main window.
+    fn test_shot_button_pos(test: &WindowTest) -> egui::Pos2 {
+        let screen = test.screen.borrow();
+        let (_, texts, _) = &screen.windows[MAIN];
+        texts
+            .iter()
+            .find(|d| d.text == "Send Test Shot")
+            .map(|d| d.rect.center())
+            .expect("the test shot button")
+    }
+
+    /// One real press and then NO further press events: the pointer moves a
+    /// few pixels (`wander` per frame, in points, inside the button) while
+    /// frames run at the idle cadence, until the hold time is over.
+    /// Returns the test after the hold, still pressed.
+    fn hold_once(tag: &str, ppp: f32, wander: f32, stay_on: bool) -> WindowTest {
+        let mut test = WindowTest::new(tag);
+        test.ctx
+            .update_settings(|s| s.open_connect.tournament_mode = false);
+        test.ctx.refresh_tournament();
+        test.egui_ctx.set_pixels_per_point(ppp);
+        test.resize(1280.0, 720.0);
+        let pos = test_shot_button_pos(&test);
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        let start = std::time::Instant::now();
+        let end = crate::ui::home::ADVANCED_TEST_SHOT_HOLD + std::time::Duration::from_millis(600);
+        let mut n = 0.0_f32;
+        while start.elapsed() < end {
+            n += 1.0;
+            let dx = if stay_on {
+                (n % 4.0 - 2.0) * wander
+            } else if start.elapsed() > std::time::Duration::from_secs(2) {
+                400.0
+            } else {
+                0.0
+            };
+            test.frame(vec![egui::Event::PointerMoved(pos + egui::vec2(dx, 0.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        test.frame(Vec::new());
+        test
+    }
+
+    fn release(test: &mut WindowTest) {
+        let pos = test_shot_button_pos(test);
+        test.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.frame(Vec::new());
+    }
+
+    fn test_shots(test: &mut WindowTest) -> usize {
+        test.drain_cmds()
+            .iter()
+            .filter(|c| matches!(c, BackendCommand::SendTestShot))
+            .count()
+    }
+
+    /// One press, no repeats, the pointer wiggling inside the button, at
+    /// several display scales: the dialog opens and a release sends no shot.
+    #[test]
+    fn a_single_press_with_a_wiggling_pointer_opens_the_advanced_dialog() {
+        for ppp in [1.0, 1.5, 2.0] {
+            let mut test = hold_once("hold-wiggle", ppp, 2.0, true);
+            assert!(test.app.show_advanced_test_shot, "ppp {ppp}: dialog opens");
+            release(&mut test);
+            assert_eq!(
+                test_shots(&mut test),
+                0,
+                "ppp {ppp}: no shot after the dialog"
+            );
+            let drawn = test.screen.borrow().windows[MAIN]
+                .1
+                .iter()
+                .any(|d| d.text == "Advanced Test Shot");
+            assert!(drawn, "ppp {ppp}: the dialog is drawn");
+        }
+    }
+
+    /// A perfectly still pointer works the same.
+    #[test]
+    fn a_single_still_press_opens_the_advanced_dialog() {
+        let test = hold_once("hold-still", 1.0, 0.0, true);
+        assert!(test.app.show_advanced_test_shot);
+    }
+
+    /// Leaving the button cancels the hold: no dialog, and the release off
+    /// the button sends no shot (a click needs the release on the button).
+    #[test]
+    fn leaving_the_button_cancels_the_hold() {
+        let mut test = hold_once("hold-leave", 1.0, 0.0, false);
+        assert!(!test.app.show_advanced_test_shot);
+        release(&mut test);
+        assert_eq!(test_shots(&mut test), 0);
+    }
+
+    /// With Enable Webcam Putting off, the toolbar's Putting Cam button is
+    /// greyed out: a click opens no window and starts no camera. With it on,
+    /// the same click opens the window.
+    #[test]
+    fn the_putting_cam_button_needs_the_master_switch() {
+        let mut test = WindowTest::new("putting-cam-master");
+        test.resize(1280.0, 720.0);
+        let click = |test: &mut WindowTest| {
+            let pos = {
+                let screen = test.screen.borrow();
+                let (_, texts, _) = &screen.windows[MAIN];
+                texts
+                    .iter()
+                    .find(|d| d.text.starts_with("Putting Cam"))
+                    .map(|d| d.rect.center())
+                    .expect("the Putting Cam button")
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+        };
+        test.frame(Vec::new());
+        click(&mut test);
+        assert!(
+            !test.app.show_putting_window && !test.app.putting_tracker.is_running(),
+            "master off: nothing opens, no camera"
+        );
+        test.ctx
+            .update_settings(|s| s.putting.putting_enabled = true);
+        test.frame(Vec::new());
+        click(&mut test);
+        assert!(test.app.show_putting_window, "master on: it opens");
+        test.app.close_putting();
+    }
+
     /// The Auto Close toggle's click flips the setting, the way every other
     /// button on the cards does.
     #[test]
     fn the_auto_close_toggle_clicks() {
-        let mut test = WindowTest::new("auto-close-click");
+        let mut test = WindowTest::with_putting("auto-close-click");
         test.resize(1280.0, 720.0);
         let before = test.ctx.get_settings().putting.only_launch_when_putting;
         let pos = {
@@ -12871,7 +13278,7 @@ mod tests {
                 for expanded in [true, false] {
                     for wheels in [0.0_f32, 12.0, 60.0] {
                         let tag = format!("put-overlap-{layout:?}-{width}-{expanded}-{wheels}");
-                        let mut test = WindowTest::new(&tag);
+                        let mut test = WindowTest::with_putting(&tag);
                         set_layout(&mut test, layout);
                         if inline {
                             test.app.page = ActivePage::Putting;
@@ -13208,7 +13615,7 @@ mod tests {
     /// an empty black one that could not be closed, and crash.
     #[test]
     fn opening_windows_at_once_creates_exactly_these() {
-        let mut test = WindowTest::new("once");
+        let mut test = WindowTest::with_putting("once");
         // Between two frames, like from another thread or a late click.
         test.open_all();
         for _ in 0..3 {
@@ -13340,6 +13747,7 @@ mod tests {
         ctx.update_settings(|s| {
             s.application_settings.onboarded_v2 = true;
             s.putting.use_native_putting = true;
+            s.putting.putting_enabled = true;
         });
         let mut app = AppShell::new(&cc, ctx.clone());
 
@@ -13403,6 +13811,57 @@ mod tests {
             saw_enable,
             "clicking Connect sends BackendCommand::PuttingEnable"
         );
+
+        // The master switch off: the pill says Off, the card has no
+        // Connect/Disconnect (either engine) and Auto Close is greyed out, so
+        // a click sends nothing. The card keeps its place in the grid.
+        for native in [true, false] {
+            ctx.update_settings(|s| {
+                s.putting.putting_enabled = false;
+                s.putting.use_native_putting = native;
+            });
+            let texts = run(&mut app, Vec::new());
+            assert!(
+                texts.iter().any(|(t, _)| t == "Off"),
+                "master off shows the Off pill: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, _)| t == "Connect" || t == "Disconnect" || t == "Enable"),
+                "master off: no Connect/Disconnect/Enable (native={native}): {texts:?}"
+            );
+            let auto = texts
+                .iter()
+                .find(|(t, _)| t.starts_with("Auto Close:"))
+                .map(|(_, r)| r.center())
+                .expect("Auto Close keeps its slot");
+            while rx.try_recv().is_ok() {}
+            let button = |pressed| egui::Event::PointerButton {
+                pos: auto,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let _ = run(&mut app, vec![egui::Event::PointerMoved(auto)]);
+            let _ = run(&mut app, vec![button(true)]);
+            let _ = run(&mut app, vec![button(false)]);
+            assert!(
+                rx.try_recv().is_err(),
+                "a greyed-out Auto Close sends nothing (native={native})"
+            );
+        }
+
+        // Master on with the built-in engine: status only.
+        ctx.update_settings(|s| {
+            s.putting.putting_enabled = true;
+            s.putting.use_native_putting = true;
+        });
+        let texts = run(&mut app, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == "Off"), "{texts:?}");
+        assert!(!texts
+            .iter()
+            .any(|(t, _)| t == "Connect" || t == "Disconnect"));
     }
 
     #[test]
@@ -13580,7 +14039,7 @@ mod tests {
                 Sub::Putting => ("Putting Tracker", putting_window::putting_viewport_id()),
             };
 
-            let mut test = WindowTest::new(&format!("sub-chrome-{name}"));
+            let mut test = WindowTest::with_putting(&format!("sub-chrome-{name}"));
             let open = |test: &mut WindowTest, which: &Sub| match which {
                 Sub::LastShot => test.app.open_last_shot_window(&test.egui_ctx),
                 Sub::Putting => test.app.open_putting_window(&test.egui_ctx),

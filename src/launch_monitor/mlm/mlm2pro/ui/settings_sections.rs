@@ -28,36 +28,19 @@ pub(super) fn connection_mode(
     draft: &mut Mlm2ProSettings,
     edit: &mut SectionState<'_>,
 ) -> bool {
-    let before = draft.connection_mode;
-    let mut selected = before;
-    let label = before.label().to_string();
-    let mut picked = false;
-    setting_row(ui, "Connection Mode:", |ui| {
-        combo(ui, "lm_connection_mode", &label, form::MENU_WIDTH, |ui| {
-            for candidate in ConnectionMode::ALL {
-                if ui
-                    .selectable_value(&mut selected, candidate, candidate.label())
-                    .changed()
-                {
-                    picked = true;
-                }
-            }
-        });
-    });
-    let mut dirty = false;
-    if picked && selected != before {
-        if unit_is_up(cx.ctx) {
-            // The switch disconnects the unit: the shell asks first.
-            *edit.pending_switch = Some(SwitchPick {
-                path: "/Monitors/Mlm2Pro/ConnectionMode",
-                value: json!(selected),
-            });
-        } else {
-            draft.connection_mode = selected;
-            dirty = true;
-        }
-    }
-    dirty
+    // The Pro's own mode list (it offers Native Wi-Fi and USB with 3rd-party BLE).
+    fw6::settings_ui::connection_mode_picker(
+        ui,
+        cx,
+        edit,
+        &fw6::settings_ui::ModeMenu {
+            id_salt: "lm_connection_mode",
+            switch_path: "/Monitors/Mlm2Pro/ConnectionMode",
+            all: &ConnectionMode::ALL,
+            label: ConnectionMode::label,
+        },
+        &mut draft.connection_mode,
+    )
 }
 
 pub(super) fn connection_options(

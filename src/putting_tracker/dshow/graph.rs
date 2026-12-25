@@ -29,7 +29,7 @@
 #![allow(non_snake_case)]
 
 use super::convert::{self, RawFrame, Subtype};
-use super::modes::{self, CapSkip, Mode, OfferedCap, Request};
+use super::modes::{self, CapSkip, Mode, OfferedCap, RangeCaps, Request};
 use crate::logger::AppLogger;
 use crate::putting_tracker::capture::CameraMode;
 use nokhwa::utils::{FrameFormat, Resolution};
@@ -386,11 +386,21 @@ impl DshowCamera {
             modes: offered,
             media_types: mut caps,
             summaries,
+            expanded,
         } = stream;
-        let Some(index) = modes::pick(&offered, request) else {
+        let order = modes::ranked(&offered, request);
+        if order.is_empty() {
             return Err(modes::describe_no_mode(&device.name, &summaries));
-        };
-        let mode = set_mode(&config, offered[index], &mut caps[index])?;
+        }
+        let (index, mode) = settle_mode(
+            &config,
+            &offered,
+            &mut caps,
+            &expanded,
+            &order,
+            &device.name,
+            logger,
+        )?;
 
         // The Sample Grabber and the null renderer the stream ends in.
         let grabber_filter: IBaseFilter =
@@ -495,6 +505,20 @@ impl DshowCamera {
                 chosen.height,
                 chosen.fps,
             ));
+            let from_ranges = expanded.iter().filter(|e| **e).count();
+            if from_ranges > 0 {
+                logger.info(format!(
+                    "Putting: DirectShow camera {}: {} of the {} modes were expanded from \
+                     size-less ranges; running {} {}x{} @ {} fps",
+                    device.name,
+                    from_ranges,
+                    offered.len(),
+                    mode.subtype.label(),
+                    chosen.width,
+                    chosen.height,
+                    chosen.fps,
+                ));
+            }
         }
         Ok(Self {
             rx,
@@ -672,6 +696,66 @@ impl OwnedMediaType {
         Ok(Self(copy))
     }
 
+    /// Writes `interval` as `AvgTimePerFrame` whatever the block held before
+    /// (a driver that reports 0 there but states a rate range in its caps).
+    /// `false` when the format block is not a `VIDEOINFOHEADER` or `2`.
+    fn set_interval(&mut self, interval: i64) -> bool {
+        let cb = self.0.cbFormat as usize;
+        if self.0.pbFormat.is_null() {
+            return false;
+        }
+        if self.0.formattype == FORMAT_VideoInfo && cb >= std::mem::size_of::<VIDEOINFOHEADER>() {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER.
+            unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER>()) }.AvgTimePerFrame = interval;
+            true
+        } else if self.0.formattype == FORMAT_VideoInfo2
+            && cb >= std::mem::size_of::<VIDEOINFOHEADER2>()
+        {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER2.
+            unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER2>()) }.AvgTimePerFrame =
+                interval;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes a concrete size, frame period and image size into this media
+    /// type's `VIDEOINFOHEADER` or `VIDEOINFOHEADER2`: how a size-less range
+    /// becomes one mode. `false` when the format block is not one of those.
+    fn set_geometry(&mut self, subtype: Subtype, width: u32, height: u32, interval: i64) -> bool {
+        let cb = self.0.cbFormat as usize;
+        let size_image = modes::image_size(subtype, width, height);
+        let (w, h) = (width as i32, height as i32);
+        // The driver's own sign of the height stays (a bottom-up DIB is
+        // positive); a header that carried none is positive.
+        let signed = |current: i32| if current < 0 { -h } else { h };
+        if self.0.pbFormat.is_null() {
+            return false;
+        }
+        if self.0.formattype == FORMAT_VideoInfo && cb >= std::mem::size_of::<VIDEOINFOHEADER>() {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER.
+            let header = unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER>()) };
+            header.bmiHeader.biWidth = w;
+            header.bmiHeader.biHeight = signed(header.bmiHeader.biHeight);
+            header.bmiHeader.biSizeImage = size_image;
+            header.AvgTimePerFrame = interval;
+        } else if self.0.formattype == FORMAT_VideoInfo2
+            && cb >= std::mem::size_of::<VIDEOINFOHEADER2>()
+        {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER2.
+            let header = unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER2>()) };
+            header.bmiHeader.biWidth = w;
+            header.bmiHeader.biHeight = signed(header.bmiHeader.biHeight);
+            header.bmiHeader.biSizeImage = size_image;
+            header.AvgTimePerFrame = interval;
+        } else {
+            return false;
+        }
+        self.0.lSampleSize = size_image;
+        true
+    }
+
     /// Updates `AvgTimePerFrame` in this media type's `VIDEOINFOHEADER` or
     /// `VIDEOINFOHEADER2` format block when present and large enough.
     fn set_avg_time_per_frame(&mut self, interval: i64) {
@@ -712,6 +796,9 @@ struct StreamModes {
     media_types: Vec<OwnedMediaType>,
     /// One entry per capability the driver described, accepted or not.
     summaries: Vec<OfferedCap>,
+    /// Per mode: it was expanded from a range whose media type carries no
+    /// size, so the size is only real once the camera read it back.
+    expanded: Vec<bool>,
 }
 
 /// The modes the camera's capture pin offers, paired with deep copies of the
@@ -742,6 +829,9 @@ fn stream_modes(
     let mut media_types = Vec::new();
     let mut summaries = Vec::new();
     let mut lines = Vec::new();
+    // Modes made from ranges whose media type has no size, added after the
+    // concrete ones (smallest size first, see `modes::order_expanded`).
+    let mut from_ranges: Vec<(Mode, OwnedMediaType)> = Vec::new();
     for index in 0..count {
         let mut media: *mut AM_MEDIA_TYPE = ptr::null_mut();
         // One bad capability does not sink the list.
@@ -764,19 +854,83 @@ fn stream_modes(
             None
         };
         lines.push(cap_line(name, index, &cap, media_ref, &caps));
+        if cap.skip == Some(CapSkip::ZeroSize) {
+            // SAFETY: caps holds the block GetStreamCaps just filled, at
+            // least a VIDEO_STREAM_CONFIG_CAPS long (checked above).
+            let range = unsafe { range_caps(&caps) };
+            if let Some(subtype) = Subtype::of_fourcc(media_ref.subtype.data1) {
+                for mode in modes::expand_range(subtype, &range) {
+                    // SAFETY: media_ref is the driver's valid media type.
+                    let Ok(mut owned) = (unsafe { OwnedMediaType::clone_from(media_ref) }) else {
+                        continue;
+                    };
+                    if owned.set_geometry(subtype, mode.width, mode.height, mode.frame_interval) {
+                        from_ranges.push((mode, owned));
+                    }
+                }
+            }
+        }
         unsafe { delete_media_type(media) };
         if let (Some(mode), Some(owned)) = (mode, owned) {
-            modes.push(mode);
-            media_types.push(owned);
+            // A header that carries a size but no frame period, with caps that
+            // state the period range: one mode per rate of that range instead
+            // of the one assumed 30 fps (the SVBony camera: 80000..10^7).
+            let known = cap.interval.is_some_and(modes::interval_is_known);
+            // SAFETY: caps holds the block GetStreamCaps just filled.
+            let range = unsafe { range_caps(&caps) };
+            let rated = modes::modes_for_cap(mode, known, &range);
+            if rated.len() == 1 && rated[0] == mode {
+                modes.push(mode);
+                media_types.push(owned);
+            } else {
+                for rate in rated {
+                    // SAFETY: `owned` is our own valid deep copy of the type.
+                    let Ok(mut copy) = (unsafe { OwnedMediaType::clone_from(&owned.0) }) else {
+                        continue;
+                    };
+                    if copy.set_interval(rate.frame_interval) {
+                        modes.push(rate);
+                        media_types.push(copy);
+                    }
+                }
+            }
         }
         summaries.push(cap);
     }
     crate::putting_tracker::capture::log_distinct(logger, lines);
+    let mut expanded = vec![false; modes.len()];
+    modes::order_expanded(&mut from_ranges);
+    for (mode, owned) in from_ranges {
+        modes.push(mode);
+        media_types.push(owned);
+        expanded.push(true);
+    }
     Ok(StreamModes {
         modes,
         media_types,
         summaries,
+        expanded,
     })
+}
+
+/// The size and frame-period limits of a `GetStreamCaps` capability block.
+///
+/// # Safety
+///
+/// `caps` must hold a filled `VIDEO_STREAM_CONFIG_CAPS` (at least that long).
+unsafe fn range_caps(caps: &[u8]) -> RangeCaps {
+    // SAFETY: the caller guarantees the block; the read tolerates misalignment.
+    let c = unsafe { ptr::read_unaligned(caps.as_ptr().cast::<VIDEO_STREAM_CONFIG_CAPS>()) };
+    RangeCaps {
+        min_width: c.MinOutputSize.cx,
+        min_height: c.MinOutputSize.cy,
+        max_width: c.MaxOutputSize.cx,
+        max_height: c.MaxOutputSize.cy,
+        granularity_x: c.OutputGranularityX,
+        granularity_y: c.OutputGranularityY,
+        min_interval: c.MinFrameInterval,
+        max_interval: c.MaxFrameInterval,
+    }
 }
 
 /// One capability as a log line: the FourCC (hex, and the four characters
@@ -966,6 +1120,53 @@ unsafe fn video_info(media: &AM_MEDIA_TYPE) -> Option<(i32, i32, i64)> {
     } else {
         None
     }
+}
+
+/// How many ranked modes [`settle_mode`] tries before it gives up.
+const MAX_MODE_TRIES: usize = 6;
+
+/// Sets the best mode of `order` the camera accepts: the first whose
+/// `SetFormat` succeeds and, for a mode expanded from a size-less range, whose
+/// read-back shows the size that was asked for. A refusal is logged in one
+/// line and the next-best mode is tried, at most [`MAX_MODE_TRIES`] times.
+/// Returns the index of the mode and the mode the camera settled on (it may
+/// clamp the rate, which is accepted as before).
+fn settle_mode(
+    config: &IAMStreamConfig,
+    offered: &[Mode],
+    media_types: &mut [OwnedMediaType],
+    expanded: &[bool],
+    order: &[usize],
+    name: &str,
+    logger: Option<&AppLogger>,
+) -> Result<(usize, Mode), String> {
+    let mut last = String::new();
+    for &index in order.iter().take(MAX_MODE_TRIES) {
+        let wanted = offered[index];
+        let refusal = match set_mode(config, wanted, &mut media_types[index]) {
+            Ok(settled)
+                if expanded[index]
+                    && (settled.width, settled.height) != (wanted.width, wanted.height) =>
+            {
+                format!("it runs {}x{} instead", settled.width, settled.height)
+            }
+            Ok(settled) => return Ok((index, settled)),
+            Err(e) => e,
+        };
+        let line = format!(
+            "Putting: DirectShow camera {name}: mode {} {}x{} @ {} fps refused ({refusal}); \
+             trying the next best",
+            wanted.subtype.label(),
+            wanted.width,
+            wanted.height,
+            modes::interval_to_fps(wanted.frame_interval),
+        );
+        if let Some(logger) = logger {
+            logger.info(line);
+        }
+        last = refusal;
+    }
+    Err(last)
 }
 
 /// Sets the camera to `mode` using the driver's own `AM_MEDIA_TYPE` copy and

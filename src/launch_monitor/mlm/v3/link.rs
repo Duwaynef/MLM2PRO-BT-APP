@@ -76,6 +76,12 @@ impl Link {
         &self.shared.ctx.logger
     }
 
+    /// The engine's lines are written for the MLM2XPRO; for an MLM2PRO on the
+    /// V3 firmware they name the MLM2PRO (the XPRO's text is unchanged).
+    fn brand(&self, text: &str) -> String {
+        self.shared.identity().brand(text)
+    }
+
     /// One diagnostic line through the attempt's trace — scrubbed like every
     /// other line — or the plain logger when no attempt owns the link. What
     /// goes in is UUIDs, lengths and at most four payload bytes that are not
@@ -96,12 +102,12 @@ impl Link {
                     sleep(Duration::from_millis(200)).await;
                 }
                 self.unsubscribe().await;
-                self.logger().info("MLM2XPRO: disconnected");
+                self.logger().info(self.brand("MLM2XPRO: disconnected"));
                 ack
             }
             End::Lost(reason) => {
                 self.logger()
-                    .warn(format!("MLM2XPRO: connection lost - {reason}"));
+                    .warn(self.brand(&format!("MLM2XPRO: connection lost - {reason}")));
                 None
             }
         };
@@ -133,18 +139,18 @@ impl Link {
                         return End::Lost("the notification stream ended".into());
                     };
                     let value = &notification.value;
-                    self.trace_line(&format!(
+                    self.trace_line(&self.brand(&format!(
                         "MLM2XPRO RX {}: {} bytes, first 4: {}",
                         notification.uuid,
                         value.len(),
                         hex::encode(&value[..value.len().min(4)])
-                    ));
+                    )));
                     if self.shared.ctx.verbose_diagnostics() {
-                        self.logger().trace(format!(
+                        self.logger().trace(self.brand(&format!(
                             "MLM2XPRO RX {}: {}",
                             notification.uuid,
                             hex::encode(value)
-                        ));
+                        )));
                     }
                     let now = Instant::now();
                     if notification.uuid == protocol::EVENT {
@@ -174,7 +180,9 @@ impl Link {
                         Some(LinkCommand::Resubscribe) => self.resubscribe().await,
                         // No camera streams over Bluetooth.
                         Some(LinkCommand::Camera { .. } | LinkCommand::BallViewCamera { .. }) => {
-                            self.trace_line("MLM2XPRO: camera stream request dropped - Bluetooth carries no video");
+                            self.trace_line(&self.brand(
+                                "MLM2XPRO: camera stream request dropped - Bluetooth carries no video",
+                            ));
                         }
                         Some(LinkCommand::Stop(ack)) => return End::Stopped(Some(ack)),
                         None => return End::Stopped(None),
@@ -212,7 +220,7 @@ impl Link {
                         };
                         if paired_now || (log && !worked) {
                             if let Some((warn, line)) = encryption_log_line(&result) {
-                                let line = format!("MLM2XPRO: {line}");
+                                let line = self.brand(&format!("MLM2XPRO: {line}"));
                                 if warn {
                                     self.logger().warn(line);
                                 } else {
@@ -221,11 +229,11 @@ impl Link {
                             }
                         }
                         if log {
-                            let line = format!(
+                            let line = self.brand(&format!(
                                 "MLM2XPRO: heartbeat {} {}",
                                 heartbeat.uuid,
                                 result.describe(heartbeat.properties)
-                            );
+                            ));
                             if worked {
                                 self.trace_line(&line);
                             } else {
@@ -286,13 +294,14 @@ impl Link {
             } else {
                 text
             };
-            self.logger().trace(format!("MLM2XPRO TX: {text}"));
+            self.logger()
+                .trace(self.brand(&format!("MLM2XPRO TX: {text}")));
         }
         let plan = framing::platform_write_plan(self.characteristics.command.properties);
         let packets = match framing::frame(message, plan.frame_size) {
             Ok(packets) => packets,
             Err(e) => {
-                self.logger().error(format!("MLM2XPRO: {e:#}"));
+                self.logger().error(self.brand(&format!("MLM2XPRO: {e:#}")));
                 return false;
             }
         };
@@ -316,7 +325,7 @@ impl Link {
         packet: &[u8],
         log_content: bool,
     ) -> bool {
-        self.trace_line(&format!(
+        self.trace_line(&self.brand(&format!(
             "MLM2XPRO TX {}: {} bytes{}",
             characteristic.uuid,
             packet.len(),
@@ -325,7 +334,7 @@ impl Link {
             } else {
                 " (key material, content not logged)".to_string()
             }
-        ));
+        )));
         let plan = framing::platform_write_plan(characteristic.properties);
         let outcome = write_characteristic_with_fallback(
             &self.peripheral,
@@ -334,7 +343,7 @@ impl Link {
             plan.without_response,
             WRITE_TIMEOUT,
             self.logger(),
-            "MLM2XPRO",
+            &self.brand("MLM2XPRO"),
         )
         .await;
         matches!(outcome, WriteOutcome::Written)
@@ -353,8 +362,10 @@ impl Link {
     async fn resubscribe(&self) {
         self.unsubscribe().await;
         match subscribe(&self.peripheral, &self.characteristics).await {
-            Ok(()) => self.logger().info("MLM2XPRO: notifications renewed"),
-            Err(e) => self.logger().error(format!("MLM2XPRO: {e:#}")),
+            Ok(()) => self
+                .logger()
+                .info(self.brand("MLM2XPRO: notifications renewed")),
+            Err(e) => self.logger().error(self.brand(&format!("MLM2XPRO: {e:#}"))),
         }
     }
 }

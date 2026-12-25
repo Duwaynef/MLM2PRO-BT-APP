@@ -6069,3 +6069,29 @@ async fn the_status_api_stream_uses_the_configured_interval() {
     );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
+
+/// Enable Webcam Putting is the master switch: with it off the phone's
+/// Connect and Auto Close are refused and start nothing; with it on they go
+/// through. The card's DTO carries the switch for the page.
+#[test]
+fn the_master_switch_blocks_the_putting_actions() {
+    let (ctx, mut rx, _guard) = context("putting-master");
+    ctx.update_settings(|s| s.putting.putting_enabled = false);
+    assert!(!crate::web::dto::snapshot(&ctx).putting.master);
+    while rx.try_recv().is_ok() {}
+    for action in [Action::PuttingConnect, Action::PuttingAutoClose] {
+        let refused = crate::web::actions::apply(&ctx, action, false)
+            .expect_err("refused with the master off");
+        assert!(
+            refused.message.contains("Enable Webcam Putting"),
+            "{}",
+            refused.message
+        );
+    }
+    assert!(rx.try_recv().is_err(), "nothing was sent to the backend");
+    ctx.update_settings(|s| s.putting.putting_enabled = true);
+    assert!(crate::web::dto::snapshot(&ctx).putting.master);
+    crate::web::actions::apply(&ctx, Action::PuttingConnect, false).expect("allowed");
+    crate::web::actions::apply(&ctx, Action::PuttingAutoClose, false).expect("allowed");
+    assert!(rx.try_recv().is_ok());
+}

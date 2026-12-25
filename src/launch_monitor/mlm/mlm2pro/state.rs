@@ -22,6 +22,10 @@ pub struct Mlm2ProState {
     /// An MLM2PRO on the V3 firmware is signed in over the LAN (Wi-Fi or
     /// USB): its camera streams and alignment feed are available.
     pub v3_lan_connected: bool,
+    /// V3 only: the ball position video popup must stay shut (the session's
+    /// desired state is disarmed, or it gave up disarming a unit that keeps
+    /// arming itself). Never set on FW 4.x.
+    pub v3_popup_blocked: bool,
     /// Device ARM state per the FW 4.x RDC confirmations (2007 / 2008 /
     /// `DeviceParams.State`).
     pub native_armed: bool,
@@ -69,6 +73,7 @@ impl Mlm2ProState {
             native_fw_version: String::new(),
             native_rhost_connected: false,
             v3_lan_connected: false,
+            v3_popup_blocked: false,
             native_armed: false,
             native_processing: false,
             simulator_ready_dropped: false,
@@ -152,6 +157,7 @@ pub trait Mlm2ProContext {
     /// went; going clears the camera, tilt and alignment state like the
     /// RHost session's end does.
     fn set_v3_lan_connected(&self, connected: bool);
+    fn set_v3_popup_blocked(&self, blocked: bool);
     /// Mark a user-initiated disarm so automatic tilt-stream re-arm stays
     /// suppressed until the user explicitly arms or reconnects.
     fn mark_user_disarmed(&self);
@@ -245,6 +251,10 @@ impl Mlm2ProContext for SharedContext {
                 ui.arm_unconfirmed = false;
             }
         });
+    }
+
+    fn set_v3_popup_blocked(&self, blocked: bool) {
+        self.update_ui(|ui| ui.mlm2pro_mut().v3_popup_blocked = blocked);
     }
 
     fn set_v3_lan_connected(&self, connected: bool) {

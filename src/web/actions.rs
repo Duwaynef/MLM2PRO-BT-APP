@@ -180,12 +180,7 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             // The desktop opens its Wi-Fi setup first in this case. The tablet
             // page deliberately has no Wi-Fi fields, so it refuses instead of
             // starting a connection that cannot work.
-            let blocked = ctx.read_ui(|ui| {
-                let mlm = &ui.settings.monitors.mlm2pro;
-                ui.active_monitor == crate::launch_monitor::LaunchMonitorKind::Mlm2Pro
-                    && mlm.connection_mode == ConnectionMode::NativeWifi
-                    && !mlm.native_wifi.is_configured()
-            });
+            let blocked = ctx.read_ui(wifi_connect_blocked);
             if blocked {
                 return Err(Refusal::conflict(
                     "Set up the launch monitor in the desktop app first.",
@@ -207,6 +202,11 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             Ok(())
         }
         Action::PuttingConnect => {
+            // The master switch (Enable Webcam Putting) is changed in the
+            // settings, never here: with it off nothing starts.
+            if !crate::ui::putting_master_on(ctx) {
+                return Err(Refusal::conflict(crate::ui::PUTTING_OFF_HINT));
+            }
             ctx.send(BackendCommand::PuttingEnable);
             Ok(())
         }
@@ -215,6 +215,9 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             Ok(())
         }
         Action::PuttingAutoClose => {
+            if !crate::ui::putting_master_on(ctx) {
+                return Err(Refusal::conflict(crate::ui::PUTTING_OFF_HINT));
+            }
             ctx.send(BackendCommand::PuttingToggleAutoClose);
             Ok(())
         }
@@ -469,6 +472,25 @@ fn same_value(live: &Value, expected: &Value) -> bool {
     }
 }
 
+/// Whether the phone page must refuse `MonitorConnect` because the active
+/// MLM unit is set to Wi-Fi and no network has been configured yet.
+fn wifi_connect_blocked(ui: &crate::state::UiState) -> bool {
+    use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as XproMode;
+    use crate::launch_monitor::LaunchMonitorKind;
+    match ui.active_monitor {
+        LaunchMonitorKind::Mlm2Pro => {
+            let mlm = &ui.settings.monitors.mlm2pro;
+            mlm.connection_mode == ConnectionMode::NativeWifi && !mlm.native_wifi.is_configured()
+        }
+        LaunchMonitorKind::Mlm2xPro => {
+            let xpro = &ui.settings.monitors.mlm2xpro;
+            xpro.connection_mode == XproMode::Wifi
+                && !crate::launch_monitor::mlm::wifi_credentials::load(&ui.settings).is_set()
+        }
+        _ => false,
+    }
+}
+
 fn write_path_value(ctx: &SharedContext, path: &'static str, value: Value) -> Result<(), Refusal> {
     // Recompute under the settings lock, as the desktop switches do: a driver
     // write that lands in between stays.
@@ -490,5 +512,32 @@ fn write_path_value(ctx: &SharedContext, path: &'static str, value: Value) -> Re
         Ok(())
     } else {
         Err(Refusal::bad("That setting could not be saved."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as XproMode;
+    use crate::launch_monitor::LaunchMonitorKind;
+    use crate::state::UiState;
+
+    #[test]
+    fn wifi_connect_blocked_covers_mlm2pro_and_mlm2xpro_wifi_modes() {
+        let mut settings = crate::settings::AppSettings::default();
+        settings.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro;
+        settings.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        assert!(wifi_connect_blocked(&UiState::new(settings.clone())));
+
+        settings.monitors.active_monitor = LaunchMonitorKind::Mlm2xPro;
+        settings.monitors.mlm2xpro.connection_mode = XproMode::Wifi;
+        assert!(wifi_connect_blocked(&UiState::new(settings.clone())));
+
+        settings.monitors.mlm2xpro.connection_mode = XproMode::Bluetooth;
+        assert!(!wifi_connect_blocked(&UiState::new(settings.clone())));
+
+        settings.monitors.mlm2xpro.connection_mode = XproMode::Wifi;
+        crate::launch_monitor::mlm::wifi_credentials::store(&mut settings, "HomeNet", "pw".into());
+        assert!(!wifi_connect_blocked(&UiState::new(settings)));
     }
 }

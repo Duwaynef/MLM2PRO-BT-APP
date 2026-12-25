@@ -642,7 +642,11 @@ pub fn putting_card(
         "putting",
         |ui| {
             card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
-                let (label, color) = if state.putting_enabled {
+                // Enable Webcam Putting (the master switch) off: "Off", nothing
+                // else; with it on the pill shows whether putting is running.
+                let (label, color) = if !state.settings.putting.putting_enabled {
+                    ("Off", theme::MUTED)
+                } else if state.putting_enabled {
                     ("Enabled", theme::good(ui.ctx()))
                 } else {
                     ("Disabled", theme::MUTED)
@@ -662,12 +666,15 @@ pub fn putting_card(
         |ui| {
             ui.add_space(8.0);
 
+            // The master switch lives in Settings, never on this card: with it
+            // off there is no Connect/Disconnect and Auto Close is greyed out.
+            let master = state.settings.putting.putting_enabled;
             #[cfg(test)]
             let row_top = ui.cursor().min.y;
             ui.columns(2, |cols| {
-                if state.settings.putting.use_native_putting {
-                    // Built-in putting needs no Connect/Disconnect; keep
-                    // the row height so the fixed 2x2 grid stays aligned.
+                if !master || state.settings.putting.use_native_putting {
+                    // Master off, or built-in putting (no Connect/Disconnect):
+                    // keep the row height so the fixed 2x2 grid stays aligned.
                     cols[0].add_space(36.0);
                 } else {
                     if full_btn(&mut cols[0], "Connect").clicked() {
@@ -698,14 +705,22 @@ pub fn putting_card(
                 } else {
                     "Auto Close: Off"
                 };
-                let resp = full_btn(&mut cols[0], label);
+                let resp = if master {
+                    full_btn(&mut cols[0], label)
+                } else {
+                    disabled_btn(&mut cols[0], label)
+                };
                 #[cfg(test)]
                 HOME_AUTO_BTN.with(|d| d.borrow_mut().push((resp.rect, auto_close)));
+                let hover = if master {
+                    "When on, putting opens with the camera as soon as the simulator \
+                     selects the putter, and closes for every other club"
+                } else {
+                    super::PUTTING_OFF_HINT
+                };
                 if resp
-                    .on_hover_text(
-                        "When on, putting opens with the camera as soon as the simulator \
-                             selects the putter, and closes for every other club",
-                    )
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text(hover)
                     .clicked()
                 {
                     app.ctx.send(BackendCommand::PuttingToggleAutoClose);

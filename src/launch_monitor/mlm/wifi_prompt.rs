@@ -17,6 +17,26 @@ use eframe::egui;
 const MAX_SSID_BYTES: usize = 32;
 const MAX_PHRASE_BYTES: usize = 64;
 
+/// Status banner text shown when a unit is not on the user's Wi-Fi yet.
+pub const WIFI_SETUP_NEEDED_STATUS: &str = "WI-FI SETUP NEEDED, OPEN SETTINGS";
+
+/// Tell the user `unit_name` is not on their Wi-Fi yet: sets the status
+/// banner and shows a snackbar. Shared by MLM2PRO and MLM2XPRO so neither
+/// backend silently disconnects without telling the user what to do.
+pub fn notify_wifi_setup_needed(ctx: &SharedContext, unit_name: &str, unsent: bool) {
+    let hint = if unsent {
+        format!(
+            "The {unit_name} is not on your Wi-Fi yet. Click \"Send Wi-Fi to {unit_name}\" in Settings."
+        )
+    } else {
+        format!(
+            "The {unit_name} is not on your Wi-Fi yet. Choose your network in Settings > Wi-Fi Setup."
+        )
+    };
+    ctx.set_lm_status(WIFI_SETUP_NEEDED_STATUS);
+    ctx.show_snackbar(&hint, 8);
+}
+
 /// What the user has entered so far.
 #[derive(Default)]
 pub struct WifiPrompt {
@@ -847,6 +867,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn notify_wifi_setup_needed_sets_banner_and_snackbar_for_each_unit() {
+        for (unit, unsent, expected_needle) in [
+            ("MLM2PRO", false, "The MLM2PRO is not on your Wi-Fi yet. Choose your network in Settings > Wi-Fi Setup."),
+            ("MLM2PRO", true, "The MLM2PRO is not on your Wi-Fi yet. Click \"Send Wi-Fi to MLM2PRO\" in Settings."),
+            ("MLM2XPRO", false, "The MLM2XPRO is not on your Wi-Fi yet. Choose your network in Settings > Wi-Fi Setup."),
+        ] {
+            let t = Test::new("wifi-needed");
+            notify_wifi_setup_needed(&t.ctx, unit, unsent);
+            let snap = t.ctx.snapshot();
+            assert_eq!(snap.lm_status, WIFI_SETUP_NEEDED_STATUS);
+            assert_eq!(
+                snap.snackbar.as_ref().map(|(msg, _, _)| msg.as_str()),
+                Some(expected_needle),
+            );
         }
     }
 }

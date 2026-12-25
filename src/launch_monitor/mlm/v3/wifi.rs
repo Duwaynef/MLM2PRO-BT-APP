@@ -88,7 +88,7 @@ impl JoinOutcome {
 /// AES-256-CBC under the static V3 key with the vendor's fixed IV, base64.
 /// An empty password stays empty. `salt` is injectable for tests.
 pub fn encrypt_wifi_password(phrase: &str, salt: &str) -> Result<String> {
-    encrypt_wifi_password_with(phrase, salt, &static_comm_key()?)
+    encrypt_wifi_password_with(phrase, salt, &ids::static_comm_key()?)
 }
 
 /// [`encrypt_wifi_password`] under another key: the factory-null `COMM_KEY`
@@ -135,14 +135,6 @@ pub(crate) fn retry_keys(
         }
     }
     keys
-}
-
-fn static_comm_key() -> Result<[u8; 32]> {
-    let text = String::from_utf8(ids::unscramble_embedded(ids::STATIC_COMM_SEED_HEX)?)?;
-    use base64::Engine as _;
-    let key = base64::engine::general_purpose::STANDARD.decode(text)?;
-    key.try_into()
-        .map_err(|_| anyhow!("the static comm key has the wrong size"))
 }
 
 /// The `ConnectNetwork` request body.
@@ -1164,7 +1156,7 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&coded)
             .unwrap();
-        let key = static_comm_key().unwrap();
+        let key = ids::static_comm_key().unwrap();
         let plain =
             crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), "hunter2phraseSALT");

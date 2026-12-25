@@ -1,11 +1,12 @@
-//! Experimental: the ball position video. While a FW 6 unit (MLM2PRO or
-//! MLM2XPRO, over Wi-Fi or USB) is armed and waits for a ball, a small window
-//! shows the impact camera live with the hitting area, the vertical centre line
-//! and a pill that says whether the ball is found, out of the area, or ready.
+//! The ball position video. While a FW 6 unit (MLM2PRO or MLM2XPRO, over
+//! Wi-Fi or USB) is armed and waits for a ball, a small window shows the
+//! impact camera live with the hitting area, the vertical centre line and a
+//! pill that says whether the ball is found, out of the area, or ready.
 //!
 //! Safety catch: the camera stops and the window closes at once on a shot
-//! (processing), a disarm and a disconnect, whatever the user pinned, until a
-//! hit test proves streaming does not hurt shot capture. Off by default.
+//! (processing), a disarm and a disconnect, whatever the settings say. Off by
+//! default. The popup has no buttons of its own: its place, close delay and
+//! stay-open come from the Settings page.
 
 use crate::launch_monitor::mlm::fw6::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
 use crate::launch_monitor::mlm::fw6::alignment_window::pumps::{stream_dims, CameraStartGate};
@@ -36,14 +37,14 @@ const MIN_PILL_WIDTH: f32 = 110.0;
 
 const MLM2PRO_WINDOW_OPTIONS: WindowOptions = WindowOptions {
     name: TITLE,
-    get: |settings| &settings.monitors.mlm2pro.ball_video_window,
-    get_mut: |settings| &mut settings.monitors.mlm2pro.ball_video_window,
+    get: |settings| &settings.monitors.mlm2pro.fw6.ball_video_window,
+    get_mut: |settings| &mut settings.monitors.mlm2pro.fw6.ball_video_window,
 };
 
 const MLM2XPRO_WINDOW_OPTIONS: WindowOptions = WindowOptions {
     name: TITLE,
-    get: |settings| &settings.monitors.mlm2xpro.ball_video_window,
-    get_mut: |settings| &mut settings.monitors.mlm2xpro.ball_video_window,
+    get: |settings| &settings.monitors.mlm2xpro.fw6.ball_video_window,
+    get_mut: |settings| &mut settings.monitors.mlm2xpro.fw6.ball_video_window,
 };
 
 /// Window placement metadata for `identity`'s ball position video window.
@@ -69,7 +70,7 @@ pub fn settings_rows(
     let row = paths(identity);
 
     ui.add_space(12.0);
-    sub_heading(ui, "Ball Position Video (Experimental)");
+    sub_heading(ui, "Ball Position Video");
     let (_, slot) = check_row(ui, |ui| {
         if ui
             .checkbox(
@@ -112,7 +113,7 @@ pub fn settings_rows(
     let (_, slot) = setting_row(ui, "Close after ready:", |ui| {
         ui.add_enabled_ui(!stay, |ui| {
             let drag = egui::DragValue::new(identity.ball_video_close_delay_mut(draft))
-                .range(0.0..=crate::launch_monitor::mlm2pro::settings::MAX_BALL_VIDEO_CLOSE_DELAY)
+                .range(0.0..=crate::launch_monitor::mlm::fw6::settings::MAX_BALL_VIDEO_CLOSE_DELAY)
                 .speed(0.1)
                 .max_decimals(1)
                 .suffix(" s");
@@ -155,7 +156,10 @@ pub fn settings_rows(
         &[row.video_stay],
         "",
     );
-    note(ui, "Experimental: off by default.");
+    note(
+        ui,
+        "Off by default. Opens while the unit waits for the ball and closes on a shot, disarm or disconnect.",
+    );
     dirty
 }
 
@@ -230,6 +234,11 @@ pub struct BallVideo {
     was_failed: bool,
     /// The camera was asked for and not yet told to stop.
     camera_on: bool,
+    /// The popup was open at the last decision, and when it last closed.
+    was_open: bool,
+    closed_at: Option<f64>,
+    /// The last open/close decision, for the log line when it flips.
+    last_open: bool,
 }
 
 impl Default for BallVideo {
@@ -242,11 +251,16 @@ impl Default for BallVideo {
 pub(crate) struct Wants {
     pub enabled: bool,
     pub lan_v3: bool,
+    /// The session wants the unit disarmed, or gave up disarming it.
+    pub blocked: bool,
     pub waiting: bool,
     pub ready: bool,
     pub alignment_open: bool,
     pub linger: Linger,
 }
+
+/// The popup does not open again within this long of closing.
+const REOPEN_DEBOUNCE_SECS: f64 = 2.0;
 
 impl BallVideo {
     /// A ball position video window bound to `identity`'s per-device settings.
@@ -263,6 +277,9 @@ impl BallVideo {
             started: (0, 0, 0),
             was_failed: false,
             camera_on: false,
+            was_open: false,
+            closed_at: None,
+            last_open: false,
         }
     }
 
@@ -277,7 +294,37 @@ impl BallVideo {
             now,
             wants.linger,
         );
-        by_rules && wants.lan_v3 && wants.waiting && !wants.alignment_open
+        let mut open =
+            by_rules && wants.lan_v3 && wants.waiting && !wants.blocked && !wants.alignment_open;
+        // Debounce: a popup that just closed stays shut for a moment, so a
+        // unit that arms and disarms in quick turns never makes it churn.
+        if open
+            && !self.was_open
+            && self
+                .closed_at
+                .is_some_and(|t| now - t < REOPEN_DEBOUNCE_SECS)
+        {
+            open = false;
+        }
+        if self.was_open && !open {
+            self.closed_at = Some(now);
+        }
+        self.was_open = open;
+        open
+    }
+
+    /// The log line for a flipped open/close decision, with its four inputs;
+    /// `None` while the decision is the same as last time (so a frame loop
+    /// logs once per change, never every frame).
+    pub(crate) fn decision_line(&mut self, open: bool, wants: &Wants) -> Option<String> {
+        if open == self.last_open {
+            return None;
+        }
+        self.last_open = open;
+        Some(format!(
+            "ball video popup: open={open} (enabled={} waiting={} lan={} alignment_open={})",
+            wants.enabled, wants.waiting, wants.lan_v3, wants.alignment_open
+        ))
     }
 
     pub fn show(
@@ -295,17 +342,19 @@ impl BallVideo {
         } else {
             Linger::Secs(identity.ball_video_close_delay(&state.settings))
         };
-        let open = self.wants_open(
-            &Wants {
-                enabled: identity.show_ball_position_video(&state.settings),
-                lan_v3: state.mlm2pro().v3_lan_connected,
-                waiting: wait.waiting(),
-                ready: wait.ball == BallState::Locked,
-                alignment_open,
-                linger,
-            },
-            now,
-        );
+        let wants = Wants {
+            enabled: identity.show_ball_position_video(&state.settings),
+            lan_v3: state.mlm2pro().v3_lan_connected,
+            blocked: state.mlm2pro().v3_popup_blocked,
+            waiting: wait.waiting(),
+            ready: wait.ball == BallState::Locked,
+            alignment_open,
+            linger,
+        };
+        let open = self.wants_open(&wants, now);
+        if let Some(line) = self.decision_line(open, &wants) {
+            cx.ctx.logger.info(line);
+        }
         self.sync_camera(cx, open);
         let save = |place: Option<crate::ui::window_place::SavedPlace>| {
             if let Some(place) = place {
@@ -321,7 +370,6 @@ impl BallVideo {
             return;
         }
         self.window.take_if(|window| !window.follows(&place));
-        let pinned = self.rules.pinned();
         let window = self.window.get_or_insert_with(|| {
             PlacedWindow::open(
                 egui_ctx,
@@ -352,7 +400,6 @@ impl BallVideo {
             .get(usize::from(CAMERA_GS))
             .and_then(Option::as_deref)
             .map(str::to_string);
-        let mut pin_clicked = false;
         let Self {
             pump, tex, size, ..
         } = self;
@@ -400,25 +447,7 @@ impl BallVideo {
             if let Some((text, tone)) = pill.filter(|_| stage.width() >= MIN_PILL_WIDTH) {
                 paint_pill(ui, stage, text, tone, &palette);
             }
-            // The pin keeps the window open until the user closes it.
-            let pin = egui::Rect::from_min_size(
-                egui::pos2(stage.right() - 48.0, stage.bottom() - 26.0),
-                egui::vec2(44.0, 22.0),
-            );
-            if stage.width() >= MIN_PILL_WIDTH {
-                let label = if pinned { "Pinned" } else { "Pin" };
-                if ui
-                    .put(pin, egui::Button::new(egui::RichText::new(label).size(11.0)))
-                    .on_hover_text("Keeps this window open until you close it. A shot, a disarm or a disconnect still closes it.")
-                    .clicked()
-                {
-                    pin_clicked = true;
-                }
-            }
         });
-        if pin_clicked {
-            self.rules.toggle_pin();
-        }
         if !still_open {
             if let Some(mut closed) = self.window.take() {
                 save(closed.close());

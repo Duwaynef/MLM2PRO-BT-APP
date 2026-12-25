@@ -73,6 +73,8 @@ pub fn encode_name_with_limit(name: &str, check_wire_len: bool) -> Option<Vec<u8
 }
 
 /// Encode a DNS query name using the `v3::wifi_dns` trimmed-length check.
+/// Only the `v3::wifi_dns` tests build their packets with it.
+#[cfg(test)]
 pub fn encode_name(name: &str) -> Option<Vec<u8>> {
     encode_name_with_limit(name, false)
 }

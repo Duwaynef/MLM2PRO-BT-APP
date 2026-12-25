@@ -475,8 +475,10 @@ pub(crate) async fn run_with_registry(
         let ctx_shots = ctx.clone();
         let _ = tokio::task::spawn_blocking(move || ctx_shots.load_shot_store()).await;
 
-        if settings.putting.use_native_putting
-            || (settings.putting.putting_enabled && settings.putting.auto_start_putting)
+        // The master switch decides; auto-start belongs to the Python engine
+        // only (the built-in tracker has no Connect to wait for).
+        if settings.putting.putting_enabled
+            && (settings.putting.use_native_putting || settings.putting.auto_start_putting)
         {
             let p = putting.clone();
             tokio::spawn(async move {
@@ -1170,7 +1172,8 @@ fn spawn_failure(error: &std::io::Error) -> SimulatorStartFailure {
 fn start_simulator_process(ctx: &SharedContext) -> Result<(), SimulatorStartFailure> {
     let settings = ctx.get_settings();
     let choice = settings.open_connect.simulator;
-    let exe_path = settings.open_connect.gs_pro_exe.clone();
+    // Quotes from "Copy as path" never reach the check or the launch.
+    let exe_path = crate::settings::clean_program_path(&settings.open_connect.gs_pro_exe);
     let name = choice.label();
     if exe_path.trim().is_empty() {
         let failure = SimulatorStartFailure::EmptyPath;
@@ -2381,6 +2384,28 @@ mod tests {
                 .expect("run() must exit on Shutdown")
                 .unwrap();
         }
+    }
+
+    /// A path pasted with its quotes ("Copy as path") is checked and launched
+    /// clean: the check passes and the log names the file without the quote.
+    #[cfg(unix)]
+    #[test]
+    fn a_quoted_program_path_is_started_clean() {
+        let (_guard, dir) = temp_test_dir("quoted-launch");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.open_connect.simulator = crate::settings::Simulator::MaxBogey;
+            // Set directly, as a value that never went through loading.
+            s.open_connect.gs_pro_exe = "  \"/bin/pwd\"  ".to_string();
+        });
+        assert_eq!(start_simulator_process(&ctx), Ok(()));
+        let log = read_app_log(&dir);
+        assert!(
+            log.contains("Starting the MaxBogey application: pwd"),
+            "{log}"
+        );
+        assert!(!log.contains("pwd\""), "{log}");
     }
 
     /// The failure texts name the choice (never a hardcoded "GSPro") and

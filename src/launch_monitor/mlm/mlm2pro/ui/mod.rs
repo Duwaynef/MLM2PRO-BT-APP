@@ -9,21 +9,15 @@ mod usb_bridge_prompt;
 
 use crate::launch_monitor::mlm::connected_unit;
 use crate::launch_monitor::mlm::fw6;
-use crate::launch_monitor::mlm::fw6::alignment_window;
-use crate::launch_monitor::mlm::fw6::alignment_window::{
-    set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome,
-};
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::mlm::wifi_fields::WifiFields;
 use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProView};
 use crate::launch_monitor::{
-    ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind, MonitorSettingsSection,
-    MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState,
+    ConnectionSlot, LaunchMonitorKind, MonitorSettingsSection, MonitorUiContext, MonitorUiPanel,
+    SectionPlacement, SectionState,
 };
 use crate::settings::AppSettings;
-use crate::state::{SharedContext, UiState};
-use crate::ui::shot_videos;
 use debug_tool::DebugTool;
 use eframe::egui;
 use usb_bridge_prompt::UsbBridgePrompt;
@@ -39,36 +33,19 @@ const SECTIONS: [MonitorSettingsSection; 3] = [
         placement: SectionPlacement::LaunchMonitorAdvanced,
         restore: &[],
     },
-    // The rows the generic Video page used to draw for an MLM unit, under
-    // the same keys and labels: video download, ball position video,
-    // alignment gate, camera quality and the level sensor. The replay opening
-    // moved to the one "After Each Shot" choice on the Video page.
-    MonitorSettingsSection {
-        title: "Shot Videos",
-        placement: SectionPlacement::AfterVideo,
-        restore: &[
-            "/Video/AutoDownloadShotVideos",
-            "/Monitors/Mlm2Pro/ShowBallPositionVideo",
-            "/Monitors/Mlm2Pro/BallVideoWindow",
-            "/Monitors/Mlm2Pro/BallVideoCloseDelay",
-            "/Monitors/Mlm2Pro/BallVideoStayOpen",
-            "/Video/ReduceLiveVideo",
-            "/Video/AlignmentGateEnabled",
-            "/Video/AutoResumeTiltStream",
-        ],
-    },
+    // The rows the generic Video page used to draw for an MLM unit; the
+    // replay opening moved to the one "After Each Shot" choice on the Video page.
+    fw6::SHOT_VIDEOS_SECTION_MLM2PRO,
 ];
 
 #[derive(Default)]
 pub struct Mlm2ProPanel {
-    alignment: AlignmentWindowState,
-    show_alignment: bool,
-    /// Experimental: the ball position video (FW 6, off by default).
+    /// The Alignment / Shot Replays window and its pages (shared with the XPRO).
+    align: fw6::alignment_panel::AlignmentPanel,
+    /// The ball position video (FW 6, off by default).
     ball_video: fw6::ball_video::BallVideo,
     /// Screen, position and size controls of that window.
     ball_video_place: crate::ui::place_controls::PlaceControls,
-    /// Last `UiState::alignment_prompt_seq` that opened the window.
-    last_alignment_prompt_seq: u64,
     /// The shared Wi-Fi network fields of the Settings page (picker, name
     /// box, password with "Show").
     wifi_fields: WifiFields,
@@ -87,26 +64,9 @@ pub struct Mlm2ProPanel {
     last_mode: Option<ConnectionMode>,
     /// Shared Windows "Remove Old MLM Pairings" button and confirm modal.
     old_pairings: fw6::old_pairings::OldPairingsUi,
-    /// The shell draws the pages inside the main window (every layout but
-    /// Classic).
-    embedded: bool,
-    /// The tab drawn in the main window last frame, while it is.
-    inline_shown: Option<VideoTab>,
-    /// A page change an opener asked for, for the shell to take.
-    nav: Option<EmbeddedNav>,
 }
 
 impl Mlm2ProPanel {
-    /// Stop what the page inside the main window ran: the alignment's
-    /// camera streams, or the replay's playback.
-    fn leave_inline(&mut self, ctx: &SharedContext) {
-        match self.inline_shown.take() {
-            Some(VideoTab::Alignment) => alignment_window::close(ctx, &mut self.alignment, false),
-            Some(VideoTab::Replay) => self.alignment.stop_replay(),
-            None => {}
-        }
-    }
-
     /// Open the USB bridge choice when the mode becomes USB, whichever way it
     /// got there: the Settings menu or a confirmed switch.
     fn sync_usb_bridge_prompt(&mut self, ui: &mut egui::Ui, mode: ConnectionMode) {
@@ -122,122 +82,6 @@ impl Mlm2ProPanel {
             self.usb_bridge_prompt.get_or_insert_default();
             crate::ui::theme::focus_window(ui.ctx(), usb_bridge_prompt::viewport_id());
         }
-    }
-
-    /// Close the Alignment viewport, stop its ffmpeg decoders and tell the
-    /// device to stop pushing RTSP streams. `start_session` then arms the device.
-    fn close_alignment(&mut self, ctx: &SharedContext, start_session: bool) {
-        self.show_alignment = false;
-        alignment_window::close(ctx, &mut self.alignment, start_session);
-    }
-
-    /// Show the Alignment viewport and raise it (Wayland would otherwise map it
-    /// behind the main window).
-    fn open_alignment(&mut self, egui_ctx: &egui::Context) {
-        self.show_alignment = true;
-        crate::ui::theme::focus_window(egui_ctx, alignment_window::viewport_id());
-    }
-
-    /// Top-bar button for one tab of the Alignment window: opens the window
-    /// there, switches an open one to it, or closes it if it is already shown.
-    fn tab_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &SharedContext,
-        tab: VideoTab,
-        label: &str,
-        hover: &str,
-    ) {
-        let shown = self.show_alignment && self.alignment.tab == tab;
-        let text = if shown {
-            format!("{label} (open)")
-        } else {
-            label.to_string()
-        };
-        if ui
-            .add(egui::Button::new(egui::RichText::new(text).strong()).corner_radius(14.0))
-            .on_hover_text(hover)
-            .clicked()
-        {
-            self.activate_tab(ctx, ui.ctx(), tab, shown);
-        }
-    }
-
-    /// The one action behind both the bar's buttons and the rail's nav
-    /// entries: opening the tab switches the window to it, pressing the open
-    /// one closes it.
-    fn activate_tab(
-        &mut self,
-        shared: &SharedContext,
-        egui_ctx: &egui::Context,
-        tab: VideoTab,
-        shown: bool,
-    ) {
-        if shown {
-            self.close_alignment(shared, false);
-        } else {
-            self.alignment.show_tab(tab);
-            self.open_alignment(egui_ctx);
-        }
-    }
-
-    /// One navigation-rail entry: the shell's nav-item grammar (icon + text,
-    /// one height, the shared selected and hover states) around the tab the
-    /// bar's button opens.
-    fn nav_tab_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        tab: VideoTab,
-        label: &str,
-        hover: &str,
-        wide: bool,
-    ) {
-        // Each tab carries its own nav icon, as the shell's pages do.
-        let icon = match tab {
-            VideoTab::Replay => crate::ui::NavIcon::Replay,
-            VideoTab::Alignment => crate::ui::NavIcon::Alignment,
-        };
-        let shown = self.show_alignment && self.alignment.tab == tab;
-        let text = if shown {
-            format!("{label} (open)")
-        } else {
-            label.to_string()
-        };
-        if crate::ui::nav_item(ui, icon, &text, shown, wide)
-            .on_hover_text(hover)
-            .clicked()
-        {
-            self.activate_tab(cx.ctx, ui.ctx(), tab, shown);
-        }
-    }
-
-    /// The "Shot Videos" section: the rows the generic Video page used to
-    /// draw for an MLM unit — the video download (both the Shot Vision
-    /// and the Impact Vision clip follow it), the replay opening, the
-    /// alignment gate with its camera quality, and the level sensor.
-    fn shot_videos(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        draft: &mut AppSettings,
-        edit: &mut SectionState<'_>,
-    ) -> bool {
-        let mut dirty = shot_videos::common_rows(ui, cx, draft, edit);
-        dirty |= fw6::ball_video::settings_rows(
-            ui,
-            cx,
-            V3Identity::Mlm2Pro,
-            &mut self.ball_video_place,
-            draft,
-            edit,
-        );
-        if fw6::settings_ui::alignment_gate_row(ui, cx, &mut self.alignment, draft, edit) {
-            self.close_alignment(cx.ctx, false);
-        }
-        dirty |= fw6::settings_ui::level_sensor_option(ui, cx, draft, edit);
-        dirty |= shot_videos::reduce_live_video_row(ui, cx, draft, edit);
-        dirty
     }
 
     /// The open condition of the Wi-Fi prompt: Connect asks in Native-Wi-Fi
@@ -259,180 +103,11 @@ impl MonitorUiPanel for Mlm2ProPanel {
     }
 
     fn update(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
-        self.alignment
-            .sync_connection(cx.state.mlm2pro().camera_link_connected());
-        if alignment_window::take_alignment_prompt(&mut self.last_alignment_prompt_seq, cx.state) {
-            self.alignment.begin_alignment_prompt();
-            if self.embedded && !self.show_alignment {
-                self.inline_shown = None;
-                self.nav = Some(EmbeddedNav::To(EmbeddedPage::Alignment));
-            } else {
-                self.open_alignment(egui_ctx);
-            }
-        }
+        self.align.update(egui_ctx, cx);
     }
 
-    fn embedded_pages(&self) -> &'static [EmbeddedPage] {
-        &[EmbeddedPage::Replays, EmbeddedPage::Alignment]
-    }
-
-    fn set_embedded(&mut self, on: bool) {
-        self.embedded = on;
-    }
-
-    fn embedded_popped_out(&self, _page: EmbeddedPage) -> bool {
-        // One window holds both tabs and one state: while it is open, both
-        // pages show the placeholder, never a second live instance.
-        self.show_alignment
-    }
-
-    fn embedded_pop_out(&mut self, egui_ctx: &egui::Context, page: EmbeddedPage) {
-        // The content (and its decoders) moves as it is: no stop, no restart.
-        self.inline_shown = None;
-        self.alignment.show_tab(match page {
-            EmbeddedPage::Replays => VideoTab::Replay,
-            EmbeddedPage::Alignment => VideoTab::Alignment,
-        });
-        self.open_alignment(egui_ctx);
-    }
-
-    fn embedded_bring_back(&mut self, cx: &MonitorUiContext<'_>) {
-        self.close_alignment(cx.ctx, false);
-    }
-
-    fn draw_embedded(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, page: EmbeddedPage) {
-        let tab = match page {
-            EmbeddedPage::Replays => VideoTab::Replay,
-            EmbeddedPage::Alignment => VideoTab::Alignment,
-        };
-        if self.inline_shown != Some(tab) {
-            // Another page of this driver was on screen (or none): stop what
-            // it ran, then start this one from a clean state.
-            self.leave_inline(cx.ctx);
-            self.alignment.show_tab(tab);
-            if tab == VideoTab::Replay {
-                let shot = self.alignment.selected_replay().map(str::to_string);
-                self.alignment.select_replay(shot.as_deref(), false);
-            }
-            self.inline_shown = Some(tab);
-        }
-        match alignment_window::draw_embedded(cx.ctx, &mut self.alignment, cx.state, ui) {
-            WindowOutcome::Open => {}
-            WindowOutcome::Closed => {
-                self.inline_shown = None;
-                self.close_alignment(cx.ctx, false);
-                self.nav = Some(EmbeddedNav::Home);
-            }
-            WindowOutcome::SessionStarted => {
-                self.inline_shown = None;
-                self.close_alignment(cx.ctx, true);
-                self.nav = Some(EmbeddedNav::Home);
-            }
-        }
-    }
-
-    fn embedded_left(&mut self, cx: &MonitorUiContext<'_>) {
-        if !self.show_alignment {
-            self.leave_inline(cx.ctx);
-        }
-    }
-
-    fn take_embedded_nav(&mut self) -> Option<EmbeddedNav> {
-        self.nav.take()
-    }
-
-    fn settings_side_effect(
-        &mut self,
-        ctx: &SharedContext,
-        path: &str,
-        value: &serde_json::Value,
-        ui_state: &UiState,
-    ) {
-        if path != "/Video/AlignmentGateEnabled" {
-            return;
-        }
-        let Some(enabled) = value.as_bool() else {
-            return;
-        };
-        // The same effect as the checkbox on the Settings page: the gate may
-        // release a session that waits for its alignment.
-        let closed = set_alignment_gate(ctx, &mut self.alignment, ui_state, enabled);
-        if closed {
-            self.close_alignment(ctx, false);
-        }
-    }
-
-    fn open_replays(
-        &mut self,
-        egui_ctx: &egui::Context,
-        shot: Option<&str>,
-        autoplay: bool,
-    ) -> bool {
-        self.alignment.select_replay(shot, autoplay);
-        if self.embedded && !self.show_alignment {
-            // The page is in the main window: show it there, on that shot.
-            self.nav = Some(EmbeddedNav::To(EmbeddedPage::Replays));
-            return true;
-        }
-        self.open_alignment(egui_ctx);
-        true
-    }
-
-    fn replays_open(&self) -> bool {
-        let shown = self.show_alignment || self.inline_shown.is_some();
-        shown && self.alignment.tab == VideoTab::Replay
-    }
-
-    fn replays_shot(&self) -> Option<&str> {
-        let shown = self.show_alignment || self.inline_shown.is_some();
-        let shown = shown && self.alignment.tab == VideoTab::Replay;
-        shown.then(|| self.alignment.selected_replay()).flatten()
-    }
-
-    fn toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
-        // The bar is right-to-left: the first button added sits furthest
-        // right, so the bar reads Alignment, then Shot Replays.
-        self.tab_button(
-            ui,
-            cx.ctx,
-            VideoTab::Replay,
-            "Shot Replays",
-            "Watch saved shot videos in their own OS window",
-        );
-        self.tab_button(
-            ui,
-            cx.ctx,
-            VideoTab::Alignment,
-            "Alignment",
-            "Opens Alignment in its own OS window:\n\
-             line up and level the launch monitor\n\
-             and check ball placement",
-        );
-    }
-
-    fn nav_toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, wide: bool) {
-        // The same two entries the bar carries, in the rail's order (the bar
-        // is right-to-left, the rail reads top-down), in the shell's nav-item
-        // grammar instead of the bar's buttons.
-        self.nav_tab_button(
-            ui,
-            cx,
-            VideoTab::Replay,
-            "Shot Replays",
-            "Watch saved shot videos in their own OS window",
-            wide,
-        );
-        self.nav_tab_button(
-            ui,
-            cx,
-            VideoTab::Alignment,
-            "Alignment",
-            "Opens Alignment in its own OS window:\n\
-             line up and level the launch monitor\n\
-             and check ball placement",
-            wide,
-        );
-    }
+    // Shot Replays / Alignment: shared with the MLM2XPRO.
+    crate::forward_alignment_panel!();
 
     fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
         if !self.wifi_prompt_condition(cx) {
@@ -542,7 +217,14 @@ impl MonitorUiPanel for Mlm2ProPanel {
                 self.third_party_handshake(ui, cx);
                 false
             }
-            2 => self.shot_videos(ui, cx, draft, edit),
+            2 => self.align.shot_videos_rows(
+                ui,
+                cx,
+                V3Identity::Mlm2Pro,
+                &mut self.ball_video_place,
+                draft,
+                edit,
+            ),
             _ => false,
         }
     }
@@ -586,26 +268,22 @@ impl MonitorUiPanel for Mlm2ProPanel {
         }
         self.old_pairings.window(egui_ctx, cx);
         // The camera is the Alignment window's while that is open.
-        self.ball_video.show(egui_ctx, cx, self.show_alignment);
-        if !self.show_alignment {
-            return;
-        }
-        match alignment_window::render(cx.ctx, &mut self.alignment, cx.state, egui_ctx) {
-            WindowOutcome::Open => {}
-            WindowOutcome::Closed => self.close_alignment(cx.ctx, false),
-            WindowOutcome::SessionStarted => self.close_alignment(cx.ctx, true),
-        }
+        self.ball_video
+            .show(egui_ctx, cx, self.align.show_alignment);
+        self.align.render_window(egui_ctx, cx);
     }
 
     fn on_exit(&mut self) {
         self.ball_video.stop_decoder();
-        self.alignment.stop_all();
+        self.align.alignment.stop_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch_monitor::mlm::fw6::alignment_window::VideoTab;
+    use crate::state::SharedContext;
 
     /// Draw the top-bar buttons, click the one labelled `click`, and return the
     /// labels shown afterwards.
@@ -664,7 +342,11 @@ mod tests {
         let mut panel = Mlm2ProPanel::default();
         let mut click = |label| {
             let labels = toolbar(&mut panel, &egui_ctx, &ctx, label);
-            (labels, panel.show_alignment, panel.alignment.tab)
+            (
+                labels,
+                panel.align.show_alignment,
+                panel.align.alignment.tab,
+            )
         };
 
         let (labels, open, tab) = click("Shot Replays");
@@ -718,10 +400,13 @@ mod tests {
                 ..Default::default()
             };
             let _ = egui_ctx.run(input, |egui_ctx| {
-                panel.windows(egui_ctx, &MonitorUiContext {
-                    ctx: &ctx,
-                    state: &state,
-                });
+                panel.windows(
+                    egui_ctx,
+                    &MonitorUiContext {
+                        ctx: &ctx,
+                        state: &state,
+                    },
+                );
             });
         };
         let connect = |panel: &mut Mlm2ProPanel| {

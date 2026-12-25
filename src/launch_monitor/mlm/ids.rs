@@ -49,6 +49,16 @@ pub fn unscramble_embedded(hex_str: &str) -> Result<Vec<u8>> {
     unscramble(&bytes, &APP_SEED)
 }
 
+/// The embedded static communication key (32 bytes, base64 once unscrambled)
+/// the LAN link and the Wi-Fi password encryption both start from.
+pub fn static_comm_key() -> Result<[u8; 32]> {
+    use base64::Engine as _;
+    let text = String::from_utf8(unscramble_embedded(STATIC_COMM_SEED_HEX)?)?;
+    let key = base64::engine::general_purpose::STANDARD.decode(text.trim())?;
+    key.try_into()
+        .map_err(|_| anyhow::anyhow!("the static comm key has the wrong size"))
+}
+
 // ---------------------------------------------------------------------------
 // Cloud service URLs
 // ---------------------------------------------------------------------------

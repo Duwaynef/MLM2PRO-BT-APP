@@ -349,11 +349,18 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
 
     let ip = ui_state.mlm2pro().native_wifi_ip.as_str();
     let reduce = ui_state.settings.video.reduce_live_video;
-    // The arm state gates only the GS view. The device refuses the GS stream
-    // while armed (9034), so that view stops and disarm brings it back. RS is
-    // the opposite — it streams only while armed (camera_start_plan queues RS
-    // and arms first) — so the arm state must not stop it; gating RS was
-    // killing Shot Vision the instant the unit armed.
+    // The arm state gates only the GS view. That is the Alignment window's
+    // own choice, not a firmware limit for every unit: alignment runs
+    // disarmed, like the official wizard. On FW 4.1.19 the unit also refuses
+    // the GS stream while armed (9034, live-verified there); on FW 6 the
+    // impact camera while armed is allowed (proven only on the owner's
+    // MLM2PRO FW 6.0.9; MLM2XPRO unproven). On V3 (FW 6) the window never
+    // arms or disarms the unit (see `request_camera` in v3/monitor.rs): Shot
+    // Vision (RS) is requested while disarmed too, and a refusal leaves the
+    // unit disarmed. On FW 4.x RS streams only while armed
+    // (camera_start_plan queues RS and arms first), so the arm state must
+    // not stop RS there; gating RS killed Shot Vision the instant the unit
+    // armed.
     let armed = ui_state.mlm2pro().native_armed;
 
     let rs = camera_stream(ui_state, CAMERA_RS);
@@ -538,7 +545,7 @@ mod tests {
 
     #[test]
     fn header_surfaces_the_device_rejection() {
-        let err = "device rejected StartCameraStream (9034 MLMCommandFailed)";
+        let err = "the unit refused the camera start (code 9034)";
         let label = stream_label_for(None, &PumpStatus::Stopped, Some(err), "GS (impact)");
         assert_eq!(label, format!("GS (impact) · {err}"));
         let label = stream_label_for(None, &PumpStatus::Running, Some(err), "GS (impact)");

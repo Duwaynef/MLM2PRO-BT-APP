@@ -1332,7 +1332,7 @@ fn build() -> Vec<Spec> {
             false,
             "",
         ),
-        // The experimental ball position video, per device: the window's
+        // The ball position video, per device: the window's
         // own corner/size/screen stay on the computer (the placement
         // controls offer them there), like the Square Golf window's.
         spec(
@@ -1344,7 +1344,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             Some(mlm_lan_mode),
             false,
-            "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
+            "FW 6 over Wi-Fi or USB. Off by default. Opens while the unit waits \
              for the ball, closes on a shot, a disarm or a disconnect.",
         ),
         spec(
@@ -1382,7 +1382,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2xPro),
             Some(mlm_lan_mode),
             false,
-            "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
+            "FW 6 over Wi-Fi or USB. Off by default. Opens while the unit waits \
              for the ball, closes on a shot, a disarm or a disconnect. Hidden \
              over Bluetooth, which carries no cameras.",
         ),
@@ -1542,13 +1542,13 @@ fn build() -> Vec<Spec> {
         spec(
             "puttingEnabled",
             "/Putting/PuttingEnabled",
-            "Putting",
+            "Webcam Putting",
             Kind::Bool,
             "putting",
             None,
             None,
             false,
-            "",
+            "The master switch: off means nothing putting-related runs.",
         ),
         spec(
             "onlyLaunchWhenPutting",
@@ -2396,7 +2396,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "A badge with the unit's own shot notes.",
+            "A Quality card in the replay stats band with the unit's own shot notes.",
         ),
         spec(
             "showBallTracer",
@@ -3744,7 +3744,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Putting/NativePutting/my_balls", R_PC),
     ("/Putting/NativePutting/camera_profiles", R_PC),
     ("/Monitors/SquareGolf/BallWindow/Screen", R_PC),
-    // The experimental ball position video's window place is a PC setting;
+    // The ball position video's window place is a PC setting;
     // the phone page does not list it (the on/off, delay and stay-open rows
     // are on the Monitor > Alignment page now). The OpenAPI status settings
     // are PC settings too.

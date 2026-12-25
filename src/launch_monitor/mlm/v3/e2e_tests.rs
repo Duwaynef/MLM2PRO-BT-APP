@@ -147,6 +147,9 @@ struct XproOpts {
     /// Serve a loopback CoAP `/cert` + `/dh` mock and let the client
     /// re-provision; the unit then accepts a new DEALER after `POPOPO`.
     coap: bool,
+    /// Arm itself again (`2007`, no `10004`) right after every disarm, the
+    /// way the FW 6.0.9 unit did in the 2026-12-24 live loop.
+    rearm_after_disarm: bool,
 }
 
 /// What the scripted unit records.
@@ -425,6 +428,9 @@ async fn run_xpro_device(
                                 10005 => {
                                     out_events.push(result(number, 0, Value::Null));
                                     out_events.push(event(2008, "APIEvent::DeviceDisarmed", Value::Null));
+                                    if opts.rearm_after_disarm {
+                                        out_events.push(event(2007, "APIEvent::DeviceArmed", Value::Null));
+                                    }
                                 }
                                 10009 => {
                                     let camera = envelope["Data"]["CameraId"].as_u64().unwrap_or(0);
@@ -1381,6 +1387,43 @@ async fn after_the_post_shot_2008_the_lan_session_arms_again_for_shot_2() {
     assert!(
         !h.log_text().contains("No shot data arrived"),
         "an arm (2007) never counts as a shot"
+    );
+    h.stop().await;
+}
+
+/// The 2026-12-24 live loop: a unit that arms itself again after every
+/// disarm. One intent, one DisarmDevice: the session never repeats it, and
+/// says once (rate-limited) that the unit armed itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unit_that_rearms_itself_gets_exactly_one_disarm() {
+    let mut h = Harness::start(
+        "rearm-loop",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            rearm_after_disarm: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10007, 15).await;
+    h.shared.set_armed(true);
+    wait_until_command(&h, 10004, 15).await;
+    h.shared.set_armed(false);
+    wait_until_command(&h, 10005, 15).await;
+    wait_until_text(&h, "armed itself (not requested); leaving it as is", 15).await;
+    // Long enough for the old loop to have disarmed several times.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(h.log().count(10005), 1, "{:?}", h.log().ids());
+    assert_eq!(h.log().count(10004), 1, "{:?}", h.log().ids());
+    let text = h.log_text();
+    assert_eq!(
+        text.matches("Disarm sent by the session (desired: disarmed)")
+            .count(),
+        1,
+        "{text}"
     );
     h.stop().await;
 }

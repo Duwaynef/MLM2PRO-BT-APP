@@ -139,6 +139,9 @@ pub struct PuttingPopup {
     window: Option<PlacedWindow>,
     /// The setting the window was opened with.
     opened_for: SavedPlace,
+    /// Closed by the app: the next render sends the viewport its Close
+    /// command and ends the popup.
+    closing: bool,
 }
 
 impl PuttingPopup {
@@ -146,6 +149,7 @@ impl PuttingPopup {
         Self {
             window: None,
             opened_for: SavedPlace::default(),
+            closing: false,
         }
     }
 
@@ -164,7 +168,7 @@ impl PuttingPopup {
             .clamped_ui_scale_percent();
         let place = app_ctx.get_settings().putting.popup_place.clone();
         // Another place was picked in the settings: go there.
-        if self.opened_for != place {
+        if self.opened_for != place && !self.closing {
             self.opened_for = place.clone();
             self.window = None;
         }
@@ -178,6 +182,7 @@ impl PuttingPopup {
                 POPUP_MIN_SIZE,
             )
         });
+        let closing = self.closing;
         let builder = window
             .configure(theme::viewport_builder())
             .with_min_inner_size(POPUP_MIN_SIZE);
@@ -187,6 +192,13 @@ impl PuttingPopup {
             builder,
             scale_percent,
             |vp_ctx, ui| {
+                if closing {
+                    // Closing from inside the viewport's own pass is what
+                    // makes the native window go; the viewport is no longer
+                    // drawn after this frame.
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 window.track(vp_ctx);
                 // Up to the edges of the window, past the margin of its panel:
                 // the picture fills the borderless window, and there is
@@ -201,6 +213,10 @@ impl PuttingPopup {
                 draw_camera_view(app_ctx, tracker, state, vp_ctx, &mut ui, &snap, false);
             },
         );
+        if closing {
+            self.window = None;
+            return false;
+        }
         if !still_open {
             self.save_drag(app_ctx);
         }
@@ -208,10 +224,22 @@ impl PuttingPopup {
         still_open
     }
 
-    /// Close the popup, saving where the user dragged it to.
-    pub fn close(&mut self, app_ctx: &SharedContext) {
+    /// Close the popup, saving where the user dragged it to. Returns `true`
+    /// when the popup was drawn: egui drops a viewport that is simply not
+    /// drawn any more together with its pending commands, so the owner keeps
+    /// the popup for one more [`render`](Self::render), which sends the
+    /// viewport its own `ViewportCommand::Close` from inside and ends it. A
+    /// popup that never drew needs nothing (the command would create an empty
+    /// window for an id that does not exist yet).
+    pub fn close(&mut self, app_ctx: &SharedContext) -> bool {
         self.save_drag(app_ctx);
-        self.window = None;
+        app_ctx.logger.info("Putting popup: window closed");
+        if self.window.is_some() {
+            self.closing = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Tests read where the popup window was placed, in desktop units.
@@ -275,6 +303,10 @@ pub fn start_camera(
     state: &PuttingWindowState,
 ) {
     if tracker.is_running() {
+        return;
+    }
+    // Enable Webcam Putting is the master switch: with it off no camera starts.
+    if !super::putting_master_on(app_ctx) {
         return;
     }
     let ctx = app_ctx.clone();

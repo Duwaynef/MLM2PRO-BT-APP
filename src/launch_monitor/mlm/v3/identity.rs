@@ -19,6 +19,7 @@
 use super::ball::BallType;
 use super::mode::ConnectionMode;
 use crate::launch_monitor::mlm::auto;
+use crate::launch_monitor::mlm::fw6::settings::Fw6Settings;
 use crate::launch_monitor::mlm::profile::LinkProfile;
 use crate::launch_monitor::mlm2pro::settings::BallType as ProBallType;
 use crate::settings::AppSettings;
@@ -74,7 +75,7 @@ impl V3Identity {
     /// The Tracking Mode the unit is told: Indoor (0) or Outdoor (1).
     /// MLM2PRO reads `AlgoMode`; MLM2XPRO reads its own `TrackingMode`.
     pub fn tracking_mode(self, settings: &AppSettings) -> i32 {
-        use crate::launch_monitor::mlm2pro::settings::tracking_mode as clamp;
+        use crate::launch_monitor::mlm::fw6::settings::tracking_mode as clamp;
         match self {
             Self::Mlm2xPro => clamp(settings.monitors.mlm2xpro.tracking_mode),
             Self::Mlm2Pro => clamp(settings.monitors.mlm2pro.native_wifi.algo_mode),
@@ -154,101 +155,69 @@ impl V3Identity {
         }
     }
 
+    /// This unit's own FW 6 / ball-video values (the two units keep separate copies).
+    fn fw6(self, settings: &AppSettings) -> &Fw6Settings {
+        match self {
+            Self::Mlm2xPro => &settings.monitors.mlm2xpro.fw6,
+            Self::Mlm2Pro => &settings.monitors.mlm2pro.fw6,
+        }
+    }
+
+    fn fw6_mut(self, settings: &mut AppSettings) -> &mut Fw6Settings {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.fw6,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.fw6,
+        }
+    }
+
     /// Seconds until the unit sleeps and switches off; zero for either
     /// leaves the unit's own times.
     pub fn sleep_seconds(self, settings: &AppSettings) -> (u32, u32) {
-        match self {
-            Self::Mlm2xPro => (
-                settings.monitors.mlm2xpro.sleep_seconds,
-                settings.monitors.mlm2xpro.turn_off_seconds,
-            ),
-            Self::Mlm2Pro => (
-                settings.monitors.mlm2pro.sleep_seconds,
-                settings.monitors.mlm2pro.turn_off_seconds,
-            ),
-        }
+        let f = self.fw6(settings);
+        (f.sleep_seconds, f.turn_off_seconds)
     }
 
     /// Mutable references to `(sleep_seconds, turn_off_seconds)`.
     pub fn sleep_seconds_mut(self, settings: &mut AppSettings) -> (&mut u32, &mut u32) {
-        match self {
-            Self::Mlm2xPro => (
-                &mut settings.monitors.mlm2xpro.sleep_seconds,
-                &mut settings.monitors.mlm2xpro.turn_off_seconds,
-            ),
-            Self::Mlm2Pro => (
-                &mut settings.monitors.mlm2pro.sleep_seconds,
-                &mut settings.monitors.mlm2pro.turn_off_seconds,
-            ),
-        }
+        let f = self.fw6_mut(settings);
+        (&mut f.sleep_seconds, &mut f.turn_off_seconds)
     }
 
     /// Whether the unit hears the simulator's club.
     pub fn send_club_selection(self, settings: &AppSettings) -> bool {
-        match self {
-            Self::Mlm2xPro => settings.monitors.mlm2xpro.send_club_selection,
-            Self::Mlm2Pro => settings.monitors.mlm2pro.send_club_selection,
-        }
+        self.fw6(settings).send_club_selection
     }
 
     /// Mutable reference to `send_club_selection`.
     pub fn send_club_selection_mut(self, settings: &mut AppSettings) -> &mut bool {
-        match self {
-            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.send_club_selection,
-            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.send_club_selection,
-        }
+        &mut self.fw6_mut(settings).send_club_selection
     }
 
     /// Air pressure (hPa) and temperature (°C) for the session info.
     pub fn air(self, settings: &AppSettings) -> (f64, f64) {
-        match self {
-            Self::Mlm2xPro => (
-                settings.monitors.mlm2xpro.barometer,
-                settings.monitors.mlm2xpro.temperature,
-            ),
-            Self::Mlm2Pro => (
-                settings.monitors.mlm2pro.barometer,
-                settings.monitors.mlm2pro.temperature,
-            ),
-        }
+        let f = self.fw6(settings);
+        (f.barometer, f.temperature)
     }
 
     /// Mutable references to `(barometer, temperature)`.
     pub fn air_mut(self, settings: &mut AppSettings) -> (&mut f64, &mut f64) {
-        match self {
-            Self::Mlm2xPro => (
-                &mut settings.monitors.mlm2xpro.barometer,
-                &mut settings.monitors.mlm2xpro.temperature,
-            ),
-            Self::Mlm2Pro => (
-                &mut settings.monitors.mlm2pro.barometer,
-                &mut settings.monitors.mlm2pro.temperature,
-            ),
-        }
+        let f = self.fw6_mut(settings);
+        (&mut f.barometer, &mut f.temperature)
     }
 
-    /// Whether the experimental ball position video window is enabled.
+    /// Whether the ball position video window is enabled.
     pub fn show_ball_position_video(self, settings: &AppSettings) -> bool {
-        match self {
-            Self::Mlm2xPro => settings.monitors.mlm2xpro.show_ball_position_video,
-            Self::Mlm2Pro => settings.monitors.mlm2pro.show_ball_position_video,
-        }
+        self.fw6(settings).show_ball_position_video
     }
 
     /// Mutable reference to `show_ball_position_video`.
     pub fn show_ball_position_video_mut(self, settings: &mut AppSettings) -> &mut bool {
-        match self {
-            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.show_ball_position_video,
-            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.show_ball_position_video,
-        }
+        &mut self.fw6_mut(settings).show_ball_position_video
     }
 
     /// Saved placement for the ball position video window.
     pub fn ball_video_window(self, settings: &AppSettings) -> &crate::ui::window_place::SavedPlace {
-        match self {
-            Self::Mlm2xPro => &settings.monitors.mlm2xpro.ball_video_window,
-            Self::Mlm2Pro => &settings.monitors.mlm2pro.ball_video_window,
-        }
+        &self.fw6(settings).ball_video_window
     }
 
     /// Mutable reference to the saved placement for the ball position video window.
@@ -256,42 +225,27 @@ impl V3Identity {
         self,
         settings: &mut AppSettings,
     ) -> &mut crate::ui::window_place::SavedPlace {
-        match self {
-            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_window,
-            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_window,
-        }
+        &mut self.fw6_mut(settings).ball_video_window
     }
 
     /// Clamped close delay (seconds) for the ball position video window.
     pub fn ball_video_close_delay(self, settings: &AppSettings) -> f64 {
-        match self {
-            Self::Mlm2xPro => settings.monitors.mlm2xpro.ball_video_close_delay(),
-            Self::Mlm2Pro => settings.monitors.mlm2pro.ball_video_close_delay(),
-        }
+        self.fw6(settings).ball_video_close_delay()
     }
 
     /// Mutable reference to `ball_video_close_delay`.
     pub fn ball_video_close_delay_mut(self, settings: &mut AppSettings) -> &mut f64 {
-        match self {
-            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_close_delay,
-            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_close_delay,
-        }
+        &mut self.fw6_mut(settings).ball_video_close_delay
     }
 
     /// Whether the ball position video stays open after the ball is ready.
     pub fn ball_video_stay_open(self, settings: &AppSettings) -> bool {
-        match self {
-            Self::Mlm2xPro => settings.monitors.mlm2xpro.ball_video_stay_open,
-            Self::Mlm2Pro => settings.monitors.mlm2pro.ball_video_stay_open,
-        }
+        self.fw6(settings).ball_video_stay_open
     }
 
     /// Mutable reference to `ball_video_stay_open`.
     pub fn ball_video_stay_open_mut(self, settings: &mut AppSettings) -> &mut bool {
-        match self {
-            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_stay_open,
-            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_stay_open,
-        }
+        &mut self.fw6_mut(settings).ball_video_stay_open
     }
 
     /// The file name prefix of a downloaded shot clip.
@@ -369,11 +323,11 @@ mod tests {
 
         // Each identity reads its own per-device settings; MLM2PRO defaults
         // match its previous fixed values (sleep 0/0, club true, air 1013.25/21).
-        s.monitors.mlm2xpro.sleep_seconds = 600;
-        s.monitors.mlm2xpro.turn_off_seconds = 900;
-        s.monitors.mlm2xpro.send_club_selection = false;
-        s.monitors.mlm2xpro.barometer = 990.0;
-        s.monitors.mlm2xpro.temperature = 5.0;
+        s.monitors.mlm2xpro.fw6.sleep_seconds = 600;
+        s.monitors.mlm2xpro.fw6.turn_off_seconds = 900;
+        s.monitors.mlm2xpro.fw6.send_club_selection = false;
+        s.monitors.mlm2xpro.fw6.barometer = 990.0;
+        s.monitors.mlm2xpro.fw6.temperature = 5.0;
         assert_eq!(
             pro.sleep_seconds(&s),
             (0, 0),
@@ -391,11 +345,11 @@ mod tests {
         assert_eq!(pro.clip_prefix(), "mlm2pro-shot-");
 
         // Changing MLM2PRO's own keys reaches MLM2PRO without affecting MLM2XPRO.
-        s.monitors.mlm2pro.sleep_seconds = 120;
-        s.monitors.mlm2pro.turn_off_seconds = 240;
-        s.monitors.mlm2pro.send_club_selection = false;
-        s.monitors.mlm2pro.barometer = 1005.0;
-        s.monitors.mlm2pro.temperature = 18.0;
+        s.monitors.mlm2pro.fw6.sleep_seconds = 120;
+        s.monitors.mlm2pro.fw6.turn_off_seconds = 240;
+        s.monitors.mlm2pro.fw6.send_club_selection = false;
+        s.monitors.mlm2pro.fw6.barometer = 1005.0;
+        s.monitors.mlm2pro.fw6.temperature = 18.0;
         assert_eq!(pro.sleep_seconds(&s), (120, 240));
         assert!(!pro.send_club_selection(&s));
         assert_eq!(pro.air(&s), (1005.0, 18.0));

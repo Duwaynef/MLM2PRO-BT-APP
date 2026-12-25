@@ -12,7 +12,8 @@ pub enum Linger {
 
 #[derive(Debug, Default)]
 pub struct WaitWindowRules {
-    /// Opened with a button: only the user closes it.
+    /// Opened with a button: only the user closes it. (Only the Square Golf
+    /// window has that button; the ball position video has none.)
     pub(crate) pinned: bool,
     /// The user closed a window that had opened by itself: not again until
     /// the ball was ready once.
@@ -24,16 +25,6 @@ pub struct WaitWindowRules {
 }
 
 impl WaitWindowRules {
-    pub fn pinned(&self) -> bool {
-        self.pinned
-    }
-
-    /// The pin button. Unpinning also means: not again for this ball.
-    pub fn toggle_pin(&mut self) {
-        self.pinned = !self.pinned;
-        self.dismissed = !self.pinned;
-    }
-
     /// The user closed the window.
     pub fn user_closed(&mut self) {
         self.pinned = false;
@@ -108,10 +99,10 @@ mod tests {
     fn a_pinned_window_stays_open_and_off_means_it_never_opens_by_itself() {
         let mut rules = WaitWindowRules::default();
         assert!(!rules.is_open(true, false, false, 0.0, LINGER));
-        rules.toggle_pin();
-        assert!(rules.pinned());
+        rules.pinned = true;
         assert!(rules.is_open(true, true, false, 50.0, LINGER));
-        rules.toggle_pin();
+        rules.pinned = false;
+        rules.dismissed = true;
         assert!(!rules.is_open(true, false, false, 51.0, LINGER));
     }
 }

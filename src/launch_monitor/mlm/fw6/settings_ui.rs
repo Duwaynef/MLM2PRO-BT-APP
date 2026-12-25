@@ -6,12 +6,14 @@
 use crate::launch_monitor::mlm::fw6::alignment_window::{set_alignment_gate, AlignmentWindowState};
 use crate::launch_monitor::mlm::fw6::paths;
 use crate::launch_monitor::mlm::v3::V3Identity;
-use crate::launch_monitor::{MonitorUiContext, SectionState};
+use crate::launch_monitor::{unit_is_up, MonitorUiContext, SectionState, SwitchPick};
 use crate::settings::AppSettings;
 use crate::ui::form::{
-    self, check_row, note, record_undo, restore, restore_in, restore_with_action_in, setting_row,
+    self, check_row, combo, note, record_undo, restore, restore_in, restore_with_action_in,
+    setting_row,
 };
 use eframe::egui;
+use serde::Serialize;
 
 /// What the air rows say while Tournament Mode is on: the driver sends
 /// standard air (1013.25 hPa, 15 °C) whatever the settings say.
@@ -25,6 +27,58 @@ const TOURNAMENT_AIR_HINT: &str = "Off in Tournament Mode. The unit gets standar
 const FW6_ONLY_NOTE: &str = "Used by FW 6 units only.";
 const FW6_ONLY_HINT: &str = "Used by FW 6 units only: on FW 4.x the unit's values \
      are fixed.";
+
+/// What differs between the two units' "Connection Mode:" menus: their own
+/// mode list and labels (the units offer different modes), the menu id and
+/// the settings path a confirmed switch writes.
+pub struct ModeMenu<'a, M> {
+    pub id_salt: &'a str,
+    pub switch_path: &'static str,
+    pub all: &'a [M],
+    pub label: fn(M) -> &'static str,
+}
+
+/// The "Connection Mode:" menu both MLM units draw. Picking another mode
+/// while the unit is up does not write the draft: the shell is asked to
+/// confirm the switch first (`pending_switch`). Returns whether the draft
+/// changed.
+pub fn connection_mode_picker<M: Copy + PartialEq + Serialize>(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    edit: &mut SectionState<'_>,
+    menu: &ModeMenu<'_, M>,
+    current: &mut M,
+) -> bool {
+    let before = *current;
+    let mut selected = before;
+    let shown = (menu.label)(before);
+    let mut picked = false;
+    setting_row(ui, "Connection Mode:", |ui| {
+        combo(ui, menu.id_salt, shown, form::MENU_WIDTH, |ui| {
+            for &candidate in menu.all {
+                if ui
+                    .selectable_value(&mut selected, candidate, (menu.label)(candidate))
+                    .changed()
+                {
+                    picked = true;
+                }
+            }
+        });
+    });
+    if !(picked && selected != before) {
+        return false;
+    }
+    if unit_is_up(cx.ctx) {
+        *edit.pending_switch = Some(SwitchPick {
+            path: menu.switch_path,
+            value: serde_json::json!(selected),
+        });
+        false
+    } else {
+        *current = selected;
+        true
+    }
+}
 
 /// Shared "Send Selected Club to Launch Monitor" checkbox row.
 pub fn send_club_row(

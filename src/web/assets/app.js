@@ -126,9 +126,12 @@ function applyEnabled() {
   setButton("monitor-arm", !on || !mon.connected || mon.armed);
   setButton("monitor-disarm", !on || !mon.connected || !mon.armed);
   // The Home card's actions.
-  setButton("putting-connect", !on);
-  setButton("putting-disconnect", !on);
-  setButton("putting-autoclose", !on);
+  // Enable Webcam Putting (the master switch) off: no Connect/Disconnect and
+  // Auto Close greyed out; the switch itself is a row in the settings.
+  const puttingMaster = !!(state.putting && state.putting.master);
+  setButton("putting-connect", !on || !puttingMaster, !puttingMaster);
+  setButton("putting-disconnect", !on || !puttingMaster, !puttingMaster);
+  setButton("putting-autoclose", !on || !puttingMaster);
   setButton("sim-start", !on);
   // The test shot is hidden altogether while it is not allowed — Tournament
   // Mode on or locked, or a Pureplay simulator connected — rather than the
@@ -2593,7 +2596,7 @@ const CARD_SECTIONS = {
     fullName: "Putting",
     // Putting has no status banner of its own: its dot carries the state its
     // pill shows, Enabled in the ok colour and Disabled in the idle grey.
-    status: () => (state && state.putting ? (state.putting.enabled ? "Enabled" : "Disabled") : "Disabled"),
+    status: () => (state && state.putting && state.putting.master ? (state.putting.enabled ? "Enabled" : "Disabled") : "Disabled"),
   },
 };
 
@@ -3129,8 +3132,9 @@ function confirmUpdate(tag) {
 function renderPutting() {
   const putting = state.putting;
   const pill = $("putting-pill");
-  pill.textContent = putting.enabled ? "Enabled" : "Disabled";
-  pill.className = `pill ${putting.enabled ? "on" : ""}`;
+  // Master switch off: "Off" and nothing else.
+  pill.textContent = !putting.master ? "Off" : putting.enabled ? "Enabled" : "Disabled";
+  pill.className = `pill ${putting.master && putting.enabled ? "on" : ""}`;
   // The putting bar's own words and colour, the same the desktop banner
   // shows; nothing said yet leaves the banner hidden, as before.
   const banner = $("putting-banner");

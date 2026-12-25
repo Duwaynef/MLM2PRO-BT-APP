@@ -1,7 +1,8 @@
+use crate::launch_monitor::mlm::fw6::settings::tracking_mode;
 use crate::launch_monitor::mlm2pro::native_format::{
     native_scramble_rhost_data, native_unscramble_rhost_data,
 };
-use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType};
+use crate::launch_monitor::mlm2pro::settings::BallType;
 use crate::launch_monitor::mlm2pro::Mlm2ProContext;
 use crate::logger::LogLevel;
 use crate::measurement::{

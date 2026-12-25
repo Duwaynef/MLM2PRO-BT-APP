@@ -39,6 +39,37 @@ const MIN_UI_SCALE_PERCENT: u32 = 70;
 const MAX_UI_SCALE_PERCENT: u32 = 200;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// A program path as the user meant it: surrounding whitespace and one
+/// matching pair of surrounding double (or single) quotes removed (Windows'
+/// "Copy as path" puts the quotes in). A path with an inner quote, or none,
+/// is left as it is. The one helper every load, check, launch and save of a
+/// program path goes through.
+#[must_use]
+pub fn clean_program_path(path: &str) -> String {
+    let trimmed = path.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = trimmed
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            // Only one pair, and only when nothing inside is a quote again.
+            if !inner.contains(quote) {
+                return inner.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// `deserialize_null_default` for a program path, cleaned on load.
+fn deserialize_program_path<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let path: String = deserialize_null_default(deserializer)?;
+    Ok(clean_program_path(&path))
+}
+
 pub(crate) fn deserialize_null_default<'de, D, T>(
     deserializer: D,
 ) -> std::result::Result<T, D::Error>
@@ -48,6 +79,17 @@ where
 {
     let opt = Option::<T>::deserialize(deserializer)?;
     Ok(opt.unwrap_or_default())
+}
+
+/// A name only a newer version knows gets the default instead of resetting the
+/// whole settings file.
+pub(crate) fn known_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_default())
 }
 
 fn default_true() -> bool {
@@ -679,7 +721,7 @@ pub struct OpenConnectSettings {
     #[serde(deserialize_with = "deserialize_null_default")]
     pub gs_pro_ip: String,
     pub gs_pro_port: u16,
-    #[serde(deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_program_path")]
     pub gs_pro_exe: String,
     /// The program path and port each simulator choice remembers, so
     /// switching away and back restores them. New keys, no version bump: a
@@ -747,6 +789,7 @@ pub struct SplitPacketsBySimulator {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct RememberedSimulator {
+    #[serde(deserialize_with = "deserialize_program_path")]
     pub exe: String,
     pub port: u16,
 }
@@ -807,7 +850,7 @@ impl SimulatorSlots {
     /// Auto and Custom keep no memory, so this does nothing for them.
     pub fn remember(&mut self, kind: Simulator, exe: &str, port: u16) {
         let value = RememberedSimulator {
-            exe: exe.to_string(),
+            exe: clean_program_path(exe),
             port,
         };
         match kind {
@@ -1143,6 +1186,10 @@ impl MonitorsSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PuttingSettings {
+    /// "Enable Webcam Putting": the master switch. Off means nothing
+    /// putting-related runs (no camera, tracker, popup, `ball_tracking.exe`,
+    /// listener or READY bar); on turns it all on. It is independent of
+    /// [`Self::use_native_putting`], which only picks the engine.
     pub putting_enabled: bool,
     pub auto_start_putting: bool,
     pub hide_console_window: bool,
@@ -1243,9 +1290,9 @@ pub enum PreloadMode {
     QuarterFull,
     /// The preload size in compact colour (YUV 4:2:0): about half the
     /// memory of the 512 MB choice, converted to full colour on display.
-    SmallCompact,
-    /// Up to 512 MB of full-colour frames, the size today's preload uses.
     #[default]
+    SmallCompact,
+    /// Up to 512 MB of full-colour frames.
     Preload512,
     /// Every frame at the camera's full size — about 1.6 GB for the swing
     /// camera's clip. No cap.
@@ -1283,10 +1330,10 @@ impl PreloadMode {
                 "A quarter of each side in full colour, about 100 MB for the swing camera. Playback is unaffected."
             }
             PreloadMode::SmallCompact => {
-                "Today's preload size in compact colour, about half the memory. Playback is unaffected."
+                "Today's preload size in compact colour, about half the memory. Playback is unaffected. The default."
             }
             PreloadMode::Preload512 => {
-                "Up to 512 MB of full-colour frames held for scrubbing. The default."
+                "Up to 512 MB of full-colour frames held for scrubbing."
             }
             PreloadMode::FullFrame => {
                 "Every frame at the camera's full size, about 1.6 GB for the swing camera. No cap."
@@ -2707,6 +2754,15 @@ pub fn write_path(settings: &AppSettings, pointer: &str, value: &Value) -> Optio
         .as_object_mut()
         .expect("settings are an object")
         .insert(VERSION_KEY.to_string(), CURRENT_VERSION.into());
+    // A program path is stored clean (no quotes from "Copy as path").
+    let cleaned;
+    let value = match value {
+        Value::String(text) if pointer.ends_with("/GsProExe") || pointer.ends_with("/Exe") => {
+            cleaned = Value::String(clean_program_path(text));
+            &cleaned
+        }
+        other => other,
+    };
     set_path(&mut document, pointer, value.clone());
     let parsed = parse(document.as_object()?.clone());
     if !parsed.ignored.is_empty() {
@@ -2958,7 +3014,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2xPro/BallVideoStayOpen" => "Stay Open After the Ball Is Ready",
         "/Monitors/Mlm2xPro/ConnectionMode" => "Connection Mode",
 
-        "/Putting/PuttingEnabled" => "Enable Putting",
+        "/Putting/PuttingEnabled" => "Enable Webcam Putting",
         "/Putting/UseNativePutting" => "Use Built-in Putting",
         "/Putting/OnlyLaunchWhenPutting" => "Open and Close Putting Window With the Putter",
         "/Putting/HideConsoleWindow" => "Hide External App Console Window",
@@ -3495,15 +3551,15 @@ pub(crate) mod distinctive {
         s.video.show_ball_tracer = true;
         s.video.show_clubhead_overlay = true;
         s.monitors.mlm2pro.auto_wake = false;
-        s.monitors.mlm2pro.show_ball_position_video = true;
-        s.monitors.mlm2pro.ball_video_window.scale = 1.75;
-        s.monitors.mlm2pro.ball_video_close_delay = 6.5;
-        s.monitors.mlm2pro.ball_video_stay_open = true;
-        s.monitors.mlm2pro.barometer = 1001.5;
-        s.monitors.mlm2pro.temperature = 11.0;
-        s.monitors.mlm2pro.send_club_selection = false;
-        s.monitors.mlm2pro.sleep_seconds = 300;
-        s.monitors.mlm2pro.turn_off_seconds = 600;
+        s.monitors.mlm2pro.fw6.show_ball_position_video = true;
+        s.monitors.mlm2pro.fw6.ball_video_window.scale = 1.75;
+        s.monitors.mlm2pro.fw6.ball_video_close_delay = 6.5;
+        s.monitors.mlm2pro.fw6.ball_video_stay_open = true;
+        s.monitors.mlm2pro.fw6.barometer = 1001.5;
+        s.monitors.mlm2pro.fw6.temperature = 11.0;
+        s.monitors.mlm2pro.fw6.send_club_selection = false;
+        s.monitors.mlm2pro.fw6.sleep_seconds = 300;
+        s.monitors.mlm2pro.fw6.turn_off_seconds = 600;
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
 
@@ -3544,15 +3600,15 @@ pub(crate) mod distinctive {
         s.monitors.mlm2xpro.device_name_filter = "DistinctiveXpro".to_string();
         s.monitors.mlm2xpro.ball_type = BallType::Range;
         s.monitors.mlm2xpro.tracking_mode = 1;
-        s.monitors.mlm2xpro.barometer = 990.0;
-        s.monitors.mlm2xpro.temperature = 5.0;
-        s.monitors.mlm2xpro.send_club_selection = false;
-        s.monitors.mlm2xpro.sleep_seconds = 600;
-        s.monitors.mlm2xpro.turn_off_seconds = 900;
-        s.monitors.mlm2xpro.show_ball_position_video = true;
-        s.monitors.mlm2xpro.ball_video_window.scale = 1.5;
-        s.monitors.mlm2xpro.ball_video_close_delay = 4.5;
-        s.monitors.mlm2xpro.ball_video_stay_open = true;
+        s.monitors.mlm2xpro.fw6.barometer = 990.0;
+        s.monitors.mlm2xpro.fw6.temperature = 5.0;
+        s.monitors.mlm2xpro.fw6.send_club_selection = false;
+        s.monitors.mlm2xpro.fw6.sleep_seconds = 600;
+        s.monitors.mlm2xpro.fw6.turn_off_seconds = 900;
+        s.monitors.mlm2xpro.fw6.show_ball_position_video = true;
+        s.monitors.mlm2xpro.fw6.ball_video_window.scale = 1.5;
+        s.monitors.mlm2xpro.fw6.ball_video_close_delay = 4.5;
+        s.monitors.mlm2xpro.fw6.ball_video_stay_open = true;
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveXproNet".to_string();
         s.monitors.mlm2pro.native_wifi.wifi_phrase = "DistinctiveXproPass".to_string();
         let mut xpro_cache = std::collections::BTreeMap::new();
@@ -5619,7 +5675,7 @@ mod tests {
             "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
             "/Monitors/Mlm2Pro/BallType",
-            // Added later: the experimental ball position video, off.
+            // Added later: the ball position video, on by default.
             "/Monitors/Mlm2Pro/ShowBallPositionVideo",
             "/Monitors/Mlm2Pro/BallVideoWindow",
             "/Monitors/Mlm2Pro/BallVideoCloseDelay",
@@ -5899,18 +5955,9 @@ mod tests {
                 auto_wake: false,
                 known_bluetooth_ids: vec!["test-id-1".into(), "test-id-2".into()],
                 ball_type: Default::default(),
-                // The old file has no such keys: off, the default place.
-                show_ball_position_video: false,
-                ball_video_window: Default::default(),
-                ball_video_close_delay: 1.5,
-                ball_video_stay_open: false,
-                // The old file has no such keys either: the FW 6 defaults,
-                // the values the driver used to send fixed.
-                barometer: 1013.25,
-                temperature: 21.0,
-                send_club_selection: true,
-                sleep_seconds: 0,
-                turn_off_seconds: 0,
+                // The old file has no FW 6 / ball-video keys: all defaults (video on,
+                // default place, the values the driver used to send fixed).
+                fw6: Default::default(),
                 native_wifi: NativeWifiSettings {
                     wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),
@@ -6895,5 +6942,67 @@ mod tests {
             old.popup_place.corner,
             crate::ui::window_place::Corner::BottomRight
         );
+    }
+
+    /// "Copy as path" puts quotes around a program path; every load, save and
+    /// check works with the clean one.
+    #[test]
+    fn program_paths_lose_their_surrounding_quotes_and_nothing_else() {
+        for (given, clean) in [
+            (r#""C:\Sim Dir\Sim.exe""#, r"C:\Sim Dir\Sim.exe"),
+            ("'/opt/sim/Sim'", "/opt/sim/Sim"),
+            ("  \"/opt/my sim/Sim\"  ", "/opt/my sim/Sim"),
+            ("   ", ""),
+            ("  /opt/sim/Sim  ", "/opt/sim/Sim"),
+            (r"C:\Sim Dir\Sim.exe", r"C:\Sim Dir\Sim.exe"),
+            // An inner quote, or a lone one, is not ours to touch.
+            (r#""a"b""#, r#""a"b""#),
+            (r#""C:\Sim.exe"#, r#""C:\Sim.exe"#),
+            ("", ""),
+        ] {
+            assert_eq!(clean_program_path(given), clean, "{given:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_path_in_a_loaded_file_resolves_to_the_clean_existing_path() {
+        let dir = crate::testdirs::TempDirGuard::new("quoted-exe");
+        let exe = dir.path().join("MaxBogey Sim.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let clean = exe.to_string_lossy().into_owned();
+        let quoted = format!("\"{clean}\"");
+        let document = serde_json::json!({
+            "SettingsVersion": CURRENT_VERSION,
+            "OpenConnect": {
+                "Simulator": "MaxBogey",
+                "GsProExe": quoted,
+                "SimulatorSlots": { "MaxBogey": { "Exe": quoted, "Port": 921 } },
+            }
+        });
+        let loaded = parse(document.as_object().unwrap().clone()).settings;
+        assert_eq!(loaded.open_connect.gs_pro_exe, clean);
+        assert_eq!(
+            loaded
+                .open_connect
+                .simulator_slots
+                .get(Simulator::MaxBogey)
+                .map(|r| r.exe.clone()),
+            Some(clean.clone())
+        );
+        assert!(std::path::Path::new(&loaded.open_connect.gs_pro_exe).exists());
+        // Saving back writes the clean value.
+        let saved = settings_document(&loaded);
+        assert_eq!(saved["OpenConnect"]["GsProExe"], clean);
+    }
+
+    #[test]
+    fn a_quoted_typed_path_is_stored_clean() {
+        let settings = AppSettings::default();
+        let typed = serde_json::json!("\"D:\\My Sims\\sim.exe\"");
+        let after = write_path(&settings, "/OpenConnect/GsProExe", &typed).expect("accepted");
+        assert_eq!(after.open_connect.gs_pro_exe, r"D:\My Sims\sim.exe");
+        let plain = serde_json::json!(r"D:\My Sims\sim.exe");
+        let after = write_path(&settings, "/OpenConnect/GsProExe", &plain).unwrap();
+        assert_eq!(after.open_connect.gs_pro_exe, r"D:\My Sims\sim.exe");
     }
 }

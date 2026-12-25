@@ -9,8 +9,11 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+/// The tests build their packets with the v3 trimmed-length encoder.
+#[cfg(test)]
+use crate::launch_monitor::mlm::mdns::encode_name;
+pub use crate::launch_monitor::mlm::mdns::Record;
 use crate::launch_monitor::mlm::mdns::{self, DecodeOptions, TYPE_A, TYPE_PTR, TYPE_SRV};
-pub use crate::launch_monitor::mlm::mdns::{encode_name, Record};
 
 /// `v3::wifi_dns` expects trailing dots on decoded names, rejects empty root
 /// names, and does not enforce the total wire-length limit while decoding.
@@ -35,12 +38,6 @@ fn build_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
     mdns::build_query(id, name, qtype, false)
 }
 
-/// Decode one DNS name, following compression pointers. Returns the name and
-/// the position after it in the packet.
-pub fn decode_name(buf: &[u8], pos: usize) -> Option<(String, usize)> {
-    mdns::decode_name_with(buf, pos, DECODE_OPTS)
-}
-
 /// Decode every record of a response packet (answer, authority and extra
 /// sections). Malformed packets yield nothing.
 pub fn parse_records(buf: &[u8]) -> Vec<Record> {
@@ -58,7 +55,7 @@ fn usable(ip: Ipv4Addr) -> bool {
 
 /// Pick the best instance out of the records: a name that looks like the
 /// unit (`mlm2...`), preferring one carrying `serial`. Instance names are
-/// compared lowercase, as `decode_name` lowercases them.
+/// compared lowercase, as the decoder lowercases them.
 fn pick(records: &[Record], serial: &str) -> Option<Ipv4Addr> {
     let serial = serial.trim().to_ascii_lowercase();
     // instance name -> SRV target

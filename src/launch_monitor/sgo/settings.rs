@@ -2,9 +2,9 @@
 
 use super::clubs::{Handed, Model};
 use super::protocol::SpinMode;
+use crate::settings::known_or_default;
 use crate::ui::window_place::{Corner, SavedPlace};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
 /// A unit further off than this has to be turned, not corrected for.
 pub const MAX_TARGET_ANGLE: f64 = 5.0;
@@ -96,17 +96,6 @@ impl HandSelection {
             Self::Left => Handed::Left,
         }
     }
-}
-
-/// A name only a newer version knows gets the default instead of resetting the
-/// whole settings file.
-fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + serde::de::DeserializeOwned,
-{
-    let raw = Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(raw).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

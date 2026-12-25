@@ -368,6 +368,7 @@ async fn tc_int03_putting_http_receiver_loopback() {
     }
 
     ctx.update_settings(|s| {
+        s.putting.putting_enabled = true;
         s.putting.use_native_putting = false;
         s.putting.exe_path = exe.to_string_lossy().to_string();
         s.putting.putting_port = 0;

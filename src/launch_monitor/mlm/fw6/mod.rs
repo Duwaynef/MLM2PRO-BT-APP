@@ -2,12 +2,15 @@
 //! MLM2XPRO panels. Each device keeps its own settings keys, selected through
 //! [`crate::launch_monitor::mlm::v3::V3Identity`].
 
+pub mod alignment_panel;
 pub mod alignment_window;
 pub mod ball_video;
 pub mod old_pairings;
+pub mod settings;
 pub mod settings_ui;
 
 use crate::launch_monitor::mlm::v3::V3Identity;
+use crate::launch_monitor::{MonitorSettingsSection, SectionPlacement};
 
 /// The JSON pointers of the shared FW 6 settings rows, per device. The rows
 /// read and write through [`V3Identity`]'s accessors; the Restore buttons and
@@ -48,6 +51,37 @@ const MLM2XPRO: RowPaths = RowPaths {
     video_window: "/Monitors/Mlm2xPro/BallVideoWindow",
     video_delay: "/Monitors/Mlm2xPro/BallVideoCloseDelay",
     video_stay: "/Monitors/Mlm2xPro/BallVideoStayOpen",
+};
+
+/// The "Shot Videos" section's Restore paths: the shared Video keys and the
+/// unit's own ball-video keys.
+const fn shot_videos_restore(p: &RowPaths) -> [&'static str; 8] {
+    [
+        "/Video/AutoDownloadShotVideos",
+        p.show_video,
+        p.video_window,
+        p.video_delay,
+        p.video_stay,
+        "/Video/ReduceLiveVideo",
+        "/Video/AlignmentGateEnabled",
+        "/Video/AutoResumeTiltStream",
+    ]
+}
+
+const SHOT_VIDEOS_RESTORE_MLM2PRO: [&str; 8] = shot_videos_restore(&MLM2PRO);
+const SHOT_VIDEOS_RESTORE_MLM2XPRO: [&str; 8] = shot_videos_restore(&MLM2XPRO);
+
+/// The "Shot Videos" Settings section of each unit: the rows the generic
+/// Video page used to draw, under the same keys and labels.
+pub const SHOT_VIDEOS_SECTION_MLM2PRO: MonitorSettingsSection = MonitorSettingsSection {
+    title: "Shot Videos",
+    placement: SectionPlacement::AfterVideo,
+    restore: &SHOT_VIDEOS_RESTORE_MLM2PRO,
+};
+pub const SHOT_VIDEOS_SECTION_MLM2XPRO: MonitorSettingsSection = MonitorSettingsSection {
+    title: "Shot Videos",
+    placement: SectionPlacement::AfterVideo,
+    restore: &SHOT_VIDEOS_RESTORE_MLM2XPRO,
 };
 
 /// The row paths of `identity`'s device section.

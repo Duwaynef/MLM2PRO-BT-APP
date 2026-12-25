@@ -350,6 +350,26 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     )
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The next number of this process's temporary download names.
+pub fn next_temp_seq() -> u64 {
+    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A unique temporary path for one downloaded shot clip, named
+/// `<prefix><pid>-<seq>-<name>` (the prefix is the unit's, `mlm2pro-shot-` or
+/// `mlm2xpro-shot-`). Transfer scratch space only: the shot store moves the
+/// file into `shots/` and deletes it on every failure path.
+pub fn temp_clip_path(prefix: &str, file_name: &str) -> PathBuf {
+    let safe = safe_file_name(file_name);
+    std::env::temp_dir().join(format!(
+        "{prefix}{pid}-{seq}-{safe}",
+        pid = std::process::id(),
+        seq = next_temp_seq()
+    ))
+}
+
 /// Sanitise a device-supplied file name into a safe local file name for the
 /// temporary download.
 ///

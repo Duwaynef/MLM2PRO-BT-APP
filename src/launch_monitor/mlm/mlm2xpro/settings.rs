@@ -1,50 +1,20 @@
 //! MLM2XPRO settings, stored as `Monitors.Mlm2xPro` in `Settings.json`.
 
 use super::mode::ConnectionMode;
+use crate::launch_monitor::mlm::fw6::settings::{tracking_mode_or_default, Fw6Settings};
 use crate::launch_monitor::mlm::profile::{
     link_cache_coded_values_mut, scramble_values, unscramble_values,
 };
-use crate::launch_monitor::mlm2pro::settings::{
-    close_delay_or_default, DEFAULT_BALL_VIDEO_CLOSE_DELAY, MAX_BALL_VIDEO_CLOSE_DELAY,
-};
-use crate::settings::deserialize_null_default;
-use crate::ui::window_place::SavedPlace;
+use crate::settings::{deserialize_null_default, known_or_default};
 use anyhow::Result;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use crate::launch_monitor::mlm::profile::LinkProfile;
 
 pub use crate::launch_monitor::mlm::v3::ball::BallType;
 
-/// A name only a newer version knows gets the default instead of resetting the
-/// whole settings file.
-fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + serde::de::DeserializeOwned,
-{
-    let raw = Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(raw).unwrap_or_default())
-}
-
-/// Lenient load for `TrackingMode`: 1 or `"Outdoor"` loads as Outdoor (1);
-/// everything else (0, DrySwing/Putting codes, null, unknown strings, bad
-/// types) falls back to Indoor (0).
-fn tracking_mode_or_default<'de, D>(deserializer: D) -> Result<i32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Value::deserialize(deserializer)?;
-    Ok(match raw {
-        Value::Number(n) if n.as_i64() == Some(1) => 1,
-        Value::String(s) if s.trim().eq_ignore_ascii_case("outdoor") => 1,
-        _ => 0,
-    })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Mlm2xProSettings {
     /// Which transport to use. Bluetooth is the default and the only tested
@@ -59,26 +29,9 @@ pub struct Mlm2xProSettings {
     /// 1 = Outdoor. Default Indoor (0).
     #[serde(deserialize_with = "tracking_mode_or_default")]
     pub tracking_mode: i32,
-    /// Air pressure in hPa and temperature in °C.
-    pub barometer: f64,
-    pub temperature: f64,
-    /// Tell the unit which club the simulator has selected.
-    pub send_club_selection: bool,
-    /// Seconds until the unit sleeps and switches off. Zero for either leaves
-    /// the unit's own times.
-    pub sleep_seconds: u32,
-    pub turn_off_seconds: u32,
-    /// Experimental: a live video of the impact camera opens while the unit
-    /// waits for a ball (FW 6 over Wi-Fi or USB). Off by default.
-    pub show_ball_position_video: bool,
-    /// Where the user left that window.
-    pub ball_video_window: SavedPlace,
-    /// How long it stays open after the ball is ready, in seconds.
-    #[serde(deserialize_with = "close_delay_or_default")]
-    pub ball_video_close_delay: f64,
-    /// Never close it because the ball is ready (a shot, disarm or
-    /// disconnect still closes it).
-    pub ball_video_stay_open: bool,
+    /// FW 6 / ball-video values, this unit's own copy (same keys as the MLM2PRO's).
+    #[serde(flatten)]
+    pub fw6: Fw6Settings,
     // The Wi-Fi network the unit joins is the MLM2PRO's saved one, shared
     // through `mlm::wifi_credentials`; there are no XPRO copies.
     /// Per-serial link data for the LAN modes, maintained by the driver.
@@ -90,38 +43,7 @@ pub struct Mlm2xProSettings {
     pub link_cache: BTreeMap<String, LinkProfile>,
 }
 
-impl Default for Mlm2xProSettings {
-    fn default() -> Self {
-        Self {
-            connection_mode: ConnectionMode::default(),
-            device_name_filter: String::new(),
-            ball_type: BallType::default(),
-            tracking_mode: 0,
-            barometer: crate::launch_monitor::mlm::ids::DEFAULT_BAROMETER_HPA,
-            temperature: crate::launch_monitor::mlm::ids::DEFAULT_TEMPERATURE_C,
-            send_club_selection: true,
-            sleep_seconds: 0,
-            turn_off_seconds: 0,
-            show_ball_position_video: false,
-            ball_video_window: SavedPlace::default(),
-            ball_video_close_delay: DEFAULT_BALL_VIDEO_CLOSE_DELAY,
-            ball_video_stay_open: false,
-            link_cache: BTreeMap::new(),
-        }
-    }
-}
-
 impl Mlm2xProSettings {
-    /// The close delay within its range, whatever the file says.
-    pub fn ball_video_close_delay(&self) -> f64 {
-        if self.ball_video_close_delay.is_finite() {
-            self.ball_video_close_delay
-                .clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
-        } else {
-            DEFAULT_BALL_VIDEO_CLOSE_DELAY
-        }
-    }
-
     /// Take over what the user can edit on the Settings page. The link cache
     /// belongs to the driver: it saves fresh link data during a session, and
     /// the draft is a copy from when the page was opened.
@@ -130,14 +52,7 @@ impl Mlm2xProSettings {
         self.device_name_filter = draft.device_name_filter.clone();
         self.ball_type = draft.ball_type;
         self.tracking_mode = draft.tracking_mode;
-        self.barometer = draft.barometer;
-        self.temperature = draft.temperature;
-        self.send_club_selection = draft.send_club_selection;
-        self.sleep_seconds = draft.sleep_seconds;
-        self.turn_off_seconds = draft.turn_off_seconds;
-        self.show_ball_position_video = draft.show_ball_position_video;
-        self.ball_video_close_delay = draft.ball_video_close_delay;
-        self.ball_video_stay_open = draft.ball_video_stay_open;
+        self.fw6.merge_draft(&draft.fw6);
     }
 
     /// Defaults, except for the cached link data.
@@ -167,6 +82,7 @@ impl Mlm2xProSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch_monitor::mlm::fw6::settings::DEFAULT_BALL_VIDEO_CLOSE_DELAY;
 
     #[test]
     fn keys_are_pascal_case_and_bad_names_reset_only_themselves() {
@@ -193,7 +109,7 @@ mod tests {
         });
         let settings: Mlm2xProSettings = serde_json::from_value(json).unwrap();
         assert_eq!(settings.ball_type, BallType::CallawayChromeTour);
-        assert_eq!(settings.temperature, 5.0);
+        assert_eq!(settings.fw6.temperature, 5.0);
         assert_eq!(settings.connection_mode, ConnectionMode::Bluetooth);
     }
 
@@ -277,17 +193,17 @@ mod tests {
     #[test]
     fn ball_video_keys_round_trip_merge_and_restore() {
         let mut live = Mlm2xProSettings::default();
-        assert!(!live.show_ball_position_video);
+        assert!(!live.fw6.show_ball_position_video);
         assert_eq!(
-            live.ball_video_close_delay(),
+            live.fw6.ball_video_close_delay(),
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
         );
-        assert!(!live.ball_video_stay_open);
+        assert!(!live.fw6.ball_video_stay_open);
 
         let mut draft = live.clone();
-        draft.show_ball_position_video = true;
-        draft.ball_video_close_delay = 4.0;
-        draft.ball_video_stay_open = true;
+        draft.fw6.show_ball_position_video = true;
+        draft.fw6.ball_video_close_delay = 4.0;
+        draft.fw6.ball_video_stay_open = true;
 
         let json = serde_json::to_value(&draft).unwrap();
         for key in [
@@ -304,19 +220,81 @@ mod tests {
         // Out-of-range close delay falls back to default on load.
         let bad: Mlm2xProSettings =
             serde_json::from_value(serde_json::json!({ "BallVideoCloseDelay": 99.0 })).unwrap();
-        assert_eq!(bad.ball_video_close_delay(), DEFAULT_BALL_VIDEO_CLOSE_DELAY);
-
-        live.merge_draft(&draft);
-        assert!(live.show_ball_position_video);
-        assert_eq!(live.ball_video_close_delay, 4.0);
-        assert!(live.ball_video_stay_open);
-
-        let restored = live.restored_defaults();
-        assert!(!restored.show_ball_position_video);
         assert_eq!(
-            restored.ball_video_close_delay,
+            bad.fw6.ball_video_close_delay(),
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
         );
-        assert!(!restored.ball_video_stay_open);
+
+        live.merge_draft(&draft);
+        assert!(live.fw6.show_ball_position_video);
+        assert_eq!(live.fw6.ball_video_close_delay, 4.0);
+        assert!(live.fw6.ball_video_stay_open);
+
+        let restored = live.restored_defaults();
+        assert!(!restored.fw6.show_ball_position_video);
+        assert_eq!(
+            restored.fw6.ball_video_close_delay,
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        );
+        assert!(!restored.fw6.ball_video_stay_open);
+    }
+
+    /// The exact keys this unit writes into `Settings.json` (its own section).
+    #[test]
+    fn snapshot_of_the_keys_on_disk() {
+        let json = serde_json::to_value(Mlm2xProSettings::default()).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "Barometer",
+            "BallType",
+            "BallVideoCloseDelay",
+            "BallVideoStayOpen",
+            "BallVideoWindow",
+            "ConnectionMode",
+            "DeviceNameFilter",
+            "KmsCache",
+            "SendClubSelection",
+            "ShowBallPositionVideo",
+            "SleepSeconds",
+            "Temperature",
+            "TrackingMode",
+            "TurnOffSeconds",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(json["Barometer"], 1013.25);
+        assert_eq!(json["Temperature"], 21.0);
+        assert_eq!(json["SendClubSelection"], true);
+        assert_eq!(json["ShowBallPositionVideo"], false);
+        assert_eq!(json["BallVideoCloseDelay"], 1.5);
+        assert_eq!(json["BallVideoStayOpen"], false);
+        assert_eq!(json["SleepSeconds"], 0);
+        assert_eq!(json["TurnOffSeconds"], 0);
+        assert_eq!(json["TrackingMode"], 0);
+    }
+
+    /// An old file with only some keys: the rest get their defaults, an
+    /// unknown key is dropped, a bad close delay is the default.
+    #[test]
+    fn an_old_file_fills_the_missing_keys_with_defaults() {
+        let defaults = serde_json::to_value(Mlm2xProSettings::default()).unwrap();
+        let old = serde_json::json!({
+            "DeviceNameFilter": "x", "Barometer": 990.0, "SleepSeconds": 60,
+            "BallVideoCloseDelay": 99.0, "Later": 1
+        });
+        let loaded: Mlm2xProSettings = serde_json::from_value(old).unwrap();
+        let mut expected = defaults.clone();
+        expected["DeviceNameFilter"] = "x".into();
+        expected["Barometer"] = 990.0.into();
+        expected["SleepSeconds"] = 60.into();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);
+        let empty: Mlm2xProSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(serde_json::to_value(&empty).unwrap(), defaults);
     }
 }

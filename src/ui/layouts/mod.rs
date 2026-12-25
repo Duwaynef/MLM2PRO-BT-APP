@@ -470,6 +470,13 @@ pub(super) fn embedded_page(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSta
             app.monitor_panel.draw_embedded(ui, &cx, page);
         }
         None => {
+            if !crate::ui::putting_master_on(&app.ctx) {
+                // Enable Webcam Putting is off: no camera, no window.
+                ui.add_space(12.0);
+                ui.label(crate::ui::PUTTING_OFF_HINT);
+                app.putting_page_seen = false;
+                return;
+            }
             // Entering the page starts the camera, as opening the window does.
             if !app.putting_page_seen {
                 app.putting_page_seen = true;

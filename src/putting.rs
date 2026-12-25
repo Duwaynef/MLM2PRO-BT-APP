@@ -134,20 +134,19 @@ impl PuttingManager {
         }
     }
 
-    /// Follow a change of "Enable Putting" or "Use Built-in Putting". Other
-    /// changes leave putting as it is, even if the user turned it on or off on
-    /// the Home page.
+    /// Follow a change of "Enable Webcam Putting" (the master switch) or
+    /// "Use Built-in Putting" (the engine). Other changes leave putting as it
+    /// is, even if the user turned it on or off on the Home page. With the
+    /// master off nothing runs, whatever the engine says.
     pub async fn apply_settings(&self) {
         let mut applied = self.applied.lock().await;
         let next = PuttingChoice::current(&self.ctx);
         let last = std::mem::replace(&mut *applied, next);
         let was_on = self.wanted.load(Ordering::SeqCst);
-        // Built-in putting has no Connect/Disconnect button on Home, so it is
-        // enabled whenever UseNativePutting is on. Switching away from built-in
-        // putting falls back to the explicit `putting_enabled` setting.
-        let on = if next.native {
-            true
-        } else if next.enabled != last.enabled || last.native {
+        let on = if next.enabled != last.enabled {
+            next.enabled
+        } else if next.native != last.native {
+            // An engine switch starts the new engine only with the master on.
             next.enabled
         } else {
             was_on
@@ -155,16 +154,25 @@ impl PuttingManager {
         if was_on && (!on || next.native != last.native) {
             self.disable().await;
         }
-        if on && (next != last || (next.native && !was_on)) {
+        if on && next != last {
             self.enable().await;
         }
     }
 
     pub async fn enable(&self) {
-        self.wanted.store(true, Ordering::SeqCst);
-        self.ctx.set_putting_wanted(true);
         let settings = self.ctx.get_settings();
+        // The master switch first: with Enable Webcam Putting off nothing
+        // putting-related runs, whoever asks.
+        if !settings.putting.putting_enabled {
+            return;
+        }
+        let already_on = self.wanted.swap(true, Ordering::SeqCst);
+        self.ctx.set_putting_wanted(true);
         if settings.putting.use_native_putting {
+            if already_on && self.putting_enabled.load(Ordering::SeqCst) {
+                // Already on: nothing to start, nothing to log again.
+                return;
+            }
             // The native Rust tracker replaces ball_tracking.exe entirely, even
             // when an older ball_tracking.exe binary still exists on disk.
             self.ctx
@@ -306,10 +314,17 @@ impl PuttingManager {
         self.ctx.update_settings(|s| {
             s.putting.only_launch_when_putting = !s.putting.only_launch_when_putting;
         });
-        if self
+        let now_on = self
             .ctx
-            .read_ui(|ui| ui.settings.putting.use_native_putting)
-        {
+            .read_ui(|ui| ui.settings.putting.only_launch_when_putting);
+        self.ctx.logger.info(format!(
+            "Putting: Auto Close is now {}",
+            if now_on { "on" } else { "off" }
+        ));
+        // With the master off only the setting flips; nothing is started.
+        if self.ctx.read_ui(|ui| {
+            ui.settings.putting.use_native_putting || !ui.settings.putting.putting_enabled
+        }) {
             return;
         }
         self.stop_putting(true).await;
@@ -946,20 +961,22 @@ mod tests {
         assert_eq!(save(false, false).await, (false, false), "off");
         assert_eq!(
             save(false, true).await,
-            (true, false),
-            "built-in auto-enables"
+            (false, false),
+            "built-in alone does not turn it on: the master stays off"
         );
-
-        // Turned on on the Home page: only a change of these settings matters.
-        mgr.enable().await;
-        assert_eq!(save(false, true).await, (true, false));
         assert_eq!(
             save(false, false).await,
             (false, false),
-            "leaving built-in follows setting"
+            "an engine switch with the master off stays off"
         );
-        // And turned off there.
+        // The master switched while built-in is chosen: putting follows it.
+        assert_eq!(save(false, true).await, (false, false));
+        assert_eq!(save(true, true).await, (true, false), "master on");
+        assert_eq!(save(false, true).await, (false, false), "master off");
+        assert_eq!(save(true, true).await, (true, false), "master on again");
+        // Leaving built-in with the master on starts the external tracker.
         assert_eq!(save(true, false).await, (true, true));
+        // Turned off on the Home page: only a change of these settings matters.
         mgr.disable().await;
         assert_eq!(save(true, false).await, (false, false));
         mgr.shutdown().await;
@@ -972,12 +989,20 @@ mod tests {
         let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| s.putting.putting_enabled = true);
         let mgr = PuttingManager::new(ctx.clone());
         let on = || ctx.read_ui(|ui| (ui.putting_wanted, ui.putting_enabled));
 
         // Toggling it must not turn putting on.
         mgr.toggle_auto_close().await;
         assert!(!ctx.get_settings().putting.only_launch_when_putting);
+        assert!(
+            ctx.logger
+                .snapshot_arc()
+                .to_string()
+                .contains("Putting: Auto Close is now off"),
+            "the toggle is logged"
+        );
         assert_eq!(on(), (false, false));
 
         mgr.enable().await;
@@ -1008,7 +1033,10 @@ mod tests {
             assert!(!before.0 && !before.1.contains("READY"));
         }
 
-        ctx.update_settings(|s| s.putting.use_native_putting = true);
+        ctx.update_settings(|s| {
+            s.putting.use_native_putting = true;
+            s.putting.putting_enabled = true;
+        });
         mgr.enable().await;
         mgr.disable().await;
         mgr.start_putting().await;
@@ -1017,6 +1045,49 @@ mod tests {
             (false, "TURNED OFF".to_string()),
             "turned off again"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The master switch: with Enable Webcam Putting off, nothing asks putting
+    /// to run — not a Connect, not the putter, not Auto Close — for either
+    /// engine. Only the Auto Close setting itself flips.
+    #[tokio::test]
+    async fn with_the_master_off_nothing_putting_runs() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("putting-master");
+        let dir = temp_guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mgr = PuttingManager::new(ctx.clone());
+        let state = || {
+            ctx.read_ui(|ui| {
+                (
+                    ui.putting_wanted,
+                    ui.putting_enabled,
+                    ui.putting_bar.phrase().to_string(),
+                )
+            })
+        };
+        for native in [true, false] {
+            ctx.update_settings(|s| {
+                s.putting.putting_enabled = false;
+                s.putting.use_native_putting = native;
+            });
+            let before = state();
+            mgr.enable().await;
+            assert_eq!(state(), before, "Connect / startup, native={native}");
+            ctx.set_gspro_club("PT");
+            mgr.start_putting().await;
+            assert_eq!(state(), before, "the putter, native={native}");
+            let auto = ctx.get_settings().putting.only_launch_when_putting;
+            mgr.toggle_auto_close().await;
+            assert_eq!(state(), before, "Auto Close, native={native}");
+            assert_eq!(
+                ctx.get_settings().putting.only_launch_when_putting,
+                !auto,
+                "the setting itself flips"
+            );
+            assert!(mgr.bound_port().await.is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

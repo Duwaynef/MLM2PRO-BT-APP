@@ -1205,6 +1205,16 @@ impl SharedContext {
             self.logger
                 .info(format!("{what} requested from {}:{}", at.file(), at.line()));
         }
+        // An ARM is logged the same way, with who asked (user, simulator or
+        // the alignment preview), so a live run shows where it came from.
+        if let BackendCommand::Monitor(MonitorCommand::Arm(intent)) = &cmd {
+            let at = std::panic::Location::caller();
+            self.logger.info(format!(
+                "Arm requested from {}:{} ({intent:?})",
+                at.file(),
+                at.line()
+            ));
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 

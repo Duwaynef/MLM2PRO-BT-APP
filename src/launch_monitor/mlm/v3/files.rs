@@ -16,13 +16,13 @@
 //! type, size, duration and checksum result — never chunk by chunk.
 
 use super::identity::V3Identity;
+use super::protocol::field;
 use super::trace::{TraceLog, TAG_FILE};
 use crate::launch_monitor::mlm::file_transfer::{self, TransferPorts};
 use crate::state::SharedContext;
 use crate::video::{ShotClipAnnouncement, ShotClipDownload, ShotClipSource};
 use crate::BackendCommand;
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// File types of `FileReady`.
@@ -89,15 +89,6 @@ fn file_type_from_name(path: &str) -> i32 {
     } else {
         0
     }
-}
-
-/// `data[key]`, or its camelCase spelling (`FileType` -> `fileType`).
-fn field<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
-    data.get(key).or_else(|| {
-        let mut chars = key.chars();
-        let first = chars.next()?.to_ascii_lowercase();
-        data.get(format!("{first}{}", chars.as_str()))
-    })
 }
 
 fn number_of(data: &Value, key: &str) -> Option<u32> {
@@ -322,8 +313,6 @@ fn is_unit_shot_name(token: &str) -> bool {
         && parts[3..].iter().all(|p| !p.is_empty())
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// One announced download, as the queue worker takes it.
 struct DownloadJob {
     ctx: SharedContext,
@@ -479,19 +468,6 @@ fn queue() -> &'static std::sync::Arc<PriorityQueue> {
     })
 }
 
-/// A unique temporary path for one download, named after `identity`'s unit
-/// (`mlm2pro-shot-...` or `mlm2xpro-shot-...`). The shot store moves it into
-/// `shots/` and deletes it on every failure path.
-fn temp_clip_path(identity: V3Identity, file_name: &str) -> std::path::PathBuf {
-    let safe = file_transfer::safe_file_name(file_name);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "{prefix}{pid}-{seq}-{safe}",
-        prefix = identity.clip_prefix(),
-        pid = std::process::id()
-    ))
-}
-
 /// Handle one `FileReady`: trace it, and when it is a video and the user
 /// allows automatic downloads, fetch it on a bounded background task and hand
 /// it to the backend as [`BackendCommand::ShotClipReady`].
@@ -643,7 +619,7 @@ async fn run_download(job: DownloadJob) {
     let is_rif = file.file_type == FILE_TYPE_RIF;
     let step = trace.step(&format!("file {number} download"));
     let started = Instant::now();
-    let dest = temp_clip_path(identity, &file.device_path);
+    let dest = file_transfer::temp_clip_path(identity.clip_prefix(), &file.device_path);
     let announcement = ShotClipAnnouncement {
         file_name: file.device_path.clone(),
         fps: file.fps,
@@ -813,8 +789,14 @@ mod tests {
 
     #[test]
     fn temp_paths_are_unique_and_safe() {
-        let a = temp_clip_path(V3Identity::Mlm2xPro, "/userdata/../evil name.mp4");
-        let b = temp_clip_path(V3Identity::Mlm2xPro, "/userdata/../evil name.mp4");
+        let a = file_transfer::temp_clip_path(
+            V3Identity::Mlm2xPro.clip_prefix(),
+            "/userdata/../evil name.mp4",
+        );
+        let b = file_transfer::temp_clip_path(
+            V3Identity::Mlm2xPro.clip_prefix(),
+            "/userdata/../evil name.mp4",
+        );
         assert_ne!(a, b);
         let safe = file_transfer::safe_file_name("/x/../y");
         assert!(!safe.is_empty());
@@ -824,8 +806,8 @@ mod tests {
 
     #[test]
     fn clip_names_follow_the_unit() {
-        let name = |identity| {
-            temp_clip_path(identity, "/userdata/shot.mp4")
+        let name = |identity: V3Identity| {
+            file_transfer::temp_clip_path(identity.clip_prefix(), "/userdata/shot.mp4")
                 .file_name()
                 .unwrap()
                 .to_string_lossy()

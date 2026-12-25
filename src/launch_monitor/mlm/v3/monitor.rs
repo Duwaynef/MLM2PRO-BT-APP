@@ -185,6 +185,21 @@ fn remember_address(inner: &mut Inner, ip: &str, transport: ConnectionMode) {
     inner.remembered_transport = Some(transport);
 }
 
+/// Returned by `provision_and_connect` when no Wi-Fi network is saved yet,
+/// after the user-visible Wi-Fi setup banner and snackbar have been raised.
+#[derive(Debug)]
+struct WifiNotConfigured;
+
+impl std::fmt::Display for WifiNotConfigured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no Wi-Fi network is configured: enter the network name and password in Settings first",
+        )
+    }
+}
+
+impl std::error::Error for WifiNotConfigured {}
+
 /// The remembered address a Wi-Fi attempt may reuse — only one that came
 /// over Wi-Fi itself. The address the USB link serves is the cable's peer
 /// (192.168.36.1), never the unit on the home network: the 2026-12-22 log
@@ -575,6 +590,9 @@ impl Shared {
                         info.api_version.as_deref().unwrap_or("?"),
                         serial.as_deref().unwrap_or(""),
                     ),
+                    // The "MLM2XPRO: " / "MLM2PRO: " prefixes in this file are
+                    // fixed brand tags shared by both units' V3 code; they are
+                    // not the connected unit's identity.
                     None => self.log_line(LogLevel::Info, &format!("MLM2XPRO: {info:?}")),
                 }
                 let firmware = info.firmware.clone().unwrap_or_default();
@@ -658,7 +676,9 @@ impl Shared {
                 self.attach_late_club(&club);
             }
             Output::Notice(text) => self.ctx.show_snackbar(self.identity.brand(&text), 5),
+            Output::Warn(text) => self.log_line(LogLevel::Warning, &format!("MLM2XPRO: {text}")),
             Output::Log(text) => self.log_line(LogLevel::Debug, &format!("MLM2XPRO: {text}")),
+            Output::Info(text) => self.log_line(LogLevel::Info, &format!("MLM2XPRO: {text}")),
             // Both end the connection, which is the task's job.
             Output::Unusable(_) | Output::Lost(_) => {}
             // The authentication verdict. The Bluetooth link runs the same
@@ -695,7 +715,28 @@ impl Shared {
                 self.ctx.clear_camera_stream(camera);
                 self.ctx.note_camera_stopped(camera, Instant::now());
             }
+            Output::CameraFailed(camera, text)
+                if camera == super::session::CAMERA_ARMED && !self.lock().status.armed =>
+            {
+                // Shot Vision refused while disarmed: no auto-arm, no retry;
+                // the unit stays disarmed and the tile says so.
+                let code = camera_failure_code(&text);
+                self.log_line(
+                    LogLevel::Info,
+                    &format!("Shot Vision was refused while the unit is disarmed (code {code})"),
+                );
+                self.ctx.set_camera_stream_error(
+                    camera,
+                    "Shot Vision is not available while disarmed on this firmware",
+                );
+            }
             Output::CameraFailed(camera, text) => {
+                if self.is_ball_view_camera(camera) {
+                    self.log_line(
+                        LogLevel::Info,
+                        &format!("MLM2PRO: ball position video: the unit refused the camera start: {text}"),
+                    );
+                }
                 if self.retry_camera_start(camera, &text) {
                     return;
                 }
@@ -863,6 +904,7 @@ impl Shared {
                 self.ctx.set_native_wifi_ip(ip);
             }
             self.ctx.set_v3_lan_connected(true);
+            self.publish_popup_block();
         }
         let armed = session.is_armed();
         if self.ctx.read_ui(|ui| ui.mlm2pro().native_armed) != armed {
@@ -995,6 +1037,12 @@ impl Shared {
                 info.camera_id, info.width, info.height, info.fps
             ),
         );
+        if self.is_ball_view_camera(info.camera_id) {
+            self.log_line(
+                LogLevel::Info,
+                "MLM2PRO: ball position video: the unit accepted the camera start",
+            );
+        }
         let ip = self.lan_ip();
         let url = alignment::rewrite_stream_url(&info.url, ip.as_deref());
         let camera = info.camera_id;
@@ -1026,22 +1074,32 @@ impl Shared {
             let _ = commands.send(LinkCommand::BallViewCamera { start: true });
             return;
         }
-        if start {
-            let armed = self.lock().status.armed;
-            if camera_id == super::session::CAMERA_ARMED && !armed {
-                self.ctx.clear_user_disarmed();
-                self.set_armed(true);
-            } else if camera_id == super::session::CAMERA_DISARMED && armed {
-                self.set_armed(false);
-            }
-        }
+        // A window's camera request never arms or disarms the unit on V3:
+        // Shot Vision streams in either state, and Impact Vision waits (held
+        // in the session) until the unit is disarmed. The ball position
+        // video is the one path that streams the impact camera while armed.
         let _ = commands.send(LinkCommand::Camera { start, camera_id });
+    }
+
+    /// Whether `camera` is the impact camera the ball position video asked for.
+    fn is_ball_view_camera(&self, camera: u8) -> bool {
+        camera == super::session::CAMERA_DISARMED
+            && self
+                .ball_view_camera
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Start or stop the impact camera for the ball position video. Unlike
     /// the Alignment window's start it leaves the unit armed.
     pub fn ball_view_camera(&self, start: bool) {
         use super::session::CAMERA_DISARMED;
+        self.log_line(
+            LogLevel::Info,
+            &format!(
+                "MLM2PRO: ball position video: camera {} requested (CameraId={CAMERA_DISARMED})",
+                if start { "start" } else { "stop" }
+            ),
+        );
         self.ball_view_camera
             .store(start, std::sync::atomic::Ordering::SeqCst);
         self.want_camera(CAMERA_DISARMED, start);
@@ -1073,8 +1131,30 @@ impl Shared {
     /// Ask the unit to arm or disarm. Without a connection it takes effect
     /// with the next one. The user's request count is not touched here.
     pub fn set_armed(&self, armed: bool) {
-        self.lock().armed = armed;
+        // One intent per change of what is wanted; a repeat of the same wish
+        // (a camera request, a second click) starts nothing.
+        let changed = std::mem::replace(&mut self.lock().armed, armed) != armed;
+        if changed {
+            self.log_line(
+                LogLevel::Info,
+                &format!(
+                    "Arm intent: the unit should be {}",
+                    if armed { "armed" } else { "disarmed" }
+                ),
+            );
+        }
+        self.publish_popup_block();
         self.update_unit();
+    }
+
+    /// Tells the UI whether the ball position video popup must stay shut: the
+    /// desired state is disarmed. The popup then stays out of the way.
+    fn publish_popup_block(&self) {
+        let blocked = {
+            let inner = self.lock();
+            !inner.armed
+        };
+        self.ctx.set_v3_popup_blocked(blocked);
     }
 
     fn forward_shot(
@@ -1581,7 +1661,12 @@ impl V3Monitor {
                 &format!("MLM2XPRO: not connected - {e:#}"),
             );
             trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
-            self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+            let text = if e.downcast_ref::<WifiNotConfigured>().is_some() {
+                super::super::wifi_prompt::WIFI_SETUP_NEEDED_STATUS
+            } else {
+                "DISCONNECTED"
+            };
+            self.set_text(MonitorLinkState::Disconnected, text);
         }
         let _ = close_link(&peripheral).await;
     }
@@ -1595,9 +1680,9 @@ impl V3Monitor {
     ) -> Result<()> {
         let saved_wifi = super::super::wifi_credentials::load(&self.shared.ctx.get_settings());
         if !saved_wifi.is_set() {
-            anyhow::bail!(
-                "no Wi-Fi network is configured: enter the network name and password in Settings first"
-            );
+            let unit = self.shared.identity.brand("MLM2XPRO");
+            super::super::wifi_prompt::notify_wifi_setup_needed(&self.shared.ctx, &unit, false);
+            return Err(WifiNotConfigured.into());
         }
         open_link(
             &found.peripheral,
@@ -2062,6 +2147,15 @@ impl V3Monitor {
     }
 }
 
+/// The unit's code in a `CameraFailed` text ("... (code N) ..."), `?` when
+/// the text carries none.
+fn camera_failure_code(text: &str) -> String {
+    text.split("(code ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .map_or_else(|| "?".to_string(), str::to_string)
+}
+
 /// Whether the unit offers the V3 marker characteristic. The tester's real
 /// MLM2XPRO (2026-12-20) never did; [`filter::REQUIRED`] deliberately leaves
 /// it out, so its absence is one INFO line and not a failure.
@@ -2226,21 +2320,7 @@ impl LaunchMonitor for V3Monitor {
     }
 
     fn arm(&self, intent: ArmIntent) -> MonitorFuture {
-        if intent == ArmIntent::User {
-            {
-                let mut inner = self.shared.lock();
-                inner.arm_requests = inner.arm_requests.wrapping_add(1);
-            }
-            self.shared.ctx.clear_user_disarmed();
-            // As in `Mlm2ProMonitor::arm` and on the FW 4.x session: the
-            // user's ARM ends the alignment hold, and the banner stops
-            // saying ALIGN.
-            if self.shared.ctx.take_awaiting_alignment() {
-                self.shared.ctx.set_lm_status(LM_STATUS_CONNECTED);
-            }
-        }
-        self.shared.set_armed(true);
-        self.deferred_update()
+        self.arm_now(intent)
     }
 
     fn disarm(&self) -> MonitorFuture {
@@ -2359,6 +2439,34 @@ static CAMERAS: [CameraSpec; 2] = [
 ];
 
 impl V3Monitor {
+    /// The arm itself: one intent, as the user or the simulator asked.
+    pub fn arm_now(&self, intent: ArmIntent) -> MonitorFuture {
+        // The Alignment window never arms the unit on V3: its level feed and
+        // both cameras run disarmed.
+        if intent == ArmIntent::AlignmentPreview {
+            self.shared.log_line(
+                LogLevel::Info,
+                "Alignment preview arm ignored: the window never arms the unit",
+            );
+            return crate::launch_monitor::done();
+        }
+        if intent == ArmIntent::User {
+            {
+                let mut inner = self.shared.lock();
+                inner.arm_requests = inner.arm_requests.wrapping_add(1);
+            }
+            self.shared.ctx.clear_user_disarmed();
+            // As in `Mlm2ProMonitor::arm` and on the FW 4.x session: the
+            // user's ARM ends the alignment hold, and the banner stops
+            // saying ALIGN.
+            if self.shared.ctx.take_awaiting_alignment() {
+                self.shared.ctx.set_lm_status(LM_STATUS_CONNECTED);
+            }
+        }
+        self.shared.set_armed(true);
+        self.deferred_update()
+    }
+
     /// The ball position video's camera (Wi-Fi or USB only): the impact
     /// stream starts or stops without disarming the unit.
     pub fn ball_view_camera(&self, start: bool) {
@@ -2970,7 +3078,7 @@ mod tests {
         drop(monitor.arm(ArmIntent::Simulator));
         shared.ctx.update_settings(|s| {
             s.monitors.mlm2xpro.ball_type = BallType::CallawayChromeTour;
-            s.monitors.mlm2xpro.sleep_seconds = 600;
+            s.monitors.mlm2xpro.fw6.sleep_seconds = 600;
         });
         let desired = shared.desired();
         // The empty club that followed rides as the driver.
@@ -2982,8 +3090,8 @@ mod tests {
         assert_eq!(shared.desired().arm_requests, 1);
 
         shared.ctx.update_settings(|s| {
-            s.monitors.mlm2xpro.turn_off_seconds = 900;
-            s.monitors.mlm2xpro.send_club_selection = false;
+            s.monitors.mlm2xpro.fw6.turn_off_seconds = 900;
+            s.monitors.mlm2xpro.fw6.send_club_selection = false;
         });
         assert_eq!(shared.desired().sleep, Some((600, 900)));
         assert_eq!(shared.desired().club, None);
@@ -3000,8 +3108,8 @@ mod tests {
         let f = Fixture::new();
         let shared = Arc::clone(&f.monitor.shared);
         shared.ctx.update_settings(|s| {
-            s.monitors.mlm2xpro.barometer = 999.0;
-            s.monitors.mlm2xpro.temperature = 33.0;
+            s.monitors.mlm2xpro.fw6.barometer = 999.0;
+            s.monitors.mlm2xpro.fw6.temperature = 33.0;
             s.open_connect.tournament_mode = true;
         });
         shared.ctx.refresh_tournament();
@@ -3181,6 +3289,23 @@ mod tests {
         assert!(engine.active_stream(0).is_none());
         shared.handle(Output::CameraFailed(1, "refused".into()));
         assert!(f.ctx.snapshot().mlm2pro().camera_stream_errors[1].is_some());
+        // Shot Vision refused while the unit is disarmed: no auto-arm, a
+        // one-line note for the tile, and the code in the log.
+        shared.handle(Output::CameraFailed(
+            0,
+            "The camera did not start: Command refused (code 8)".into(),
+        ));
+        assert_eq!(
+            f.ctx.snapshot().mlm2pro().camera_stream_errors[0].as_deref(),
+            Some("Shot Vision is not available while disarmed on this firmware")
+        );
+        assert!(!shared.desired().armed, "the unit stays disarmed");
+        assert!(f
+            .ctx
+            .logger
+            .snapshot_arc()
+            .to_string()
+            .contains("Shot Vision was refused while the unit is disarmed (code 8)"),);
 
         // The link's end clears the camera gate and the hold.
         shared.link_closed();
@@ -3321,6 +3446,22 @@ mod tests {
             "the banner stops saying ALIGN"
         );
         assert!(f.monitor.shared.desired().armed, "the arm goes to the unit");
+    }
+
+    /// FW 6: the Alignment window's own preview arm is ignored (it never arms
+    /// the unit), and a user ARM goes out once without closing any window or
+    /// touching the camera streams.
+    #[tokio::test]
+    async fn v3_alignment_preview_never_arms_and_user_arm_leaves_cameras_alone() {
+        let f = Fixture::new();
+        lan_session_held(&f);
+        f.monitor.arm(ArmIntent::AlignmentPreview).await;
+        assert!(!f.monitor.shared.desired().armed, "the preview never arms");
+        f.ctx
+            .update_ui(|ui| ui.mlm2pro_mut().camera_streams[0] = None);
+        f.monitor.arm(ArmIntent::User).await;
+        assert!(f.monitor.shared.desired().armed);
+        assert_eq!(f.monitor.shared.desired().arm_requests, 1, "one ARM");
     }
 
     /// Turning the alignment gate off while a session waits — the Settings

@@ -661,8 +661,8 @@ async fn alignment_on_a_v3_mlm2pro_routes_to_the_v3_engine() {
         f.ctx.mark_user_disarmed();
         f.monitor.arm(ArmIntent::AlignmentPreview).await;
         assert!(
-            shared.desired().armed,
-            "{mode:?}: the preview arm reaches the engine"
+            !shared.desired().armed,
+            "{mode:?}: on V3 the preview arm never arms the unit"
         );
         assert!(
             f.ctx.snapshot().awaiting_alignment(),
@@ -783,4 +783,27 @@ async fn the_token_check_leaves_the_connection_status_alone() {
     assert_eq!(state.lm_status, "CONNECTED, READY");
     let toast = state.snackbar.map(|(text, _, _)| text).unwrap_or_default();
     assert!(toast.contains("once first"), "{toast}");
+}
+
+/// FW 4.x safety: a unit that is not on the V3 engine refuses the ball
+/// position video's camera command (the impact camera needs the unit
+/// disarmed there; armed it answers error 9034), and nothing of the V3
+/// popup state is ever set for it.
+#[tokio::test]
+async fn fw4_never_takes_the_ball_view_camera_or_the_v3_popup_state() {
+    use crate::launch_monitor::MonitorExtension;
+    for mode in [ConnectionMode::NativeWifi, ConnectionMode::ThirdPartyBle] {
+        let f = Fixture::new("fw4-ball-view", mode);
+        f.ctx.set_native_armed(true);
+        for start in [true, false] {
+            let ext = MonitorExtension::new(Mlm2ProCommand::BallViewCamera { start });
+            assert!(
+                f.monitor.extension_command(ext).is_err(),
+                "{mode:?}: FW 4.x must refuse the ball view camera"
+            );
+        }
+        let state = f.ctx.snapshot();
+        assert!(!state.mlm2pro().v3_lan_connected, "{mode:?}");
+        assert!(!state.mlm2pro().v3_popup_blocked, "{mode:?}");
+    }
 }

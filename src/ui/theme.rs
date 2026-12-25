@@ -1664,8 +1664,26 @@ impl HoldButtonState {
     /// because nothing would ask for the next frame. The pressed-over state
     /// starts the chain; [`Self::update`]'s repaint request carries it.
     pub fn update(&mut self, resp: &egui::Response, hold_duration: Duration) -> bool {
-        let held = resp.is_pointer_button_down_on()
-            || (resp.hovered() && resp.ctx.input(|i| i.pointer.primary_down()));
+        // egui forgets a press as a click once it lasts longer than
+        // `max_click_duration` (0.8 s): the response then reports neither
+        // "pointer down on" nor "hovered" although the button is still held
+        // on the widget, so a hold of seconds cannot lean on those flags.
+        // Once a hold has started it lasts while the primary button is down
+        // and the pointer is inside the button's rectangle (it may move
+        // there); leaving the rectangle or letting go ends it.
+        let (down, pressed, pos) = resp.ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.latest_pos(),
+            )
+        });
+        let inside = pos.is_some_and(|p| resp.rect.contains(p));
+        let held = if self.start.is_some() {
+            down && inside
+        } else {
+            resp.is_pointer_button_down_on() || (down && inside && (pressed || resp.hovered()))
+        };
         if held {
             let started = *self.start.get_or_insert_with(Instant::now);
             resp.ctx.request_repaint_after(Duration::from_millis(50));

@@ -51,10 +51,8 @@ pub fn interval_to_fps(interval: Interval) -> u32 {
 
 /// The frame period for a frame rate; `0` when the rate is not usable.
 ///
-/// The other half of the interval <-> rate conversion the camera settings
-/// speak in: the graph path only ever converts the camera's periods into
-/// rates, never the other way, so production code does not call it yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The other half of the interval <-> rate conversion; the range expansion
+/// ([`expand_range`]) turns the ladder rates into periods with it.
 #[must_use]
 pub fn fps_to_interval(fps: u32) -> Interval {
     if fps == 0 {
@@ -72,13 +70,25 @@ pub fn fps_to_interval(fps: u32) -> Interval {
 /// [`super::super::capture::choose_mode`]. Among what is left the quick modes
 /// (at least [`FAST_FPS`] frames per second) come first and the highest rate
 /// within them wins; at an equal rate the uncompressed formats come before
-/// MJPG, colour before greyscale.
+/// MJPG, colour before greyscale; at an equal rate and format the larger
+/// picture.
+// The graph path uses `ranked` (it tries the next best mode on a refusal); `pick`
+// is its first entry, kept for the tests and as the one-line answer.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
+    ranked(modes, request).first().copied()
+}
+
+/// Every usable mode of `modes` as an index, best first: [`pick`]'s order
+/// (its winner is the first entry). The graph tries them in this order when
+/// the camera refuses the best one.
+#[must_use]
+pub fn ranked(modes: &[Mode], request: Request) -> Vec<usize> {
     let usable = |m: &Mode| m.width > 0 && m.height > 0 && m.frame_interval > 0;
     let mut candidates: Vec<usize> = (0..modes.len()).filter(|i| usable(&modes[*i])).collect();
     if candidates.is_empty() {
-        return None;
+        return candidates;
     }
     if request.width > 0 && request.height > 0 {
         let sized: Vec<usize> = candidates
@@ -110,9 +120,15 @@ pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
     let rank = |i: &usize| {
         let mode = modes[*i];
         let fps = interval_to_fps(mode.frame_interval);
-        (fps >= FAST_FPS, fps, subtype_rank(mode.subtype))
+        // The last key: at an equal rate and format the larger picture wins.
+        let area = u64::from(mode.width) * u64::from(mode.height);
+        (fps >= FAST_FPS, fps, subtype_rank(mode.subtype), area)
     };
-    candidates.into_iter().max_by_key(rank)
+    // Best first; at a fully equal rank the later entry in the list wins, as
+    // `max_by_key` always chose it (reversed, then a stable sort).
+    candidates.reverse();
+    candidates.sort_by_key(|i| std::cmp::Reverse(rank(i)));
+    candidates
 }
 
 /// Why a capability the camera reported did not become a usable mode.
@@ -162,6 +178,151 @@ pub struct OfferedCap {
     pub interval: Option<i64>,
     /// Why the entry is not a usable mode; `None` when it was accepted.
     pub skip: Option<CapSkip>,
+}
+
+/// The size and frame-period limits of one `VIDEO_STREAM_CONFIG_CAPS` — the
+/// range a driver offers when its media type carries no concrete size (the
+/// SVBony camera's `VTCamera Video!` pin, whose RGB24 entries read `0x0`).
+/// Plain numbers, so the expansion below is unit-tested on every OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeCaps {
+    pub min_width: i32,
+    pub min_height: i32,
+    pub max_width: i32,
+    pub max_height: i32,
+    /// `OutputGranularityX/Y`: the steps between the minimum and the
+    /// maximum size; `0` or `1` means any.
+    pub granularity_x: i32,
+    pub granularity_y: i32,
+    /// The shortest period the driver supports: its highest frame rate.
+    pub min_interval: Interval,
+    /// The longest period: its lowest frame rate.
+    pub max_interval: Interval,
+}
+
+/// The frame periods a driver's `[min_interval, max_interval]` range offers as
+/// modes, longest period (lowest rate) first: the ladder rates 30, 60, 90 and
+/// 120 that lie inside it, plus the stated maximum rate itself (80000 is
+/// 125 fps) — never above it, never below the minimum. A range that states
+/// nothing usable gives the assumed 30 fps alone.
+#[must_use]
+pub fn range_intervals(min_interval: Interval, max_interval: Interval) -> Vec<Interval> {
+    let mut intervals: Vec<Interval> = Vec::new();
+    if min_interval > 0 && max_interval >= min_interval {
+        for fps in RATE_LADDER {
+            let interval = fps_to_interval(fps);
+            if interval >= min_interval && interval <= max_interval {
+                intervals.push(interval);
+            }
+        }
+        // The stated maximum itself, unless a ladder rate already is it.
+        let top = interval_to_fps(min_interval);
+        if !intervals.iter().any(|i| interval_to_fps(*i) == top) {
+            intervals.push(min_interval);
+        }
+    } else {
+        intervals.push(ASSUMED_INTERVAL);
+    }
+    intervals.sort_unstable_by(|a, b| b.cmp(a));
+    intervals
+}
+
+/// The modes one capability becomes. A capability with a size and a real
+/// frame period (`interval_known`) is that one mode, as the driver offers it.
+/// One with a size but no period — the driver's header says 0 while its caps
+/// state the range, as the SVBony camera does — becomes one mode per rate of
+/// [`range_intervals`]. Without a usable range it stays the one assumed mode.
+#[must_use]
+pub fn modes_for_cap(base: Mode, interval_known: bool, caps: &RangeCaps) -> Vec<Mode> {
+    if interval_known || !(caps.min_interval > 0 && caps.max_interval >= caps.min_interval) {
+        return vec![base];
+    }
+    range_intervals(caps.min_interval, caps.max_interval)
+        .into_iter()
+        .map(|frame_interval| Mode {
+            frame_interval,
+            ..base
+        })
+        .collect()
+}
+
+/// The sizes a range is expanded into, smallest first (the stated maximum is
+/// added when it is not on the ladder).
+const SIZE_LADDER: [(u32, u32); 4] = [(320, 240), (640, 480), (1280, 720), (1920, 1080)];
+
+/// The frame rates a range is expanded into besides its stated maximum.
+const RATE_LADDER: [u32; 4] = [30, 60, 90, 120];
+
+/// Concrete modes for a capability of `subtype` whose media type carries no
+/// size: the ladder sizes inside `[min, max]` output size (honouring the
+/// granularity) plus the stated maximum size, each at the ladder rates that lie
+/// inside the driver's frame-period range plus the stated maximum rate itself —
+/// never above it, never below the minimum. Empty when the range states no
+/// maximum size. Smallest size first, then the lowest rate.
+#[must_use]
+pub fn expand_range(subtype: Subtype, caps: &RangeCaps) -> Vec<Mode> {
+    if caps.max_width <= 0 || caps.max_height <= 0 {
+        return Vec::new();
+    }
+    let (max_w, max_h) = (caps.max_width as u32, caps.max_height as u32);
+    let (min_w, min_h) = (caps.min_width.max(0) as u32, caps.min_height.max(0) as u32);
+    let on_grid = |value: u32, min: u32, step: i32| {
+        step <= 1 || value >= min && (value - min).is_multiple_of(step as u32)
+    };
+    let mut sizes: Vec<(u32, u32)> = SIZE_LADDER
+        .iter()
+        .copied()
+        .filter(|&(w, h)| {
+            w >= min_w
+                && h >= min_h
+                && w <= max_w
+                && h <= max_h
+                && on_grid(w, min_w, caps.granularity_x)
+                && on_grid(h, min_h, caps.granularity_y)
+        })
+        .collect();
+    if !sizes.contains(&(max_w, max_h)) {
+        sizes.push((max_w, max_h));
+    }
+    sizes.sort_by_key(|&(w, h)| u64::from(w) * u64::from(h));
+
+    let intervals = range_intervals(caps.min_interval, caps.max_interval);
+
+    sizes
+        .iter()
+        .flat_map(|&(width, height)| {
+            intervals.iter().map(move |&frame_interval| Mode {
+                width,
+                height,
+                subtype,
+                frame_interval,
+            })
+        })
+        .collect()
+}
+
+/// Puts expanded modes in the order the choice should see them: smallest size
+/// first, so that at an equal rate and format the largest picture — the
+/// later entry — wins. Stable, so the rate order within a size stays.
+pub fn order_expanded<T>(items: &mut [(Mode, T)]) {
+    items.sort_by_key(|(mode, _)| u64::from(mode.width) * u64::from(mode.height));
+}
+
+/// The size in bytes of one frame of `subtype` at `width` x `height`, for the
+/// `biSizeImage` of an expanded mode's header; `0` for compressed formats.
+#[must_use]
+pub fn image_size(subtype: Subtype, width: u32, height: u32) -> u32 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let bytes = match subtype {
+        // Rows are padded up to 4 bytes.
+        Subtype::Rgb24 => ((w * 3 + 3) & !3) * h,
+        Subtype::Rgb32 => w * 4 * h,
+        Subtype::Yuy2 | Subtype::Uyvy | Subtype::Y16 => w * 2 * h,
+        Subtype::Grey => w * h,
+        Subtype::Nv12 | Subtype::I420 | Subtype::Yv12 => w * h * 3 / 2,
+        Subtype::Mjpg => 0,
+    };
+    u32::try_from(bytes).unwrap_or(0)
 }
 
 /// A FourCC as text: its four bytes when they are printable ASCII (the
@@ -575,5 +736,284 @@ mod tests {
             describe_no_mode("Cam", &[]),
             "Cam offers no usable mode (no capability the app can describe)"
         );
+    }
+
+    /// The SVBony camera's offer: two RGB24 ranges with no size in the media
+    /// type, periods from 1 fps (10^7) to 125 fps (80000).
+    const RGB24: Subtype = Subtype::Rgb24;
+
+    fn svbony_ranges() -> Vec<Mode> {
+        let range = |max_width, max_height| RangeCaps {
+            min_width: 0,
+            min_height: 0,
+            max_width,
+            max_height,
+            granularity_x: 0,
+            granularity_y: 0,
+            min_interval: 80_000,
+            max_interval: 10_000_000,
+        };
+        let mut items: Vec<(Mode, ())> = [range(1920, 1080), range(320, 240)]
+            .iter()
+            .flat_map(|caps| expand_range(RGB24, caps))
+            .map(|m| (m, ()))
+            .collect();
+        order_expanded(&mut items);
+        items.into_iter().map(|(m, ())| m).collect()
+    }
+
+    #[test]
+    fn a_size_less_range_expands_and_the_biggest_fastest_mode_wins() {
+        let modes = svbony_ranges();
+        assert!(!modes.is_empty());
+        let index = pick(&modes, Request::default()).expect("a mode is usable");
+        let winner = modes[index];
+        assert_eq!((winner.width, winner.height), (1920, 1080));
+        assert_eq!(interval_to_fps(winner.frame_interval), 125);
+        assert_eq!(winner.subtype, RGB24);
+        assert_eq!(winner.frame_interval, 80_000);
+        // The ranked list starts with that winner.
+        assert_eq!(ranked(&modes, Request::default())[0], index);
+    }
+
+    #[test]
+    fn a_requested_size_and_rate_narrow_the_expanded_modes() {
+        let modes = svbony_ranges();
+        let asked = Request {
+            width: 640,
+            height: 480,
+            fps: 60,
+        };
+        let m = modes[pick(&modes, asked).unwrap()];
+        assert_eq!((m.width, m.height), (640, 480));
+        assert_eq!(interval_to_fps(m.frame_interval), 60);
+        // A size the range does not offer narrows nothing (never empties).
+        let odd = Request {
+            width: 1000,
+            height: 700,
+            fps: 0,
+        };
+        let m = modes[pick(&modes, odd).unwrap()];
+        assert_eq!((m.width, m.height), (1920, 1080));
+    }
+
+    #[test]
+    fn a_camera_with_concrete_sizes_is_unchanged() {
+        let modes = [
+            mode(640, 480, Subtype::Yuy2, 30),
+            mode(1280, 720, Subtype::Yuy2, 60),
+            mode(1280, 720, Subtype::Mjpg, 60),
+        ];
+        let index = pick(&modes, Request::default()).unwrap();
+        assert_eq!(index, 1, "YUY2 beats MJPG at an equal rate, as before");
+        assert_eq!(ranked(&modes, Request::default()), vec![1, 2, 0]);
+        // The ranked list keeps the tie rule of `max_by_key`: the later entry.
+        let tie = [
+            mode(640, 480, Subtype::Yuy2, 30),
+            mode(1280, 720, Subtype::Yuy2, 30),
+        ];
+        assert_eq!(pick(&tie, Request::default()), Some(1));
+    }
+
+    #[test]
+    fn expanded_rates_stay_inside_the_stated_range() {
+        let caps = RangeCaps {
+            min_width: 0,
+            min_height: 0,
+            max_width: 1920,
+            max_height: 1080,
+            granularity_x: 0,
+            granularity_y: 0,
+            // 40 fps down to 20 fps.
+            min_interval: 250_000,
+            max_interval: 500_000,
+        };
+        let modes = expand_range(RGB24, &caps);
+        assert!(!modes.is_empty());
+        for m in &modes {
+            assert!(m.frame_interval >= 250_000 && m.frame_interval <= 500_000);
+            let fps = interval_to_fps(m.frame_interval);
+            assert!((20..=40).contains(&fps), "{fps}");
+        }
+        // The ladder's 30 and the stated maximum 40, never 60.
+        let fps: Vec<u32> = modes
+            .iter()
+            .filter(|m| (m.width, m.height) == (320, 240))
+            .map(|m| interval_to_fps(m.frame_interval))
+            .collect();
+        assert_eq!(fps, vec![30, 40]);
+        // The 125 fps range: ladder rates plus 125, nothing above it.
+        let fast = svbony_ranges();
+        let rates: Vec<u32> = fast
+            .iter()
+            .filter(|m| (m.width, m.height) == (1920, 1080))
+            .map(|m| interval_to_fps(m.frame_interval))
+            .collect();
+        assert_eq!(rates, vec![30, 60, 90, 120, 125]);
+    }
+
+    #[test]
+    fn sizes_honour_the_minimum_the_maximum_and_the_granularity() {
+        let caps = RangeCaps {
+            min_width: 640,
+            min_height: 480,
+            max_width: 1600,
+            max_height: 900,
+            granularity_x: 160,
+            granularity_y: 0,
+            min_interval: 333_333,
+            max_interval: 333_333,
+        };
+        let sizes: Vec<(u32, u32)> = expand_range(Subtype::Yuy2, &caps)
+            .iter()
+            .map(|m| (m.width, m.height))
+            .collect();
+        // 640x480 is the minimum (on the 160 grid); 1280x720 lies on it;
+        // 1600x900 is the stated maximum, off the ladder, added as it is.
+        assert_eq!(sizes, vec![(640, 480), (1280, 720), (1600, 900)]);
+        // No stated maximum size: nothing to expand.
+        let none = RangeCaps {
+            max_width: 0,
+            ..caps
+        };
+        assert!(expand_range(RGB24, &none).is_empty());
+    }
+
+    #[test]
+    fn expanded_frames_have_their_image_size() {
+        assert_eq!(image_size(Subtype::Rgb24, 321, 2), 964 * 2);
+        assert_eq!(image_size(Subtype::Yuy2, 640, 480), 640 * 480 * 2);
+        assert_eq!(image_size(Subtype::Nv12, 640, 480), 640 * 480 * 3 / 2);
+        assert_eq!(image_size(Subtype::Mjpg, 640, 480), 0);
+    }
+
+    /// The tester's exact offer (preview 16 log): two RGB24 capabilities, 1920x1080
+    /// and 320x240, each with a frame period of 0 in the header and the caps
+    /// stating periods 80000..10000000 (125..1 fps).
+    fn svbony_modes() -> Vec<Mode> {
+        let caps = RangeCaps {
+            min_width: 0,
+            min_height: 0,
+            max_width: 1920,
+            max_height: 1080,
+            granularity_x: 0,
+            granularity_y: 0,
+            min_interval: 80_000,
+            max_interval: 10_000_000,
+        };
+        [(1920, 1080), (320, 240)]
+            .iter()
+            .flat_map(|&(width, height)| {
+                let base = Mode {
+                    width,
+                    height,
+                    subtype: RGB24,
+                    frame_interval: effective_interval(0),
+                };
+                modes_for_cap(base, false, &caps)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unknown_period_takes_its_rates_from_the_caps_range() {
+        let modes = svbony_modes();
+        let index = pick(&modes, Request::default()).expect("usable");
+        let winner = modes[index];
+        assert_eq!((winner.width, winner.height), (1920, 1080));
+        assert_eq!(interval_to_fps(winner.frame_interval), 125);
+        assert_eq!(winner.frame_interval, 80_000);
+        assert_eq!(winner.subtype, RGB24);
+        // The small mode is still offered, at every rate of the range.
+        let small: Vec<u32> = modes
+            .iter()
+            .filter(|m| (m.width, m.height) == (320, 240))
+            .map(|m| interval_to_fps(m.frame_interval))
+            .collect();
+        assert_eq!(small, vec![30, 60, 90, 120, 125]);
+        // Never above the stated maximum.
+        assert!(modes.iter().all(|m| m.frame_interval >= 80_000));
+    }
+
+    #[test]
+    fn requests_narrow_the_rate_modes_on_exact_matches_only() {
+        let modes = svbony_modes();
+        let by = |request| modes[pick(&modes, request).unwrap()];
+        let sixty = by(Request {
+            fps: 60,
+            ..Request::default()
+        });
+        assert_eq!(interval_to_fps(sixty.frame_interval), 60);
+        assert_eq!(
+            (sixty.width, sixty.height),
+            (1920, 1080),
+            "the larger on a tie"
+        );
+        let small = by(Request {
+            width: 320,
+            height: 240,
+            fps: 0,
+        });
+        assert_eq!((small.width, small.height), (320, 240));
+        assert_eq!(interval_to_fps(small.frame_interval), 125);
+        // 640x480 is not offered: no narrowing, the best mode stays.
+        let other = by(Request {
+            width: 640,
+            height: 480,
+            fps: 0,
+        });
+        assert_eq!((other.width, other.height), (1920, 1080));
+        // A rate that is not offered narrows nothing either.
+        let odd = by(Request {
+            fps: 77,
+            ..Request::default()
+        });
+        assert_eq!(interval_to_fps(odd.frame_interval), 125);
+    }
+
+    #[test]
+    fn a_known_period_or_a_useless_range_leaves_the_mode_alone() {
+        let caps = RangeCaps {
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            granularity_x: 0,
+            granularity_y: 0,
+            min_interval: 80_000,
+            max_interval: 10_000_000,
+        };
+        let known = mode(1280, 720, Subtype::Yuy2, 60);
+        assert_eq!(modes_for_cap(known, true, &caps), vec![known]);
+        let unknown = Mode {
+            frame_interval: ASSUMED_INTERVAL,
+            ..known
+        };
+        let empty = RangeCaps {
+            min_interval: 0,
+            max_interval: 0,
+            ..caps
+        };
+        assert_eq!(modes_for_cap(unknown, false, &empty), vec![unknown]);
+    }
+
+    #[test]
+    fn at_an_equal_rate_and_format_the_larger_picture_wins() {
+        // The old rule took the last of an equal rank, which was the smaller
+        // picture when the driver listed the large one first.
+        let modes = [
+            mode(1920, 1080, Subtype::Rgb24, 30),
+            mode(320, 240, Subtype::Rgb24, 30),
+        ];
+        assert_eq!(pick(&modes, Request::default()), Some(0));
+        // Listed the other way round the winner is the same.
+        let flipped = [modes[1], modes[0]];
+        assert_eq!(pick(&flipped, Request::default()), Some(1));
+        // A faster or better-format mode still beats a larger one.
+        let faster = [
+            mode(1920, 1080, Subtype::Rgb24, 30),
+            mode(640, 480, Subtype::Rgb24, 60),
+        ];
+        assert_eq!(pick(&faster, Request::default()), Some(1));
     }
 }
