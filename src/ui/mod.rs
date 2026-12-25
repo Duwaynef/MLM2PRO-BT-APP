@@ -4736,7 +4736,7 @@ mod tests {
         let (_, drawn) = test.window(MAIN);
         let has = |t: &str| drawn.iter().any(|d| d.text == t);
         assert!(!has("HAND:"), "the top bar hides the cards");
-        assert!(has("Putting"), "the chips carry the short names");
+        assert!(has("Webcam Putting"), "the chips carry the short names");
         test.egui_ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::new("home_chip_popup"),
@@ -6138,7 +6138,7 @@ mod tests {
                 .application_settings
                 .cockpit_rail_collapsed
         );
-        for label in ["Home", "Settings", "Help", "Putting Cam", "Putting"] {
+        for label in ["Home", "Settings", "Help", "Putting Cam", "Webcam Putting"] {
             assert!(
                 main_has(&test, label) || main_shows(&test, label),
                 "expanded shows {label}"
@@ -6160,7 +6160,7 @@ mod tests {
             "Help",
             "Shot Replays",
             "Putting Cam",
-            "Putting",
+            "Webcam Putting",
         ] {
             assert!(!main_has(&test, label), "collapsed hides {label}");
         }
@@ -6945,7 +6945,7 @@ mod tests {
             .expect("the monitor chip");
         let put = drawn
             .iter()
-            .find(|d| d.text == "Putting" && d.rect.min.y > 300.0)
+            .find(|d| d.text == "Webcam Putting" && d.rect.min.y > 300.0)
             .expect("the putting chip");
         assert!(
             sim.rect.max.y < mon.rect.min.y && mon.rect.max.y < put.rect.min.y,
@@ -7043,7 +7043,11 @@ mod tests {
             for (chip_name, expected_chip, expected_text) in [
                 ("Simulator", crate::ui::home::HomeChip::Simulator, "Connect"),
                 ("MLM2PRO", crate::ui::home::HomeChip::Monitor, "Connect"),
-                ("Putting", crate::ui::home::HomeChip::Putting, "Putting"),
+                (
+                    "Webcam Putting",
+                    crate::ui::home::HomeChip::Putting,
+                    "Webcam Putting",
+                ),
             ] {
                 let rect = find_chip(&test, chip_name);
                 click_at(&mut test, rect.center());
@@ -7096,6 +7100,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The chip carries the one decision the card runs: with Enable Webcam
+    /// Putting off an MLM2XPRO or Square Golf selection reads as using the
+    /// monitor's putting on the rail chip's status line too (the short form
+    /// where the rail's one line is too tight for the full phrase), and the
+    /// MLM2PRO keeps the plain off state. With the master switch on the chip
+    /// is the webcam bar's own state again.
+    #[test]
+    fn the_putting_chip_follows_the_launch_monitor_putting_decision() {
+        use crate::launch_monitor::LaunchMonitorKind;
+        let mut test = WindowTest::new("chip-decision");
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit;
+            s.putting.putting_enabled = false;
+        });
+        test.resize(1280.0, 720.0);
+        let has = |test: &WindowTest, t: &str| test.window(MAIN).1.iter().any(|d| d.text == t);
+
+        // MLM2XPRO, master off: the chip's status line is the decision's
+        // words.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Mlm2xPro);
+        test.draw();
+        assert!(
+            has(&test, "Using launch monitor putting"),
+            "the rail chip carries the decision's phrase"
+        );
+        assert!(
+            !has(&test, "PUTTING OFF"),
+            "not the plain off state on a unit that putts"
+        );
+
+        // Square Golf, master off: the same.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Sgo);
+        test.draw();
+        assert!(
+            has(&test, "Using launch monitor putting"),
+            "Square Golf reads the same"
+        );
+
+        // The MLM2PRO never putts: the plain off state, as before.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Mlm2Pro);
+        test.draw();
+        assert!(
+            has(&test, "PUTTING OFF"),
+            "the MLM2PRO chip keeps the plain off state"
+        );
+        assert!(
+            !has(&test, "Using launch monitor putting") && !has(&test, "Launch monitor putting"),
+            "no unit putting on the MLM2PRO"
+        );
+
+        // The master switch on: the webcam bar's own state, untouched.
+        test.ctx
+            .update_settings(|s| s.putting.putting_enabled = true);
+        test.ctx.update_ui(|ui| {
+            ui.active_monitor = LaunchMonitorKind::Mlm2xPro;
+            ui.putting_bar = crate::status::PuttingBar::Ready;
+        });
+        test.draw();
+        assert!(
+            has(&test, "CONNECTED, READY"),
+            "the master switch overrides back to the webcam state"
+        );
+        assert!(
+            !has(&test, "Using launch monitor putting"),
+            "never the unit state with the master on"
+        );
     }
 
     /// L1: Clicking Previous/Next/Latest in the full-size Last Shot window

@@ -149,6 +149,17 @@ impl SimulatorBar {
     }
 }
 
+/// Whether the selected monitor's own unit does the putting, so with Enable
+/// Webcam Putting (the master switch) off the Home card says the unit handles
+/// putting instead of the plain off state. The MLM2PRO never putts and keeps
+/// the plain states; the MLM2XPRO and every Square Golf unit putts from the
+/// monitor. This is the one place the decision lives: only the saved master
+/// switch overrides it, never an auto-detection.
+pub fn monitor_puts_itself(kind: crate::launch_monitor::LaunchMonitorKind) -> bool {
+    use crate::launch_monitor::LaunchMonitorKind;
+    matches!(kind, LaunchMonitorKind::Mlm2xPro | LaunchMonitorKind::Sgo)
+}
+
 /// The putting bar. Every state the putting code can set, as one closed list
 /// of fixed phrases: no free text reaches a banner or the phone from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,15 +175,29 @@ pub enum PuttingBar {
     ProgramMissing,
     PuttReceived,
     ShotSent,
+    /// The selected monitor's unit does the putting while Enable Webcam
+    /// Putting is off: the card reads as working, in the good colour, and
+    /// says so. Never a webcam state — with the master on the bar is the
+    /// webcam's own again.
+    LaunchMonitorPutting,
 }
 
 impl PuttingBar {
-    /// What the banner shows: with Enable Webcam Putting (the master switch)
+    /// What the banner shows. With Enable Webcam Putting (the master switch)
+    /// on, the bar is the webcam putting's own state, whatever it is. With it
     /// off the bar always says so, whatever was said before, so it is never
-    /// an empty bar on the desktop or the phone.
-    pub fn shown(self, master_enabled: bool) -> PuttingBar {
+    /// an empty bar on the desktop or the phone: a monitor that putts from
+    /// its own unit ([`monitor_puts_itself`]) reads as using that putting,
+    /// and every other monitor the plain off state.
+    pub fn shown(
+        self,
+        monitor: crate::launch_monitor::LaunchMonitorKind,
+        master_enabled: bool,
+    ) -> PuttingBar {
         if master_enabled {
             self
+        } else if monitor_puts_itself(monitor) {
+            PuttingBar::LaunchMonitorPutting
         } else {
             PuttingBar::Off
         }
@@ -189,18 +214,32 @@ impl PuttingBar {
             PuttingBar::ProgramMissing => "PUTTING PROGRAM NOT FOUND",
             PuttingBar::PuttReceived => "PUTT RECEIVED",
             PuttingBar::ShotSent => "SHOT SENT",
+            PuttingBar::LaunchMonitorPutting => "Using launch monitor putting",
         }
     }
 
     pub fn tone(self) -> Tone {
         match self {
             PuttingBar::Disconnected => Tone::Warning,
-            PuttingBar::Connected | PuttingBar::Ready | PuttingBar::PutterNotSelected => Tone::Good,
+            PuttingBar::Connected
+            | PuttingBar::Ready
+            | PuttingBar::PutterNotSelected
+            | PuttingBar::LaunchMonitorPutting => Tone::Good,
             PuttingBar::None
             | PuttingBar::Off
             | PuttingBar::ProgramMissing
             | PuttingBar::PuttReceived
             | PuttingBar::ShotSent => Tone::Idle,
+        }
+    }
+
+    /// The status line's short form, for the narrow rail chip where the full
+    /// phrase does not fit on its one line. The same state in fewer words,
+    /// never a different state.
+    pub fn short_phrase(self) -> &'static str {
+        match self {
+            PuttingBar::LaunchMonitorPutting => "Launch monitor putting",
+            other => other.phrase(),
         }
     }
 }
@@ -326,6 +365,11 @@ mod tests {
             ),
             (PuttingBar::PuttReceived, "PUTT RECEIVED", Tone::Idle),
             (PuttingBar::ShotSent, "SHOT SENT", Tone::Idle),
+            (
+                PuttingBar::LaunchMonitorPutting,
+                "Using launch monitor putting",
+                Tone::Good,
+            ),
         ];
         for (bar, phrase, tone) in putting {
             assert_eq!(bar.phrase(), phrase);
@@ -351,13 +395,82 @@ mod tests {
     }
 
     /// With Enable Webcam Putting off the bar always says so (never an empty
-    /// bar), whatever was said before; with it on the bar is untouched.
+    /// bar), whatever was said before; with it on the bar is untouched. With
+    /// the master off a monitor that putts from its own unit reads as using
+    /// that putting, in the good colour; the MLM2PRO keeps the plain off
+    /// state, because it never putts.
     #[test]
     fn the_putting_bar_says_off_when_the_master_switch_is_off() {
-        for bar in [PuttingBar::None, PuttingBar::Ready, PuttingBar::ShotSent] {
-            assert_eq!(bar.shown(false), PuttingBar::Off);
-            assert_eq!(bar.shown(false).phrase(), "PUTTING OFF");
-            assert_eq!(bar.shown(true), bar);
+        use crate::launch_monitor::LaunchMonitorKind;
+        for bar in [
+            PuttingBar::None,
+            PuttingBar::Ready,
+            PuttingBar::ShotSent,
+            PuttingBar::LaunchMonitorPutting,
+        ] {
+            // The MLM2PRO does not putt: the plain off state, as before.
+            assert_eq!(
+                bar.shown(LaunchMonitorKind::Mlm2Pro, false),
+                PuttingBar::Off
+            );
+            assert_eq!(
+                bar.shown(LaunchMonitorKind::Mlm2Pro, false).phrase(),
+                "PUTTING OFF"
+            );
+            assert_eq!(
+                bar.shown(LaunchMonitorKind::Mlm2Pro, false).tone(),
+                Tone::Idle
+            );
+            // The master switch on: the bar is the webcam's own, untouched.
+            assert_eq!(bar.shown(LaunchMonitorKind::Mlm2Pro, true), bar);
+            assert_eq!(bar.shown(LaunchMonitorKind::Mlm2xPro, true), bar);
+            assert_eq!(bar.shown(LaunchMonitorKind::Sgo, true), bar);
+        }
+        // The monitors that putt from their own unit read as using that
+        // putting with the master off — in the good colour, whatever was
+        // said before — and only the saved switch overrides it.
+        for kind in [LaunchMonitorKind::Mlm2xPro, LaunchMonitorKind::Sgo] {
+            assert!(monitor_puts_itself(kind));
+            for bar in [
+                PuttingBar::None,
+                PuttingBar::Off,
+                PuttingBar::Disconnected,
+                PuttingBar::Ready,
+                PuttingBar::ShotSent,
+            ] {
+                assert_eq!(bar.shown(kind, false), PuttingBar::LaunchMonitorPutting);
+                assert_eq!(
+                    bar.shown(kind, false).phrase(),
+                    "Using launch monitor putting"
+                );
+                assert_eq!(bar.shown(kind, false).tone(), Tone::Good);
+            }
+        }
+        // The test-only stand-in is not a product: it keeps the plain states.
+        assert!(!monitor_puts_itself(LaunchMonitorKind::Mock));
+    }
+
+    /// The narrow rail's status line draws the short form where the full
+    /// phrase does not fit on its one line: the same state in fewer words,
+    /// and every other state keeps its full phrase.
+    #[test]
+    fn the_short_phrase_is_the_same_state_in_fewer_words() {
+        assert_eq!(
+            PuttingBar::LaunchMonitorPutting.short_phrase(),
+            "Launch monitor putting"
+        );
+        assert!(
+            PuttingBar::LaunchMonitorPutting.short_phrase().len()
+                < PuttingBar::LaunchMonitorPutting.phrase().len()
+        );
+        for bar in [
+            PuttingBar::None,
+            PuttingBar::Off,
+            PuttingBar::Ready,
+            PuttingBar::Disconnected,
+            PuttingBar::ShotSent,
+        ] {
+            assert_eq!(bar.short_phrase(), bar.phrase());
         }
     }
 }

@@ -8,7 +8,7 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 - Save / Cancel buttons in every dialog and placement mode work.
 
 ## One app, not four (all layouts: Classic, Cockpit, Canvas, Range HUD)
-- The main bar (top or side) of every layout shows LM, SIM and Putting as name + coloured status, the same look as Classic's main bar. Clicking one opens the same card popup as Classic, with all its commands. Nothing covers or hides the name or status.
+- The main bar (top or side) of every layout shows LM, SIM and Webcam Putting as name + coloured status, the same look as Classic's main bar. Clicking one opens the same card popup as Classic, with all its commands. Nothing covers or hides the name or status.
 - When a layout collapses its bar or rail, the LM and SIM status icons stay visible.
 - Settings opens the Settings page (never a menu); Help is reachable from the bar. Layout options live on the Settings page, never in a separate popup settings window.
 - Shot Replays, Alignment and Putting Cam open inside the main window as tabs, each with a pop-out button (the pop-out shows the same content). Settings and Help look like part of the app.
@@ -29,13 +29,15 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 
 ## Putting
 - **Two separate settings.** *Enable Webcam Putting* (`putting_enabled`) is the master switch: off means nothing putting-related runs (no camera, tracker, popup, `ball_tracking.exe`, listener or READY bar; selecting the putter does nothing); on turns it all on. *Use Built-in Putting* (`use_native_putting`) only picks the engine (native Rust tracker or the old Python `ball_tracking.exe`) and never implies on or off.
-- The Home Putting card has no toggle or Enable button. Master off: pill "Off", no Connect/Disconnect, Auto Close greyed out, same size and grid slot. Master on + built-in: status only, no Connect/Disconnect (built-in putting has no Connect/Disconnect, master on). Master on + Python engine: Connect/Disconnect as before. The phone page card follows the same rules; its settings row "Webcam Putting" is the switch.
+- **The Home card is named "Webcam Putting"** (desktop card and status chip, phone card title and dot); the old "Putting" name is retired. The card keeps its 2x2 grid and the three cards stay the same size and in line, in every state and size.
+- **Card status with the master off:** a monitor that putts from its own unit (MLM2XPRO, every Square Golf) selected shows the status **green, "Using launch monitor putting"** — the unit does the putting, so the card reads as working. The MLM2PRO never putts and keeps the plain off state. Enabling *Enable Webcam Putting* is the only override: the card then shows the normal webcam putting states. Nothing auto-detects a switch.
+- The Home Webcam Putting card has no toggle or Enable button. Master off: pill "Off", no Connect/Disconnect, Auto Close greyed out, same size and grid slot. Master on + built-in: status only, no Connect/Disconnect (built-in putting has no Connect/Disconnect, master on). Master on + Python engine: Connect/Disconnect as before. The phone page card follows the same rules; its settings row "Webcam Putting" is the switch.
 - With the master off, the toolbar's Putting Cam button, Settings' Open Putting and the Putting page open no window and start no camera (greyed out; hover: "Turn on Enable Webcam Putting in Settings first").
-- **'Auto Close' on the Home Putting card is the same setting as 'Open and Close Putting Window With the Putter' in Settings** (`putting.OnlyLaunchWhenPutting`): one key, two labels. The popup closes on any non-putter club and whenever the guard goes off (master off, engine changed, Auto Close off, putting not wanted); it stays only while the simulator reports no club. Every open/close is logged at INFO with its reason, and a close ends the native window.
+- **'Auto Close' on the Home Webcam Putting card is the same setting as 'Open and Close Putting Window With the Putter' in Settings** (`putting.OnlyLaunchWhenPutting`): one key, two labels. The popup closes on any non-putter club and whenever the guard goes off (master off, engine changed, Auto Close off, putting not wanted); it stays only while the simulator reports no club. Every open/close is logged at INFO with its reason, and a close ends the native window.
 - The putting popup (auto open/close when the club is the putter) shows only the video, borderless, at a place chosen like the shot video popup; the place is set both in the putting window and in Settings.
 
 ## Home cards (AGENTS.md GUI rules)
-- Max 2 rows of controls; fixed grids Simulator 2x2, LM 2x3, Putting 2x2; the three cards always the same size and in line.
+- Max 2 rows of controls; fixed grids Simulator 2x2, LM 2x3, Webcam Putting 2x2; the three cards always the same size and in line.
 - Classic Last Shot tiles: the size (Compact / Comfortable / Spacious) sets padding, gap, tile size AND fonts together (one table, `cards::TileLook`), never only the font. The value is large and the focus, the label above it is readable from a couple of feet (the `text` token lifted to 4.5:1 on the card, never the soft `muted`), the tiles fill the row width, and the Customize popup opens under the panel and never covers the tiles.
 - Shot Data: any column can be bold with its own checkbox in Customize (default Ball Speed, Carry, Total).
 - Classic Last Shot: no collapse chevron; the "Last Shot" title is shown in every level and toggles it.

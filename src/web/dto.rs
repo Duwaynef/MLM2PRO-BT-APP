@@ -667,7 +667,8 @@ pub struct PuttingDto {
     pub master: bool,
     pub enabled: bool,
     /// The putting bar's fixed words and colour family, the same the
-    /// desktop banner shows.
+    /// desktop banner shows: with the master switch off a monitor that
+    /// putts from its own unit reads as "Using launch monitor putting".
     pub status: String,
     pub tone: &'static str,
     /// The "Open and Close Putting Window With the Putter" setting: what the
@@ -736,14 +737,17 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         putting: PuttingDto {
             master: state.settings.putting.putting_enabled,
             enabled: state.putting_enabled,
+            // The same decision the desktop card runs (status.rs): the bar's
+            // own state with the master switch on, otherwise the monitor that
+            // putts from its own unit reads as using that putting.
             status: state
                 .putting_bar
-                .shown(state.settings.putting.putting_enabled)
+                .shown(state.active_monitor, state.settings.putting.putting_enabled)
                 .phrase()
                 .to_string(),
             tone: state
                 .putting_bar
-                .shown(state.settings.putting.putting_enabled)
+                .shown(state.active_monitor, state.settings.putting.putting_enabled)
                 .tone()
                 .key(),
             auto_close: state.settings.putting.only_launch_when_putting,

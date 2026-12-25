@@ -122,7 +122,7 @@ its job, not a fault. Re-pair it once and it stays paired.
   Native Wi-Fi, Tracking Mode; for the MLM2XPRO and Square Golf: their main
   options). This is a small subset — the full settings stay in the desktop app.
 
-The three status bars — Simulator, launch monitor and Putting — show the same
+The three status bars — Simulator, launch monitor and Webcam Putting — show the same
 words and the same colour as the desktop banners, live: one shared table in
 `src/status.rs` turns the typed state (the driver's link, armed and
 ARM-unconfirmed flag, the simulator's phase, the putting bar's own enum) into a
@@ -184,7 +184,7 @@ each device's own.
 ## Choosing How The Home Cards Are Shown
 
 One button — at the end of the Home / Shots / Settings bar — cycles three
-levels for the **Simulator**, **launch monitor** and **Putting** cards, and
+levels for the **Simulator**, **launch monitor** and **Webcam Putting** cards, and
 the pick is stored in that browser alone (like the device look and the
 automatic-video preference), so every device keeps its own:
 
@@ -194,7 +194,7 @@ automatic-video preference), so every device keeps its own:
   buttons; a small arrow by the name shows it is tappable, and tapping the
   name opens a popup with that section's controls.
 - **Dots**: one row of three coloured circles — the colour each section's
-  status bar carries — with the short labels *Sim*, *Monitor* and *Putting*;
+  status bar carries — with the labels *Sim*, *Monitor* and *Webcam Putting*;
   tapping a dot opens a popup with the whole section. The status is also in
   the dot's accessible name, so colour is never the only carrier.
 

@@ -2615,10 +2615,18 @@ const CARD_SECTIONS = {
     article: "putting-card",
     title: "putting-title",
     dot: "dot-putting",
-    fullName: "Putting",
-    // Putting has no status banner of its own: its dot carries the state its
-    // pill shows, Enabled in the ok colour and Disabled in the idle grey.
-    status: () => (state && state.putting && state.putting.master ? (state.putting.enabled ? "Enabled" : "Disabled") : "Disabled"),
+    fullName: "Webcam Putting",
+    // With the master on the dot carries the pill's state, Enabled in the ok
+    // colour and Disabled in the idle grey. With it off it speaks the
+    // snapshot's own status — the very words the banner shows — so a green
+    // "Using launch monitor putting" dot never reads "Disabled"; the dot's
+    // colour and the heading's accessible name both come from here.
+    status: () => {
+      const p = state && state.putting;
+      if (!p) return "Disabled";
+      if (p.master) return p.enabled ? "Enabled" : "Disabled";
+      return p.status || "Disabled";
+    },
   },
 };
 

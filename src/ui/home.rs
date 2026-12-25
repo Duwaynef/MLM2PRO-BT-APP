@@ -641,7 +641,7 @@ pub fn putting_card(
         cards_open,
         "putting",
         |ui| {
-            card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
+            card_header_row(ui, "Webcam Putting", HomeChip::Putting, !cards_open, |ui| {
                 // Enable Webcam Putting (the master switch) off: "Off", nothing
                 // else; with it on the pill shows whether putting is running.
                 let (label, color) = if !state.settings.putting.putting_enabled {
@@ -654,9 +654,12 @@ pub fn putting_card(
                 theme::pill(ui, label, color);
             });
             ui.add_space(6.0);
+            // The bar's own state with the master switch on; with it off the
+            // card says so, and a monitor that putts from its own unit reads
+            // as using that putting (status.rs: the one decision table).
             let bar = state
                 .putting_bar
-                .shown(state.settings.putting.putting_enabled);
+                .shown(state.active_monitor, state.settings.putting.putting_enabled);
             theme::status_banner_toned(ui, bar.phrase(), bar.tone(), 16.0, |_ui, _bg| {}, "");
         },
         |ui| {
@@ -2020,7 +2023,12 @@ pub fn status_chips(
         app.ctx.monitor_status().map(|s| s.armed).unwrap_or(false),
         state.arm_unconfirmed,
     );
-    let put_bar = state.putting_bar;
+    // The chip carries the one decision the card runs (status.rs): the same
+    // bar, the same words, the same colour — never a raw bar that could
+    // disagree with the card behind it.
+    let put_bar = state
+        .putting_bar
+        .shown(state.active_monitor, state.settings.putting.putting_enabled);
 
     let sim_name = state
         .simulator
@@ -2045,7 +2053,7 @@ pub fn status_chips(
     } else {
         format!("{} {}", state.lm_battery, state.lm_rssi)
     };
-    let put_name = "Putting";
+    let put_name = "Webcam Putting";
     let put_info = if state.putting_enabled { "On" } else { "Off" };
     let badge = if state.tournament.active() {
         "T"
@@ -2073,11 +2081,17 @@ pub fn status_chips(
                 mon_info.clone()
             }
         ),
-        format!(
-            "{} — putting {}",
-            put_bar.phrase(),
-            if state.putting_enabled { "on" } else { "off" }
-        ),
+        if put_bar == crate::status::PuttingBar::LaunchMonitorPutting {
+            // The unit does the putting while the master switch is off: the
+            // hover says so in the switch's own words.
+            format!("{} — Enable Webcam Putting is off", put_bar.phrase())
+        } else {
+            format!(
+                "{} — putting {}",
+                put_bar.phrase(),
+                if state.putting_enabled { "on" } else { "off" }
+            )
+        },
     ];
 
     let mut clicked = None;
@@ -2174,12 +2188,24 @@ pub fn status_chips(
                 );
             }
             let phrase_y = rect.min.y + 6.0 + text_h + 2.0;
-            let phrase_g = ui.painter().layout(
+            let phrase_w = (chip_w - 28.0).max(40.0);
+            let mut phrase_g = ui.painter().layout(
                 phrases[i].to_owned(),
                 info_font.clone(),
                 palette.muted,
-                (chip_w - 28.0).max(40.0),
+                phrase_w,
             );
+            // The chip's status line is one line tall: where the phrase does
+            // not fit on it, the short form of the same state is drawn
+            // instead — never wrapped out of the chip, never truncated.
+            if i == 2 && phrase_g.size().y > phrase_h {
+                phrase_g = ui.painter().layout(
+                    put_bar.short_phrase().to_owned(),
+                    info_font.clone(),
+                    palette.muted,
+                    phrase_w,
+                );
+            }
             ui.painter().galley(
                 egui::pos2(rect.min.x + 20.0, phrase_y),
                 phrase_g,

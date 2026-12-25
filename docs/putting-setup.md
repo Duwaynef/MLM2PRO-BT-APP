@@ -14,6 +14,8 @@ The MLM2PRO does not track putts well indoors, so this app can use an ordinary *
 
 Most people should use **Built-in Putting**.
 
+Whichever you pick, the **Webcam Putting** card on the **Home** page reads **Using launch monitor putting** (in green) when the selected monitor is an **MLM2XPRO** or a **Square Golf** unit and **Enable Webcam Putting** is off: those units do the putting themselves. The MLM2PRO never putts, so its card keeps the plain off state. Ticking **Enable Webcam Putting** is the only thing that switches the card to the webcam's own states — nothing auto-detects it.
+
 ## What You Need
 
 - A **webcam**. A basic 720p USB webcam works. Higher frame rates (60 fps) track fast putts better.
@@ -39,7 +41,7 @@ Most people should use **Built-in Putting**.
 2. Tick **Enable Webcam Putting** — it saves as soon as you tick it. With it off nothing putting-related runs (no camera, no window, no program).
 3. Make sure **Use Built-in Putting** is ticked.
 
-The **Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY**. If it does not, click **Connect** on that card.
+The **Webcam Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY**. If it does not, click **Connect** on that card.
 
 **Step 2: Open the putting window**
 
@@ -125,7 +127,7 @@ Use **Hide Settings >>** to make the camera picture bigger once everything works
 
 ## Opening and Closing With the Putter
 
-With **Auto Close: On** (the button on the **Putting** card of the **Home** page, or **Open and Close Putting Window With the Putter** in **Settings** -> **Putting**), the putting window opens with its camera as soon as your simulator selects the putter, and closes for every other club. Putting must be enabled.
+With **Auto Close: On** (the button on the **Webcam Putting** card of the **Home** page, or **Open and Close Putting Window With the Putter** in **Settings** -> **Putting**), the putting window opens with its camera as soon as your simulator selects the putter, and closes for every other club. Putting must be enabled.
 
 You can still open or close the window yourself; it follows the club again at the next change. With **Auto Close: Off** it only opens and closes when you do it.
 

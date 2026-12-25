@@ -1627,6 +1627,69 @@ fn the_three_status_bars_carry_the_shared_table_s_words_and_tones() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The putting card's status follows the one decision (status.rs): with
+/// Enable Webcam Putting on the webcam's own state shows on every monitor;
+/// with it off the MLM2PRO keeps the plain off state, and a monitor that
+/// putts from its own unit reads as using that putting, in the good colour.
+/// The saved switch is the only thing that overrides it.
+#[test]
+fn the_putting_card_status_follows_the_monitor_and_the_master_switch() {
+    use crate::launch_monitor::LaunchMonitorKind;
+    let (ctx, _rx, _guard) = context("putting-status");
+    let dir = _guard.path().to_path_buf();
+    ctx.update_ui(|ui| {
+        ui.putting_bar = crate::status::PuttingBar::Ready;
+    });
+    // The master switch on: the webcam's own state, on every monitor.
+    ctx.update_settings(|s| s.putting.putting_enabled = true);
+    for kind in [
+        LaunchMonitorKind::Mlm2Pro,
+        LaunchMonitorKind::Mlm2xPro,
+        LaunchMonitorKind::Sgo,
+    ] {
+        ctx.update_ui(|ui| ui.active_monitor = kind);
+        let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+        assert_eq!(json["putting"]["status"], "CONNECTED, READY");
+        assert_eq!(json["putting"]["tone"], "good");
+    }
+    // The master switch off: the MLM2PRO, which never putts, keeps the
+    // plain off state.
+    ctx.update_settings(|s| s.putting.putting_enabled = false);
+    ctx.update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Mlm2Pro);
+    let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+    assert_eq!(json["putting"]["status"], "PUTTING OFF");
+    assert_eq!(json["putting"]["tone"], "idle");
+    // A monitor that putts from its own unit reads as using that putting,
+    // whatever the webcam bar said before.
+    for kind in [LaunchMonitorKind::Mlm2xPro, LaunchMonitorKind::Sgo] {
+        ctx.update_ui(|ui| ui.active_monitor = kind);
+        let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+        assert_eq!(json["putting"]["status"], "Using launch monitor putting");
+        assert_eq!(json["putting"]["tone"], "good");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The phone's dot and compact heading speak the snapshot's own words with
+/// the master off, so the green "Using launch monitor putting" dot never
+/// reads "Disabled"; with the master on they keep the pill's state.
+#[test]
+fn the_putting_dot_speaks_the_snapshots_own_words_when_the_master_is_off() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("return p.status || \"Disabled\";"),
+        "the dot and the heading follow the snapshot's status with the master off"
+    );
+    assert!(
+        js.contains("if (p.master) return p.enabled ? \"Enabled\" : \"Disabled\";"),
+        "with the master on the dot keeps the pill's state"
+    );
+    assert!(
+        !js.contains("? (state.putting.enabled ? \"Enabled\" : \"Disabled\") : \"Disabled\""),
+        "the old master-off constant that contradicted a green dot is gone"
+    );
+}
+
 /// The phone greys ARM/DISARM on the desktop's own enablement: the desktop
 /// keeps the four buttons live in every link state and the driver refuses
 /// what makes no sense, so the page's conditions mirror the driver's

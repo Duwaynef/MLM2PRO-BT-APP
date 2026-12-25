@@ -548,7 +548,7 @@ modified or removed; two existing test modules gained visibility-only changes (�
 
 | ID | Case | Result | Evidence |
 |---|---|---|---|
-| TC-GUI01 | Launch + Home page | **PASS** | Window "MLM2PRO Bluetooth Connector" 1280×720; Home renders Simulator/MLM2PRO/Putting panels, Last Shot hero tiles, Shot Data table; `appLog.log` clean; no panics |
+| TC-GUI01 | Launch + Home page | **PASS** | Window "MLM2PRO Bluetooth Connector" 1280×720; Home renders Simulator/MLM2PRO/Webcam Putting panels, Last Shot hero tiles, Shot Data table; `appLog.log` clean; no panics |
 | TC-GUI02 | Tab navigation | **PASS** | Home → Settings → About → Home all render; nav tree + scroll targets on Settings |
 | TC-GUI03 | Theme toggle | **PASS** | Toolbar Light→Dark click flips full UI palette; button label flips; theme persisted across restart |
 | TC-GUI04 | About page | **PASS** | README parsed and rendered (Help & About, sections, GitHub/Ko-fi buttons) |
