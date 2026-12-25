@@ -34,6 +34,7 @@ mod settings_upgrade;
 mod shot_details;
 mod shot_optimizer;
 mod shot_store;
+mod shot_timing;
 mod single_instance;
 mod state;
 mod status;

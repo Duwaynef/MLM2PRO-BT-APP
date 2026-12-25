@@ -388,7 +388,11 @@ fn spawn_writer(
                     let Some(bytes) = maybe_bytes else {
                         break;
                     };
-                    if let Err(e) = writer.write_all(&bytes).await {
+                    let written = writer.write_all(&bytes).await;
+                    if written.is_ok() {
+                        crate::shot_timing::written(&ctx_w.logger);
+                    }
+                    if let Err(e) = written {
                         if conn_gen_w.load(Ordering::SeqCst) == my_gen {
                             ctx_w
                                 .logger
@@ -719,6 +723,7 @@ fn handle_incoming_gspro_message(
                     d.as_millis()
                 )),
             ));
+            crate::shot_timing::acked(&ctx.logger);
             incoming.shot_ack(now);
         }
         200 => {
@@ -2195,6 +2200,7 @@ impl OpenConnectManager {
     }
 
     pub async fn send_shot_data(&mut self, msg: OpenConnectApiMessage) {
+        crate::shot_timing::stamp(&self.ctx.logger, "client-send-start");
         if msg.is_club_only() {
             return self.send_club_data(msg).await;
         }
@@ -2265,6 +2271,7 @@ impl OpenConnectManager {
             .debug(format!("Sending shot payload: {payload}"));
 
         if self.send_raw_json(&payload) {
+            crate::shot_timing::enqueued(&self.ctx.logger);
             self.ctx.logger.info(format!(
                 "message successfully sent! (shot #{} written to the simulator)",
                 msg.shot_number

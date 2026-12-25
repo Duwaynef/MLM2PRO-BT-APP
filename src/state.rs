@@ -1554,6 +1554,7 @@ impl SharedContext {
             // lost with the process either way.
             let _ = tx.send(ShotStoreJob::Record(Box::new(stored)));
         }
+        crate::shot_timing::stamp(&self.logger, "shot-recorded");
         self.logger
             .info(format!("ShotStore: shot #{number} stored in the UI state"));
     }
