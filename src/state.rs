@@ -1233,6 +1233,7 @@ impl SharedContext {
     }
 
     pub fn update_settings<F: FnOnce(&mut AppSettings)>(&self, f: F) {
+        let previous = self.lock_ui().settings.clone();
         let updated = {
             let mut guard = self.lock_ui();
             let mut next = (*guard.settings).clone();
@@ -1243,6 +1244,10 @@ impl SharedContext {
             self.logger.set_level(arc.application_settings.log_level);
             arc
         };
+        // One line per changed key before it is saved: the key and the old and
+        // new value for everything that is not secret; secrets, device ids,
+        // MACs and addresses never travel in it (settings.rs).
+        crate::settings::log_changed_settings(&self.logger, &previous, &updated);
         // The hardware jobs read the current answer without a handle to the
         // settings: every change mirrors the choices and the stored result.
         crate::video::hardware::sync_settings(&updated.video);

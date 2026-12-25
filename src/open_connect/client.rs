@@ -585,10 +585,20 @@ async fn run_json_session(
             }
             Err(e) => {
                 if shared.is_current(my_gen) {
-                    shared
-                        .ctx
-                        .logger
-                        .error(format!("OpenConnectTCPClient: Socket error: {e}"));
+                    // A reset, an abort or an EOF is the remote host closing
+                    // the connection — the simulator quit, rebooted or
+                    // refused — not a fault of this side: it is told at warn,
+                    // never as an error. Anything else stays an error.
+                    if remote_close_is_normal(e.kind()) {
+                        shared.ctx.logger.warn(format!(
+                            "OpenConnectTCPClient: Connection closed by the remote host: {e}"
+                        ));
+                    } else {
+                        shared
+                            .ctx
+                            .logger
+                            .error(format!("OpenConnectTCPClient: Socket error: {e}"));
+                    }
                 }
                 break;
             }
@@ -607,6 +617,19 @@ async fn run_json_session(
             .info("OpenConnectTCPClient: Disconnected from server.");
         shared.ctx.set_gspro_status("DISCONNECTED");
     }
+}
+
+/// Whether the error is the remote host closing the connection: a reset, an
+/// abort or an EOF ends a session normally (the simulator quit, rebooted or
+/// refused) and is not a fault of this side. Everything else is a real socket
+/// error and stays one.
+fn remote_close_is_normal(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// One incoming OpenConnect JSON message. The codes drive the launch monitor
@@ -2515,6 +2538,29 @@ mod tests {
             addr: "127.0.0.1".to_string(),
             port,
             owner_pid: 0,
+        }
+    }
+
+    /// A connection the remote host closed — a reset, an abort or an EOF, like
+    /// Windows error 10054 "forcibly closed by the remote host" — is a normal
+    /// end of a session, told at warn; every other socket error stays an error.
+    #[test]
+    fn a_connection_the_remote_host_closed_is_not_an_error() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert!(remote_close_is_normal(kind), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::TimedOut,
+            ErrorKind::NotFound,
+        ] {
+            assert!(!remote_close_is_normal(kind), "{kind:?}");
         }
     }
 
