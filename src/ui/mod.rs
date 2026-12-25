@@ -7102,6 +7102,77 @@ mod tests {
         }
     }
 
+    /// The chip carries the one decision the card runs: with Enable Webcam
+    /// Putting off an MLM2XPRO or Square Golf selection reads as using the
+    /// monitor's putting on the rail chip's status line too (the short form
+    /// where the rail's one line is too tight for the full phrase), and the
+    /// MLM2PRO keeps the plain off state. With the master switch on the chip
+    /// is the webcam bar's own state again.
+    #[test]
+    fn the_putting_chip_follows_the_launch_monitor_putting_decision() {
+        use crate::launch_monitor::LaunchMonitorKind;
+        let mut test = WindowTest::new("chip-decision");
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit;
+            s.putting.putting_enabled = false;
+        });
+        test.resize(1280.0, 720.0);
+        let has = |test: &WindowTest, t: &str| test.window(MAIN).1.iter().any(|d| d.text == t);
+
+        // MLM2XPRO, master off: the chip's status line is the decision's
+        // words.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Mlm2xPro);
+        test.draw();
+        assert!(
+            has(&test, "Using launch monitor putting"),
+            "the rail chip carries the decision's phrase"
+        );
+        assert!(
+            !has(&test, "PUTTING OFF"),
+            "not the plain off state on a unit that putts"
+        );
+
+        // Square Golf, master off: the same.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Sgo);
+        test.draw();
+        assert!(
+            has(&test, "Using launch monitor putting"),
+            "Square Golf reads the same"
+        );
+
+        // The MLM2PRO never putts: the plain off state, as before.
+        test.ctx
+            .update_ui(|ui| ui.active_monitor = LaunchMonitorKind::Mlm2Pro);
+        test.draw();
+        assert!(
+            has(&test, "PUTTING OFF"),
+            "the MLM2PRO chip keeps the plain off state"
+        );
+        assert!(
+            !has(&test, "Using launch monitor putting") && !has(&test, "Launch monitor putting"),
+            "no unit putting on the MLM2PRO"
+        );
+
+        // The master switch on: the webcam bar's own state, untouched.
+        test.ctx
+            .update_settings(|s| s.putting.putting_enabled = true);
+        test.ctx.update_ui(|ui| {
+            ui.active_monitor = LaunchMonitorKind::Mlm2xPro;
+            ui.putting_bar = crate::status::PuttingBar::Ready;
+        });
+        test.draw();
+        assert!(
+            has(&test, "CONNECTED, READY"),
+            "the master switch overrides back to the webcam state"
+        );
+        assert!(
+            !has(&test, "Using launch monitor putting"),
+            "never the unit state with the master on"
+        );
+    }
+
     /// L1: Clicking Previous/Next/Latest in the full-size Last Shot window
     /// browses older shots, keeps the browsed shot when a new shot arrives,
     /// shows a "New shot" cue, and replaces the shot at once when at newest.

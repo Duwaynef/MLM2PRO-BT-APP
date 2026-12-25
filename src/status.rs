@@ -232,6 +232,16 @@ impl PuttingBar {
             | PuttingBar::ShotSent => Tone::Idle,
         }
     }
+
+    /// The status line's short form, for the narrow rail chip where the full
+    /// phrase does not fit on its one line. The same state in fewer words,
+    /// never a different state.
+    pub fn short_phrase(self) -> &'static str {
+        match self {
+            PuttingBar::LaunchMonitorPutting => "Launch monitor putting",
+            other => other.phrase(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +448,29 @@ mod tests {
         }
         // The test-only stand-in is not a product: it keeps the plain states.
         assert!(!monitor_puts_itself(LaunchMonitorKind::Mock));
+    }
+
+    /// The narrow rail's status line draws the short form where the full
+    /// phrase does not fit on its one line: the same state in fewer words,
+    /// and every other state keeps its full phrase.
+    #[test]
+    fn the_short_phrase_is_the_same_state_in_fewer_words() {
+        assert_eq!(
+            PuttingBar::LaunchMonitorPutting.short_phrase(),
+            "Launch monitor putting"
+        );
+        assert!(
+            PuttingBar::LaunchMonitorPutting.short_phrase().len()
+                < PuttingBar::LaunchMonitorPutting.phrase().len()
+        );
+        for bar in [
+            PuttingBar::None,
+            PuttingBar::Off,
+            PuttingBar::Ready,
+            PuttingBar::Disconnected,
+            PuttingBar::ShotSent,
+        ] {
+            assert_eq!(bar.short_phrase(), bar.phrase());
+        }
     }
 }

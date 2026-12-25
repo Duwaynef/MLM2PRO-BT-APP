@@ -1670,6 +1670,26 @@ fn the_putting_card_status_follows_the_monitor_and_the_master_switch() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The phone's dot and compact heading speak the snapshot's own words with
+/// the master off, so the green "Using launch monitor putting" dot never
+/// reads "Disabled"; with the master on they keep the pill's state.
+#[test]
+fn the_putting_dot_speaks_the_snapshots_own_words_when_the_master_is_off() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("return p.status || \"Disabled\";"),
+        "the dot and the heading follow the snapshot's status with the master off"
+    );
+    assert!(
+        js.contains("if (p.master) return p.enabled ? \"Enabled\" : \"Disabled\";"),
+        "with the master on the dot keeps the pill's state"
+    );
+    assert!(
+        !js.contains("? (state.putting.enabled ? \"Enabled\" : \"Disabled\") : \"Disabled\""),
+        "the old master-off constant that contradicted a green dot is gone"
+    );
+}
+
 /// The phone greys ARM/DISARM on the desktop's own enablement: the desktop
 /// keeps the four buttons live in every link state and the driver refuses
 /// what makes no sense, so the page's conditions mirror the driver's
