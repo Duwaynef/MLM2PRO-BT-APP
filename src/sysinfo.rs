@@ -28,6 +28,47 @@ pub fn system_info_line() -> String {
     )
 }
 
+/// One monitor as the display line shows it: physical pixels, OS scale
+/// factor, refresh rate when known, and whether it is the primary one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub refresh_hz: Option<f32>,
+    pub primary: bool,
+}
+
+/// The display summary: the monitor count, then per monitor
+/// `WxH px, scale S, N Hz` (`refresh unknown` when not available) with
+/// `, primary` on the primary one. Sizes only: no monitor name, serial or
+/// EDID data ever goes in.
+pub fn format_display_line(monitors: &[DisplayInfo]) -> String {
+    if monitors.is_empty() {
+        return "no monitor information".to_string();
+    }
+    let list: Vec<String> = monitors
+        .iter()
+        .map(|m| {
+            let hz = match m.refresh_hz {
+                Some(hz) if hz > 0.0 => format!("{hz:.0} Hz"),
+                _ => "refresh unknown".to_string(),
+            };
+            let primary = if m.primary { ", primary" } else { "" };
+            format!(
+                "{}x{} px, scale {:.2}, {hz}{primary}",
+                m.width, m.height, m.scale
+            )
+        })
+        .collect();
+    format!(
+        "{} monitor{} | {}",
+        monitors.len(),
+        if monitors.len() == 1 { "" } else { "s" },
+        list.join(" | ")
+    )
+}
+
 fn unknown_or(value: String) -> String {
     if value.trim().is_empty() {
         "unknown".to_string()
@@ -649,6 +690,54 @@ mod tests {
             ]
         );
         assert!(parse_lspci_gpus("00:14.0 USB controller: Intel\n").is_empty());
+    }
+
+    fn mon(w: u32, h: u32, scale: f32, hz: Option<f32>, primary: bool) -> DisplayInfo {
+        DisplayInfo {
+            width: w,
+            height: h,
+            scale,
+            refresh_hz: hz,
+            primary,
+        }
+    }
+
+    #[test]
+    fn the_display_line_for_one_monitor() {
+        let line = format_display_line(&[mon(2560, 1440, 1.5, Some(144.0), true)]);
+        assert_eq!(
+            line,
+            "1 monitor | 2560x1440 px, scale 1.50, 144 Hz, primary"
+        );
+    }
+
+    #[test]
+    fn the_display_line_for_three_monitors_marks_only_the_primary() {
+        let line = format_display_line(&[
+            mon(1920, 1080, 1.0, Some(60.0), false),
+            mon(3840, 2160, 2.0, Some(59.94), true),
+            mon(1280, 720, 1.0, Some(60.0), false),
+        ]);
+        assert!(line.starts_with("3 monitors | "), "{line}");
+        assert_eq!(line.matches("primary").count(), 1, "{line}");
+        assert!(
+            line.contains("3840x2160 px, scale 2.00, 60 Hz, primary"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn a_missing_refresh_rate_is_said_so_and_an_empty_list_too() {
+        assert_eq!(
+            format_display_line(&[mon(1920, 1080, 1.0, None, false)]),
+            "1 monitor | 1920x1080 px, scale 1.00, refresh unknown"
+        );
+        assert_eq!(
+            format_display_line(&[mon(1920, 1080, 1.0, Some(0.0), false)]),
+            "1 monitor | 1920x1080 px, scale 1.00, refresh unknown"
+        );
+        assert_eq!(format_display_line(&[]), "no monitor information");
     }
 
     #[test]

@@ -33,6 +33,8 @@ Inside you will find:
 - **docs/** (the raw help files the in-app Help shows; the Help page can open this folder)
 
 > **Why the folder matters:** The app saves **Settings.json**, its log file (**appLog.log**), and your saved shots **in the same folder as MLM2PRO-BT-APP.exe** whenever it is allowed to write there. That keeps everything together and easy to back up. If you put the app somewhere Windows protects (like `C:\Program Files`), it automatically uses `%APPDATA%\MLM2PRO-BT-APP` instead. See [Shot History & Your Files](shot-history.md).
+>
+> **Start folder:** The app reads **Settings.json** from the folder where the app itself (the **.exe**) is, not from the folder you start it from. A shortcut with a different "Start in" folder, a launcher, or a command line run from another folder does not change that. Copying only the .exe into a new folder starts with default settings; copy **Settings.json** along with it. (If the .exe's folder cannot be written to, such as **Program Files**, the app uses `%APPDATA%\MLM2PRO-BT-APP` instead.)
 
 ## Step 3: First Launch and the SmartScreen Warning
 

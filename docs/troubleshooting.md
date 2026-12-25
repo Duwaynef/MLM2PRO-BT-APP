@@ -195,6 +195,10 @@ To remove it again, the settings section offers **Remove Firewall Rule…**, or:
 sudo ufw delete allow from 192.168.1.0/24 to any port 8099 proto tcp
 ```
 
+## Settings Are Back to Default or Not What You Set
+
+The app reads **Settings.json** from the folder where the app itself (the **.exe**) is, not from the folder you start it from. A shortcut with a different "Start in" folder, a launcher, or a command line run from another folder does not change that. Copying only the .exe into a new folder starts with default settings; copy **Settings.json** along with it. (If the .exe's folder cannot be written to, such as **Program Files**, the app uses `%APPDATA%\MLM2PRO-BT-APP` instead.)
+
 ## Getting Help and Sharing Logs
 
 1. Open **Settings** -> **Debug** and click **Open Debug Console** to see the live log.

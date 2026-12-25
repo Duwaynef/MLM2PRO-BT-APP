@@ -196,6 +196,8 @@ pub struct AppShell {
     show_debug_console: bool,
     show_advanced_test_shot: bool,
     debug_hold: theme::HoldButtonState,
+    /// The `Display:` startup line is written once, on the first frame.
+    display_logged: bool,
     debug_hold_suppress_click: bool,
     test_shot_hold: theme::HoldButtonState,
     test_shot_hold_suppress_click: bool,
@@ -380,6 +382,7 @@ impl AppShell {
             show_debug_console: initial_settings.application_settings.debug_console,
             show_advanced_test_shot: false,
             debug_hold: theme::HoldButtonState::default(),
+            display_logged: false,
             debug_hold_suppress_click: false,
             test_shot_hold: theme::HoldButtonState::default(),
             test_shot_hold_suppress_click: false,
@@ -1414,8 +1417,42 @@ fn putting_follows_club(state: &UiState) -> Option<bool> {
     follows.then(|| state.gspro_club == "PT")
 }
 
+impl AppShell {
+    /// Write the `Display:` line once, on the first frame, when the window
+    /// exists. egui reports only the monitor the window is on (its size and
+    /// the OS scale factor, no refresh rate, no list of the others), so the
+    /// line says so rather than guessing a count.
+    fn log_display_once(&mut self, egui_ctx: &egui::Context) {
+        if self.display_logged {
+            return;
+        }
+        let (size, native) = egui_ctx.input(|i| {
+            let v = i.viewport();
+            (v.monitor_size, v.native_pixels_per_point)
+        });
+        let Some(size) = size else {
+            return; // not known yet: try the next frame
+        };
+        self.display_logged = true;
+        let scale = native.unwrap_or(1.0);
+        let monitor = crate::sysinfo::DisplayInfo {
+            width: (size.x * scale).round() as u32,
+            height: (size.y * scale).round() as u32,
+            scale,
+            refresh_hz: None,
+            primary: false,
+        };
+        self.ctx.logger.info(format!(
+            "Display: window's monitor only (egui lists no others; primary not reported) | {} | app zoom {:.2}",
+            crate::sysinfo::format_display_line(&[monitor]),
+            egui_ctx.pixels_per_point() / scale,
+        ));
+    }
+}
+
 impl eframe::App for AppShell {
     fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.log_display_once(egui_ctx);
         // The built-in tracker's place, reported to the backend so a
         // phone-triggered update waits for a live putt instead of cutting it
         // off (K2). Reported on change only.
