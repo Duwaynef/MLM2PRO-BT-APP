@@ -1434,6 +1434,14 @@ impl AppShell {
             return; // not known yet: try the next frame
         };
         self.display_logged = true;
+        if let Some(all) = crate::sysinfo::all_monitors() {
+            self.ctx.logger.info(format!(
+                "Display: {} | app zoom {:.2}",
+                crate::sysinfo::format_display_line(&all),
+                egui_ctx.pixels_per_point() / native.unwrap_or(1.0),
+            ));
+            return;
+        }
         let scale = native.unwrap_or(1.0);
         let monitor = crate::sysinfo::DisplayInfo {
             width: (size.x * scale).round() as u32,

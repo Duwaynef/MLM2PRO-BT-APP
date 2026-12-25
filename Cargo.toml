@@ -115,6 +115,11 @@ tray-icon = { version = "0.21", default-features = false }
 windows-sys = { version = "0.52", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
+    # The Display startup line: every monitor with its size, scale and
+    # refresh rate (EnumDisplayMonitors, GetMonitorInfoW, EnumDisplaySettingsW,
+    # GetDpiForMonitor).
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

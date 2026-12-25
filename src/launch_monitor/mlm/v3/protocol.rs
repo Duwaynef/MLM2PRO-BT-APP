@@ -34,6 +34,10 @@ pub enum Command {
     CheckBattery,
     SetSessionInfo,
     ConfigureSleep,
+    /// `GetSleepConfiguration`, wire id 10012: read-only, no data; the answer
+    /// carries `{"SleepSec","TurnOffSec"}`. Sent only under
+    /// `MLM2PRO_QUERY_SLEEP=1`.
+    GetSleep,
     SetClub,
     GetDeviceInfo,
     Pause,
@@ -73,6 +77,7 @@ impl Command {
             Self::StartCameraStream => 10009,
             Self::StopCameraStream => 10010,
             Self::ConfigureSleep => 10011,
+            Self::GetSleep => 10012,
             Self::SetClub => 10021,
             Self::GetDeviceInfo => 10026,
             Self::Pause => 10032,
@@ -100,6 +105,7 @@ impl Command {
             Self::StartCameraStream => "APICommand::StartCameraStream",
             Self::StopCameraStream => "APICommand::StopCameraStream",
             Self::ConfigureSleep => "APICommand::ConfigureSleep",
+            Self::GetSleep => "APICommand::GetSleepConfiguration",
             Self::SetClub => "APICommand::SetGolfClubType",
             Self::GetDeviceInfo => "APICommand::GetDeviceInfo",
             // The name the unit expects for 10032.
@@ -145,6 +151,21 @@ impl Command {
     }
 }
 
+/// Whether the opt-in read-only sleep query is on (`MLM2PRO_QUERY_SLEEP=1`).
+pub fn sleep_query_enabled() -> bool {
+    std::env::var("MLM2PRO_QUERY_SLEEP").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `Sleep configuration (read-only): ...` for an answer's `Data`.
+pub fn sleep_answer_line(data: &Value) -> String {
+    match (data["SleepSec"].as_i64(), data["TurnOffSec"].as_i64()) {
+        (Some(sleep), Some(off)) => {
+            format!("Sleep configuration (read-only): sleep {sleep}s, off {off}s")
+        }
+        _ => "Sleep configuration (read-only): not answered".to_string(),
+    }
+}
+
 /// The documented wire ids (`CommandID = enum & 0xFFFF`). Every one matches
 /// [`Command::id`]; kept here as the cross-check.
 #[cfg(test)]
@@ -165,6 +186,7 @@ mod documented_wire_ids {
             (Command::StartCameraStream, 10009),
             (Command::StopCameraStream, 10010),
             (Command::ConfigureSleep, 10011),
+            (Command::GetSleep, 10012),
             (Command::SetClub, 10021),
             (Command::GetDeviceInfo, 10026),
             (Command::Pause, 10032),
@@ -330,6 +352,8 @@ pub mod event {
     /// right after every shot (the post-shot auto-disarm).
     pub const DEVICE_DISARMED: u16 = 2008;
     pub const SLEEP_MODE: u16 = 2010;
+    /// `APIEvent::SleepConfiguration`: the answer of `GetSleepConfiguration`.
+    pub const SLEEP_CONFIGURATION: u16 = 10010;
     pub const POWER_OFF_MODE: u16 = 2011;
     pub const LOW_BATTERY: u16 = 2012;
     pub const CRITICAL_BATTERY: u16 = 2013;

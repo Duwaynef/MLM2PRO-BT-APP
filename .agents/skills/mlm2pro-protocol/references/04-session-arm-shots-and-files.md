@@ -42,6 +42,7 @@ Command/event IDs, enums, and JSON schemas live in [01-constants-and-schemas.md]
 - **Club info intent:** `SetGolfClubType` (`10021`, encrypted), busy-retry only.
 - **End session intent:** if in session, `EndSession` (`10003`), ≤3 -> clear `inSession`.
 - **Sleep:** `ConfigureSleep` (`10011`, encrypted); `GetSleepConfiguration` (`10012`).
+  **Connector (V3 session):** only under the env var `MLM2PRO_QUERY_SLEEP=1` it sends ONE `GetSleepConfiguration` (`10012`, empty `Data`, 10 s window, read-only) after the session setup and logs `Sleep configuration (read-only): sleep <n>s, off <n>s` or `... not answered`. The answer is read from the command result's `Data` (`{"SleepSec","TurnOffSec"}`) or from event `10010`. It never writes the sleep config. Unverified on hardware: empty `Data` as the payload form (the APK passes `""`), and whether FW 6 answers as a result or as event `10010`.
 - **Simulated trigger:** `SimulateTrigger` (`10020`) sets `triggered`.
 
 ### 1.3 Wire Reply Windows

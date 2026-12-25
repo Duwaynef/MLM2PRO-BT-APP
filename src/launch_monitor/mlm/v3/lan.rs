@@ -675,6 +675,7 @@ pub async fn connect(
             .ok()
     });
     let mut session = Session::new(desired, peer_id);
+    session.set_query_sleep(protocol::sleep_query_enabled());
     // After the CoAP exchange the unit may ignore 6000 for the full 10 s
     // while it answers 10001 within milliseconds: do not wait that long.
     session.set_clock_wait(LAN_CLOCK_WAIT);

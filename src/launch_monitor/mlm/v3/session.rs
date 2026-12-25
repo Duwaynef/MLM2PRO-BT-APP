@@ -265,6 +265,10 @@ pub struct Session {
     /// (2011). Cleared by any command it accepts, by `2007`/`2001` showing
     /// it up, and when the wake goes out.
     sleeping: bool,
+    /// The opt-in read-only sleep query (`MLM2PRO_QUERY_SLEEP=1`): asked
+    /// once per session, never written.
+    query_sleep: bool,
+    sleep_queried: bool,
     /// The attempt of the current Arm intent a wake was sent for.
     woken_attempt: Option<u8>,
     /// The current Arm intent started with a wake: every later attempt gets
@@ -398,6 +402,8 @@ impl Session {
             }),
             last_self_note: None,
             sleeping: false,
+            query_sleep: false,
+            sleep_queried: false,
             woken_attempt: None,
             woke_for_intent: false,
             start_state_seen: false,
@@ -755,6 +761,11 @@ impl Session {
         self.processing.is_some()
     }
 
+    /// Turn the one read-only `GetSleepConfiguration` on for this session.
+    pub fn set_query_sleep(&mut self, on: bool) {
+        self.query_sleep = on;
+    }
+
     pub fn is_setting_up(&self) -> bool {
         !self.handshake.is_empty()
     }
@@ -944,6 +955,9 @@ impl Session {
                             if matches!(step.0, Command::Arm | Command::Disarm) {
                                 self.intent_sent(step.0, now);
                             }
+                            if step.0 == Command::GetSleep {
+                                self.sleep_queried = true;
+                            }
                             if step.0 == Command::Wake {
                                 self.woken_attempt = self.intent_todo(true);
                                 self.woke_for_intent = true;
@@ -1001,6 +1015,9 @@ impl Session {
         }
         if self.end_stale_session {
             return Some((Command::EndSession, Value::Null));
+        }
+        if self.query_sleep && !self.sleep_queried {
+            return Some((Command::GetSleep, Value::Null));
         }
         let desired = &self.desired;
         if let Some((sleep, off)) = desired.sleep {
@@ -1340,6 +1357,7 @@ impl Session {
     fn command_data(&mut self, command: Command, data: &Value, out: &mut Vec<Output>) {
         match command {
             Command::GetDeviceInfo => self.device_info(data, out),
+            Command::GetSleep => out.push(Output::Info(protocol::sleep_answer_line(data))),
             Command::CheckBattery => {
                 let params = DeviceParams::parse(data);
                 self.check_start_state(&params);
@@ -1387,6 +1405,12 @@ impl Session {
                 {
                     self.finish(&pending, None);
                 }
+            }
+            event::SLEEP_CONFIGURATION => {
+                if let Some(pending) = self.pending.take_if(|p| p.command == Command::GetSleep) {
+                    self.finish(&pending, None);
+                }
+                out.push(Output::Info(protocol::sleep_answer_line(&data)));
             }
             event::HEARTBEAT_SIGNAL => self.on_heartbeat(),
             event::DEVICE_INFO => self.device_info(&data, &mut out),
@@ -1579,6 +1603,9 @@ impl Session {
                 out.push(notice(
                     "The launch monitor did not get ready. Click ARM to try again.",
                 ));
+            }
+            if pending.command == Command::GetSleep {
+                out.push(Output::Info(protocol::sleep_answer_line(&Value::Null)));
             }
             self.finish(&pending, Some(-1));
             // A silent 6000 never skips 4029 (SetPartnerId): 10001 on a
@@ -3603,6 +3630,78 @@ mod tests {
             arm_requests: 2,
             ..arm_wish()
         }
+    }
+
+    /// Run the setup, answering everything with success; a `10012` gets the
+    /// unit's sleep answer. The command ids sent and the info lines logged.
+    fn run_with_sleep_answer(talk: &mut Talk) -> (Vec<u64>, Vec<String>) {
+        let mut ids = Vec::new();
+        let mut notes = Vec::new();
+        for _ in 0..4 {
+            while let Some(command) = talk.sent() {
+                let id = command["CommandID"].as_u64().unwrap();
+                ids.push(id);
+                let outputs = if id == 4029 {
+                    talk.receive(&fixtures::event(9040, Value::Null))
+                } else if id == 10012 {
+                    talk.answer(&command, 0, json!({"SleepSec": 300, "TurnOffSec": 600}))
+                } else {
+                    talk.answer(&command, 0, Value::Null)
+                };
+                notes.extend(lines(&outputs));
+            }
+            notes.extend(lines(&talk.wait(1_000)));
+        }
+        (ids, notes)
+    }
+
+    /// Opt in: the read-only query goes out once after the setup, the answer
+    /// is logged, and no ConfigureSleep is sent by it. Not opted in: nothing.
+    #[test]
+    fn the_sleep_query_is_read_only_once_and_opt_in() {
+        let mut talk = Talk::new(desired());
+        talk.session.set_query_sleep(true);
+        let (ids, notes) = run_with_sleep_answer(&mut talk);
+        assert_eq!(ids.iter().filter(|i| **i == 10012).count(), 1, "{ids:?}");
+        assert!(
+            !ids.contains(&10011),
+            "never writes the sleep config: {ids:?}"
+        );
+        assert!(
+            notes.contains(&"Sleep configuration (read-only): sleep 300s, off 600s".to_string()),
+            "{notes:?}"
+        );
+
+        let mut talk = Talk::new(desired());
+        let (ids, notes) = run_with_sleep_answer(&mut talk);
+        assert!(!ids.contains(&10012) && !ids.contains(&10011), "{ids:?}");
+        assert!(!notes.iter().any(|n| n.contains("Sleep configuration")));
+    }
+
+    /// No answer within the window: one "not answered" line, no retry.
+    #[test]
+    fn an_unanswered_sleep_query_says_so_and_is_not_repeated() {
+        let mut talk = Talk::new(desired());
+        talk.session.set_query_sleep(true);
+        let mut ids = Vec::new();
+        let mut notes = Vec::new();
+        for _ in 0..30 {
+            while let Some(command) = talk.sent() {
+                let id = command["CommandID"].as_u64().unwrap();
+                ids.push(id);
+                if id == 4029 {
+                    talk.receive(&fixtures::event(9040, Value::Null));
+                } else if id != 10012 {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+            notes.extend(lines(&talk.wait(1_000)));
+        }
+        assert_eq!(ids.iter().filter(|i| **i == 10012).count(), 1, "{ids:?}");
+        assert!(
+            notes.contains(&"Sleep configuration (read-only): not answered".to_string()),
+            "{notes:?}"
+        );
     }
 
     fn arm_wish() -> Desired {

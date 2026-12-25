@@ -69,6 +69,115 @@ pub fn format_display_line(monitors: &[DisplayInfo]) -> String {
     )
 }
 
+/// `MONITORINFOF_PRIMARY` of the Win32 `MONITORINFO.dwFlags`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MONITOR_PRIMARY_FLAG: u32 = 1;
+
+/// One monitor from what Windows reports, as plain numbers (kept apart from
+/// the Win32 calls so it is tested on every OS): `pels` is the panel's
+/// current mode in physical pixels, `rect` the monitor rectangle the window
+/// system uses (it is the same size as `pels` for a DPI-aware process), `dpi`
+/// the effective DPI (96 = 100 %), `hz` the mode's refresh rate (0 =
+/// unknown), `flags` `MONITORINFO.dwFlags`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn monitor_from_raw(
+    pels: (u32, u32),
+    rect: (i32, i32),
+    dpi: Option<u32>,
+    hz: u32,
+    flags: u32,
+) -> DisplayInfo {
+    let scale = match dpi {
+        Some(dpi) if dpi > 0 => dpi as f32 / 96.0,
+        _ if rect.0 > 0 && pels.0 > 0 => pels.0 as f32 / rect.0 as f32,
+        _ => 1.0,
+    };
+    DisplayInfo {
+        width: pels.0,
+        height: pels.1,
+        scale,
+        // 0 and 1 are the "hardware default" values of dmDisplayFrequency.
+        refresh_hz: (hz > 1).then_some(hz as f32),
+        primary: flags & MONITOR_PRIMARY_FLAG != 0,
+    }
+}
+
+/// Every monitor the system has. Only Windows lists them (Win32); elsewhere
+/// the window's own monitor is all the app knows (`None`). Never a name, a
+/// serial or any EDID data: the device name Windows hands back is used only
+/// to ask for that monitor's mode and is dropped.
+pub fn all_monitors() -> Option<Vec<DisplayInfo>> {
+    #[cfg(windows)]
+    {
+        windows_monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_monitors() -> Option<Vec<DisplayInfo>> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+        ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(data as *mut Vec<DisplayInfo>);
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut _) == 0 {
+            return 1;
+        }
+        let rc = info.monitorInfo.rcMonitor;
+        let rect = (rc.right - rc.left, rc.bottom - rc.top);
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let have_mode =
+            EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0;
+        let (pels, hz) = if have_mode {
+            (
+                (mode.dmPelsWidth, mode.dmPelsHeight),
+                mode.dmDisplayFrequency,
+            )
+        } else {
+            ((rect.0.max(0) as u32, rect.1.max(0) as u32), 0)
+        };
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        let dpi = (GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0)
+            .then_some(dpi_x);
+        list.push(monitor_from_raw(
+            pels,
+            rect,
+            dpi,
+            hz,
+            info.monitorInfo.dwFlags,
+        ));
+        1
+    }
+
+    let mut list: Vec<DisplayInfo> = Vec::new();
+    // SAFETY: `collect` only runs inside this call and `list` outlives it.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            0, // HDC is an isize in windows-sys 0.52: 0 = the whole virtual screen
+            std::ptr::null(),
+            Some(collect),
+            &mut list as *mut Vec<DisplayInfo> as LPARAM,
+        )
+    };
+    (ok != 0 && !list.is_empty()).then_some(list)
+}
+
 fn unknown_or(value: String) -> String {
     if value.trim().is_empty() {
         "unknown".to_string()
@@ -738,6 +847,44 @@ mod tests {
             "1 monitor | 1920x1080 px, scale 1.00, refresh unknown"
         );
         assert_eq!(format_display_line(&[]), "no monitor information");
+    }
+
+    #[test]
+    fn a_windows_monitor_reading_becomes_a_display_entry() {
+        // 4K at 150 %, 60 Hz, primary.
+        let m = monitor_from_raw((3840, 2160), (3840, 2160), Some(144), 60, 1);
+        assert_eq!(m, mon(3840, 2160, 1.5, Some(60.0), true));
+        // Not DPI aware: the rectangle is the scaled size; no DPI answer.
+        let m = monitor_from_raw((3840, 2160), (2560, 1440), None, 144, 0);
+        assert_eq!(m, mon(3840, 2160, 1.5, Some(144.0), false));
+        // "Hardware default" frequencies (0, 1) mean unknown.
+        assert_eq!(
+            monitor_from_raw((1920, 1080), (1920, 1080), Some(96), 1, 0).refresh_hz,
+            None
+        );
+        assert_eq!(
+            monitor_from_raw((1920, 1080), (1920, 1080), Some(96), 0, 0).refresh_hz,
+            None
+        );
+        // Nothing usable: scale 1.
+        assert_eq!(monitor_from_raw((0, 0), (0, 0), None, 0, 0).scale, 1.0);
+        // The whole line, three monitors, one primary.
+        let line = format_display_line(&[
+            monitor_from_raw((2560, 1440), (2560, 1440), Some(96), 144, 1),
+            monitor_from_raw((1920, 1080), (1920, 1080), Some(96), 60, 0),
+            monitor_from_raw((1920, 1080), (1920, 1080), Some(120), 60, 0),
+        ]);
+        assert!(
+            line.starts_with("3 monitors | 2560x1440 px, scale 1.00, 144 Hz, primary"),
+            "{line}"
+        );
+        assert!(line.ends_with("1920x1080 px, scale 1.25, 60 Hz"), "{line}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_lists_every_monitor() {
+        assert!(all_monitors().is_none());
     }
 
     #[test]

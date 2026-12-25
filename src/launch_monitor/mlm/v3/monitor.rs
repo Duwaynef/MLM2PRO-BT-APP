@@ -590,9 +590,9 @@ impl Shared {
                         info.api_version.as_deref().unwrap_or("?"),
                         serial.as_deref().unwrap_or(""),
                     ),
-                    // The "MLM2XPRO: " / "MLM2PRO: " prefixes in this file are
-                    // fixed brand tags shared by both units' V3 code; they are
-                    // not the connected unit's identity.
+                    // The "MLM2XPRO: " tag in this file's lines is a template: the
+                    // brand of the connected unit (`V3Identity::brand`) replaces
+                    // it on the way out, so an MLM2PRO's log says "MLM2PRO: ".
                     None => self.log_line(LogLevel::Info, &format!("MLM2XPRO: {info:?}")),
                 }
                 let firmware = info.firmware.clone().unwrap_or_default();
@@ -734,7 +734,7 @@ impl Shared {
                 if self.is_ball_view_camera(camera) {
                     self.log_line(
                         LogLevel::Info,
-                        &format!("MLM2PRO: ball position video: the unit refused the camera start: {text}"),
+                        &format!("MLM2XPRO: ball position video: the unit refused the camera start: {text}"),
                     );
                 }
                 if self.retry_camera_start(camera, &text) {
@@ -983,7 +983,7 @@ impl Shared {
         self.log_line(
             LogLevel::Info,
             &format!(
-                "MLM2PRO: camera start refused for the unit's state (CameraId={camera}); \
+                "MLM2XPRO: camera start refused for the unit's state (CameraId={camera}); \
                  try {attempt} of {CAMERA_RETRIES} in {} s",
                 delay.as_secs()
             ),
@@ -1003,7 +1003,9 @@ impl Shared {
             if still_wanted && !shared.ctx.has_camera_stream(camera) {
                 shared.log_line(
                     LogLevel::Info,
-                    &format!("MLM2PRO: camera start (CameraId={camera}) sent again, try {attempt}"),
+                    &format!(
+                        "MLM2XPRO: camera start (CameraId={camera}) sent again, try {attempt}"
+                    ),
                 );
                 shared.request_camera(true, camera);
             }
@@ -1040,7 +1042,7 @@ impl Shared {
         if self.is_ball_view_camera(info.camera_id) {
             self.log_line(
                 LogLevel::Info,
-                "MLM2PRO: ball position video: the unit accepted the camera start",
+                "MLM2XPRO: ball position video: the unit accepted the camera start",
             );
         }
         let ip = self.lan_ip();
@@ -1096,7 +1098,7 @@ impl Shared {
         self.log_line(
             LogLevel::Info,
             &format!(
-                "MLM2PRO: ball position video: camera {} requested (CameraId={CAMERA_DISARMED})",
+                "MLM2XPRO: ball position video: camera {} requested (CameraId={CAMERA_DISARMED})",
                 if start { "start" } else { "stop" }
             ),
         );
@@ -1582,7 +1584,9 @@ impl V3Monitor {
         match result {
             Ok(()) => trace.summary(&AttemptOutcome::Ended("connected over Bluetooth".into())),
             Err(e) => {
-                trace.log(
+                brand_log(
+                    self.shared.identity(),
+                    &trace,
                     LogLevel::Warning,
                     &format!("MLM2XPRO: not connected - {e:#}"),
                 );
@@ -1656,7 +1660,9 @@ impl V3Monitor {
         // A successful start leaves the summary to the conversation task,
         // which ends it when the link does.
         if let Err(e) = result {
-            trace.log(
+            brand_log(
+                self.shared.identity(),
+                &trace,
                 LogLevel::Warning,
                 &format!("MLM2XPRO: not connected - {e:#}"),
             );
@@ -1695,14 +1701,23 @@ impl V3Monitor {
                 .await
                 .and_then(|name| bootstrap::extract_serial_from_device_name(&name));
         }
-        note_v3_marker(found.peripheral.characteristics().iter(), trace);
-        trace_gatt_map(&found.peripheral, trace);
+        note_v3_marker(
+            self.shared.identity(),
+            found.peripheral.characteristics().iter(),
+            trace,
+        );
+        trace_gatt_map(self.shared.identity(), &found.peripheral, trace);
         self.set_text(MonitorLinkState::Connecting, "PROVISIONING WI-FI");
         // The vendor runs the same handshake before its ConnectNetwork; the
         // join path builds it from the session's one builder.
         let peer_id = protocol::peer_id()
             .inspect_err(|e| {
-                trace.log(LogLevel::Error, &format!("MLM2XPRO: no partner id - {e:#}"));
+                brand_log(
+                    self.shared.identity(),
+                    trace,
+                    LogLevel::Error,
+                    &format!("MLM2XPRO: no partner id - {e:#}"),
+                );
             })
             .ok();
         // The cached cloud profile's comm key for this serial: the unit
@@ -1830,7 +1845,9 @@ impl V3Monitor {
         };
         // A successful start leaves the summary to the conversation task.
         if let Err(e) = result {
-            trace.log(
+            brand_log(
+                self.shared.identity(),
+                &trace,
                 LogLevel::Warning,
                 &format!("MLM2XPRO: not connected - {e:#}"),
             );
@@ -2010,7 +2027,9 @@ impl V3Monitor {
             trace.add_secret(known, "serial");
             shared.set_serial(Some(known.clone()));
         }
-        trace.log(
+        brand_log(
+            self.shared.identity(),
+            trace,
             LogLevel::Info,
             &format!("MLM2XPRO: connecting to a unit ({strength:?})"),
         );
@@ -2024,8 +2043,12 @@ impl V3Monitor {
                 serial = serial.or_else(|| bootstrap::extract_serial_from_device_name(&name));
             }
         }
-        note_v3_marker(peripheral.characteristics().iter(), trace);
-        trace_gatt_map(&peripheral, trace);
+        note_v3_marker(
+            self.shared.identity(),
+            peripheral.characteristics().iter(),
+            trace,
+        );
+        trace_gatt_map(self.shared.identity(), &peripheral, trace);
         self.set_text(MonitorLinkState::Connecting, "SETTING UP CONNECTION");
 
         // What the unit advertises and offers, once per attempt. The full GATT
@@ -2056,10 +2079,16 @@ impl V3Monitor {
 
         let peer_id = protocol::peer_id()
             .inspect_err(|e| {
-                trace.log(LogLevel::Error, &format!("MLM2XPRO: no partner id - {e:#}"))
+                brand_log(
+                    self.shared.identity(),
+                    trace,
+                    LogLevel::Error,
+                    &format!("MLM2XPRO: no partner id - {e:#}"),
+                )
             })
             .ok();
         let mut session = Session::new(shared.desired(), peer_id);
+        session.set_query_sleep(protocol::sleep_query_enabled());
         // The authentication walk: the same forms as the LAN, the cloud
         // profile's keys first (the 2026-12-22 log: the unit takes the
         // profile's keys under the static key and refuses the factory
@@ -2171,6 +2200,11 @@ fn marker_offered<'a>(characteristics: impl IntoIterator<Item = &'a Characterist
 /// response). The serial inside it is masked in the trace and remembered,
 /// exactly as when the advertisement carries it; the name itself is never
 /// logged.
+/// Log one line to the attempt's trace with the unit's own brand tag.
+fn brand_log(identity: V3Identity, trace: &TraceLog, level: LogLevel, text: &str) {
+    trace.log(level, &identity.brand(text));
+}
+
 async fn recover_gap_name(
     peripheral: &Peripheral,
     shared: &Shared,
@@ -2181,7 +2215,9 @@ async fn recover_gap_name(
         trace.add_secret(&serial, "serial");
         shared.set_serial(Some(serial));
     }
-    trace.log(
+    brand_log(
+        shared.identity(),
+        trace,
         LogLevel::Info,
         "MLM2XPRO: unit name read from the GAP Device Name (nameless advertisement)",
     );
@@ -2189,11 +2225,14 @@ async fn recover_gap_name(
 }
 
 fn note_v3_marker<'a>(
+    identity: V3Identity,
     characteristics: impl IntoIterator<Item = &'a Characteristic>,
     trace: &TraceLog,
 ) {
     if !marker_offered(characteristics) {
-        trace.log(
+        brand_log(
+            identity,
+            trace,
             LogLevel::Info,
             "MLM2XPRO: V3 marker characteristic not offered by this unit; \
              continuing with command/event/heartbeat",
@@ -2204,14 +2243,16 @@ fn note_v3_marker<'a>(
 /// What the GATT map looks like after discovery: one line per service, every
 /// characteristic with its properties, so the next log says exactly what the
 /// unit offers. UUIDs and properties are protocol constants, never unit data.
-fn trace_gatt_map(peripheral: &Peripheral, trace: &TraceLog) {
+fn trace_gatt_map(identity: V3Identity, peripheral: &Peripheral, trace: &TraceLog) {
     for service in peripheral.services() {
         let characteristics: Vec<String> = service
             .characteristics
             .iter()
             .map(|c| format!("{} [{:?}]", c.uuid, c.properties))
             .collect();
-        trace.log(
+        brand_log(
+            identity,
+            trace,
             LogLevel::Trace,
             &format!(
                 "MLM2XPRO: service {}: {}",
@@ -2507,7 +2548,7 @@ impl LiveVideoSource for V3Monitor {
         self.shared.want_camera(camera_id, true);
         self.shared.log_line(
             LogLevel::Info,
-            &format!("MLM2PRO: camera start requested (CameraId={camera_id})"),
+            &format!("MLM2XPRO: camera start requested (CameraId={camera_id})"),
         );
         self.shared.request_camera(true, camera_id);
     }
@@ -2925,6 +2966,48 @@ mod tests {
             crate::open_connect::RESULT_SUCCESS,
         );
         assert_eq!(record.club, "PT");
+    }
+
+    /// The log's brand tag is the connected unit's: an MLM2PRO identity writes
+    /// "MLM2PRO: ", an MLM2XPRO identity "MLM2XPRO: ", whichever tag the
+    /// source line carries.
+    #[tokio::test]
+    async fn the_log_tag_is_the_units_own_brand() {
+        for (identity, tag) in [
+            (V3Identity::Mlm2Pro, "MLM2PRO: "),
+            (V3Identity::Mlm2xPro, "MLM2XPRO: "),
+        ] {
+            let f = Fixture::new();
+            let (event_tx, _events) = mpsc::unbounded_channel();
+            let engine = V3Monitor::with_identity(
+                MonitorServices {
+                    ctx: f.ctx.clone(),
+                    event_tx,
+                },
+                identity,
+            );
+            engine
+                .shared
+                .log_line(LogLevel::Info, "MLM2XPRO: tag probe one");
+            engine
+                .shared
+                .log_line(LogLevel::Info, "MLM2XPRO: ball position video: probe two");
+            let log = f.ctx.logger.snapshot_arc().to_string();
+            assert!(
+                log.contains(&format!("{tag}tag probe one")),
+                "{identity:?}: {log}"
+            );
+            assert!(
+                log.contains(&format!("{tag}ball position video: probe two")),
+                "{identity:?}: {log}"
+            );
+            let other = if tag == "MLM2PRO: " {
+                "MLM2XPRO: "
+            } else {
+                "MLM2PRO: "
+            };
+            assert!(!log.contains(&format!("{other}tag probe")), "{log}");
+        }
     }
 
     /// The MLM2PRO does not putt even on FW6: `"PT"` continues to ride as `"DR"`,

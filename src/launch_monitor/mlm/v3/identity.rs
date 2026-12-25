@@ -46,13 +46,21 @@ impl V3Identity {
         }
     }
 
-    /// The engine's lines and notices are written for the MLM2XPRO; for an
-    /// MLM2PRO the model name in them is the MLM2PRO's.
-    pub fn brand(self, text: &str) -> String {
+    /// The unit's own brand: the tag its log lines start with. (`FW6` is
+    /// the neutral tag for code that runs before any identity is known.)
+    pub fn tag(self) -> &'static str {
         match self {
-            Self::Mlm2xPro => text.to_string(),
-            Self::Mlm2Pro => text.replace("MLM2XPRO", "MLM2PRO"),
+            Self::Mlm2xPro => "MLM2XPRO",
+            Self::Mlm2Pro => "MLM2PRO",
         }
+    }
+
+    /// The engine's lines and notices are written with "MLM2XPRO" as a
+    /// template word; this puts the connected unit's real brand in it, so a
+    /// log never reads as the wrong device. Every line of the V3 engine goes
+    /// through here (or through `Shared::log_line`, which calls it).
+    pub fn brand(self, text: &str) -> String {
+        text.replace("MLM2XPRO", self.tag())
     }
 
     /// The V3 transport: the MLM2XPRO's own setting, or the one the user
@@ -365,6 +373,9 @@ mod tests {
             Some("xpro")
         );
         assert_eq!(xpro.brand("MLM2XPRO: x"), "MLM2XPRO: x");
+        assert_eq!(V3Identity::Mlm2Pro.brand("MLM2XPRO: x"), "MLM2PRO: x");
+        assert_eq!(V3Identity::Mlm2Pro.tag(), "MLM2PRO");
+        assert_eq!(V3Identity::Mlm2xPro.tag(), "MLM2XPRO");
     }
 
     #[test]
