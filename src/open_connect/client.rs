@@ -2346,8 +2346,8 @@ impl OpenConnectManager {
         }
         // Reconnect may have landed on a different target (such as Pureplay
         // over OpenConnect): rebuild the payload against the active target.
-        let pretend_sgo = self.ctx.get_settings().open_connect.pretend_sgo
-            && !self.ctx.tournament_active();
+        let pretend_sgo =
+            self.ctx.get_settings().open_connect.pretend_sgo && !self.ctx.tournament_active();
         let Some(payload) = self.resolve_shot_payload(&msg, pretend_sgo) else {
             return;
         };

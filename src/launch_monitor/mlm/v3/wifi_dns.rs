@@ -130,7 +130,12 @@ mod tests {
     use super::*;
 
     /// A response with PTR -> SRV -> A for an arbitrary `service`.
-    fn sample_service_response(service: &str, instance: &str, target: &str, ip: [u8; 4]) -> Vec<u8> {
+    fn sample_service_response(
+        service: &str,
+        instance: &str,
+        target: &str,
+        ip: [u8; 4],
+    ) -> Vec<u8> {
         let instance_fqdn = format!("{instance}.{service}");
         let target_fqdn = format!("{target}.local");
         let mut out = Vec::new();
@@ -234,8 +239,12 @@ mod tests {
 
     #[test]
     fn unrelated_services_and_unknown_instances_are_ignored() {
-        let other_service =
-            sample_service_response("_http._tcp.local", "MLM2-M2X001", "printer", [192, 168, 1, 9]);
+        let other_service = sample_service_response(
+            "_http._tcp.local",
+            "MLM2-M2X001",
+            "printer",
+            [192, 168, 1, 9],
+        );
         let unknown_instance =
             sample_response_with("LivingRoomSpeaker", "speaker", [192, 168, 1, 10]);
         let mut records = parse_records(&other_service);

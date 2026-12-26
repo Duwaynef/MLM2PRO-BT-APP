@@ -1663,20 +1663,8 @@ impl ReplayPlayer {
     /// decoders (nominal end, pump `Finished`, or an earlier clip EOF).
     pub(crate) fn should_restart_from_zero(&self) -> bool {
         let dual = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
-        let a_done = matches!(self.pump_a.status(), PumpStatus::Finished);
-        let b_done = matches!(self.pump_b.status(), PumpStatus::Finished);
-        let pumps_done = if dual {
-            // A pump with no clip is stopped, never started (`start_pumps`
-            // stops it): `Stopped` is the "not present" status.
-            let a_present = !matches!(self.pump_a.status(), PumpStatus::Stopped);
-            let b_present = !matches!(self.pump_b.status(), PumpStatus::Stopped);
-            (a_present || b_present) && (!a_present || a_done) && (!b_present || b_done)
-        } else {
-            a_done
-        };
-        self.reached_eof
-            || self.timeline.position >= self.timeline.duration
-            || pumps_done
+        let pumps_done = pumps_done(dual, &self.pump_a.status(), &self.pump_b.status());
+        self.reached_eof || self.timeline.position >= self.timeline.duration || pumps_done
     }
 
     /// `true` while decoders are actively producing frames or waiting for a
@@ -3116,8 +3104,42 @@ impl ReplayPlayer {
     }
 }
 
+/// Whether the present clip(s) finished. A pump with no clip is stopped,
+/// never started (`start_pumps` stops it): `Stopped` is "not present". A
+/// single clip looks at pump A only; dual waits for every present pump.
+fn pumps_done(dual: bool, a: &PumpStatus, b: &PumpStatus) -> bool {
+    let a_done = matches!(a, PumpStatus::Finished);
+    let b_done = matches!(b, PumpStatus::Finished);
+    if dual {
+        let a_present = !matches!(a, PumpStatus::Stopped);
+        let b_present = !matches!(b, PumpStatus::Stopped);
+        (a_present || b_present) && (!a_present || a_done) && (!b_present || b_done)
+    } else {
+        a_done
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// R7: a single clip restarts when pump A finished (a stopped pump B is
+    /// "not present"); dual waits for every present pump.
+    #[test]
+    fn pumps_done_follows_the_present_clips() {
+        use PumpStatus::{Finished, Running, Stopped};
+        // Single clip (Compare/SideBySide with only one clip present).
+        assert!(pumps_done(true, &Finished, &Stopped));
+        assert!(pumps_done(true, &Stopped, &Finished));
+        assert!(!pumps_done(true, &Running, &Stopped));
+        assert!(!pumps_done(true, &Stopped, &Stopped));
+        // Two clips: both must be finished.
+        assert!(!pumps_done(true, &Finished, &Running));
+        assert!(!pumps_done(true, &Running, &Finished));
+        assert!(pumps_done(true, &Finished, &Finished));
+        // Not dual: pump A alone.
+        assert!(pumps_done(false, &Finished, &Running));
+        assert!(!pumps_done(false, &Running, &Finished));
+    }
+
     use super::*;
     use crate::measurement::ShotRecord;
     use std::time::SystemTime;

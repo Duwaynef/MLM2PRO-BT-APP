@@ -545,10 +545,7 @@ impl BluetoothManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .should_clear("Service discovery timed out");
-            if should_clear
-                && !self.search_cancelled()
-                && !self.is_connected().await
-            {
+            if should_clear && !self.search_cancelled() && !self.is_connected().await {
                 crate::ble::clear_bluez_cache(&mac, &self.ctx.logger).await;
                 if !self.search_cancelled() {
                     self.ctx.set_lm_status("LOOKING FOR DEVICES");

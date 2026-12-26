@@ -522,6 +522,11 @@ impl TextEdits {
             .map_or_else(|| live.to_string(), |edit| edit.text.clone())
     }
 
+    /// Whether the field has text being edited (even an emptied box).
+    pub fn is_editing(&self, id: &str) -> bool {
+        self.edits.contains_key(&Self::id(id))
+    }
+
     /// Put `text` into a field being edited (a Wi-Fi scan result), without
     /// touching the settings.
     pub fn fill(&mut self, id: &str, text: &str) {
@@ -1907,8 +1912,8 @@ mod tests {
             // The same resolver the restore hover uses: the update channel is
             // absent from the default file on purpose (unset follows the
             // build), and restores to null.
-            let default = default_of(defaults, path)
-                .unwrap_or_else(|| panic!("{path}: no default value"));
+            let default =
+                default_of(defaults, path).unwrap_or_else(|| panic!("{path}: no default value"));
             assert_eq!(
                 readable_value(path, default, ""),
                 shown(path, default),

@@ -1149,7 +1149,13 @@ pub(crate) fn palette_dto(p: &crate::ui::theme::Palette) -> PaletteDto {
             .iter()
             .map(|(_, ink)| *ink)
             .chain([crate::ui::theme::on_idle(p), crate::ui::theme::on_danger(p)])
-            .map(|ink| if ink == egui::Color32::WHITE { 'w' } else { 'b' })
+            .map(|ink| {
+                if ink == egui::Color32::WHITE {
+                    'w'
+                } else {
+                    'b'
+                }
+            })
             .collect(),
         good_text: hex(lift(p.good)),
         warning_text: hex(lift(p.warning)),
@@ -1189,7 +1195,10 @@ fn theme_dto(settings: &AppSettings) -> ThemeDto {
             .iter()
             .zip(crate::ui::theme::category_tiles(&palette))
             .flat_map(|(name, (fill, ink))| {
-                [(format!("cat_{name}"), hex(fill)), (format!("cat_{name}_ink"), hex(ink))]
+                [
+                    (format!("cat_{name}"), hex(fill)),
+                    (format!("cat_{name}_ink"), hex(ink)),
+                ]
             })
             .collect(),
     }

@@ -2436,7 +2436,10 @@ mod tests {
     fn all_distinct(name: &str, colors: &[egui::Color32], min: i32) {
         for (i, a) in colors.iter().enumerate() {
             for (j, b) in colors.iter().enumerate().skip(i + 1) {
-                assert!(dist(*a, *b) >= min, "{name}: marks {i} and {j}: {a:?} {b:?}");
+                assert!(
+                    dist(*a, *b) >= min,
+                    "{name}: marks {i} and {j}: {a:?} {b:?}"
+                );
             }
         }
     }
@@ -2503,7 +2506,10 @@ mod tests {
             }
         }
         assert!(impact_seen.windows(2).any(|w| w[0] != w[1]), "impact marks");
-        assert!(putting_seen.windows(2).any(|w| w[0] != w[1]), "putting marks");
+        assert!(
+            putting_seen.windows(2).any(|w| w[0] != w[1]),
+            "putting marks"
+        );
         assert!(group_seen.windows(2).any(|w| w[0] != w[1]), "metric groups");
         assert!(idle_seen.windows(2).any(|w| w[0] != w[1]), "idle grey");
         let dark = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);

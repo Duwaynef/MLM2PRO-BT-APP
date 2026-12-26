@@ -232,14 +232,10 @@ pub fn draw_tile(
         if pts.len() > 1 {
             painter.add(egui::Shape::line(
                 pts,
-                egui::Stroke::new(
-                    (1.5 * scale).clamp(1.0, 2.5),
-                    marks.trail(),
-                ),
+                egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), marks.trail()),
             ));
         }
-        let stroke =
-            egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.ball);
+        let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.ball);
         for f in &visible {
             let Some(b) = f.ball else { continue };
             let c = at(b.u, b.v);
@@ -268,10 +264,7 @@ pub fn draw_tile(
                     pts.push(pts[0]); // closed
                     painter.add(egui::Shape::line(
                         pts,
-                        egui::Stroke::new(
-                            (2.0 * scale).clamp(1.0, 3.0),
-                            marks.contour,
-                        ),
+                        egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.contour),
                     ));
                 }
                 // The head reaches the toe and the joint, as the unit sees

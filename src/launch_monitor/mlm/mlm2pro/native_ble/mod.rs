@@ -551,10 +551,7 @@ impl NativeWifiManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .should_clear("Service discovery timed out");
-            if should_clear
-                && !self.is_cancelled_for(my_gen)
-                && !self.any_transport_connected()
-            {
+            if should_clear && !self.is_cancelled_for(my_gen) && !self.any_transport_connected() {
                 crate::ble::clear_bluez_cache(&mac, &self.ctx.logger).await;
                 if !self.is_cancelled_for(my_gen) {
                     self.ctx.set_lm_status("LOOKING FOR DEVICES");

@@ -210,6 +210,9 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Repository variable; empty (unset) fails closed. Set to 1 only to allow
+          # the unpinned `latest`/API fallbacks.
+          ALLOW_UNPINNED_FFMPEG: ${{ vars.ALLOW_UNPINNED_FFMPEG }}
         run: |
           $ProgressPreference = 'SilentlyContinue'
           # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
@@ -217,9 +220,10 @@ jobs:
           # Upstream retention keeps the last build of each month for two years (plus
           # the last 14 daily builds), so a month-end pin outlives the daily builds.
           # The floating `latest` tag was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here — but it is tried again in case it
-          # comes back; if both fail, the newest release's win64 LGPL (non-shared)
-          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # and release run 51599626246 died here. The build fails closed if the pinned
+          # download fails; only with the repository variable ALLOW_UNPINNED_FFMPEG=1
+          # are `latest`, then the newest release's win64 LGPL (non-shared) asset
+          # from the API, tried as unpinned fallbacks. The repo moved from BtbN/FFmpeg-
           # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
           $pinned = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-win64-lgpl.zip"
           $latest = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
@@ -294,6 +298,9 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Repository variable; empty (unset) fails closed. Set to 1 only to allow
+          # the unpinned `latest`/API fallbacks.
+          ALLOW_UNPINNED_FFMPEG: ${{ vars.ALLOW_UNPINNED_FFMPEG }}
         run: |
           set -euo pipefail
           # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
@@ -301,9 +308,10 @@ jobs:
           # Upstream retention keeps the last build of each month for two years (plus
           # the last 14 daily builds), so a month-end pin outlives the daily builds.
           # The floating `latest` tag was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here — but it is tried again in case it
-          # comes back; if both fail, the newest release's linux64 LGPL (non-shared)
-          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # and release run 51599626246 died here. The build fails closed if the pinned
+          # download fails; only with the repository variable ALLOW_UNPINNED_FFMPEG=1
+          # are `latest`, then the newest release's linux64 LGPL (non-shared) asset
+          # from the API, tried as unpinned fallbacks. The repo moved from BtbN/FFmpeg-
           # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
           pinned="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-linux64-lgpl.tar.xz"
           latest="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz"

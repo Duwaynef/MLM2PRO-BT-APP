@@ -980,7 +980,11 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             let version = updates::current_version_display();
             if updates::is_preview_build() {
                 theme::pill(ui, &version, palette.accent);
-                theme::pill(ui, "Preview Build", theme::idle(&theme::Palette::of(ui.ctx())));
+                theme::pill(
+                    ui,
+                    "Preview Build",
+                    theme::idle(&theme::Palette::of(ui.ctx())),
+                );
             } else {
                 theme::pill(ui, &format!("v{version}"), palette.accent);
             }
@@ -1099,7 +1103,11 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
                 theme::pill(ui, "Update Available", theme::error(ui.ctx()));
                 ui.label(format!("{} has been released.", update.tag_name));
                 if update.is_prerelease {
-                    theme::pill(ui, "Preview Build", theme::idle(&theme::Palette::of(ui.ctx())));
+                    theme::pill(
+                        ui,
+                        "Preview Build",
+                        theme::idle(&theme::Palette::of(ui.ctx())),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -1129,7 +1137,11 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
             // The channel is empty, which is not "up to date": the app says
             // what the channel holds.
             ui.horizontal_wrapped(|ui| {
-                theme::pill(ui, "Stable Channel", theme::idle(&theme::Palette::of(ui.ctx())));
+                theme::pill(
+                    ui,
+                    "Stable Channel",
+                    theme::idle(&theme::Palette::of(ui.ctx())),
+                );
                 ui.label("No stable release yet.");
             });
         }

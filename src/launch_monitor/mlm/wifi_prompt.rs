@@ -955,6 +955,40 @@ mod tests {
         assert_eq!(t.sent(), ["Monitor(Disconnect)"]);
     }
 
+    /// R3: a stale prompt (its reason is gone) never drops a Bluetooth link
+    /// a camera link is up on; a scan-only link is still cleaned up.
+    #[test]
+    fn a_stale_prompt_keeps_a_camera_link_but_cleans_up_a_scan_only_link() {
+        let mut t = Test::new("stale");
+        t.ctx.set_native_rhost_connected(true);
+        let mut prompt = WifiPrompt {
+            scanned: true,
+            ..Default::default()
+        };
+        let state = t.ctx.snapshot();
+        let cx = MonitorUiContext {
+            ctx: &t.ctx,
+            state: &state,
+        };
+        assert!(matches!(
+            frame(&mut prompt, &t.egui, &cx, false),
+            PromptFrame::Stale
+        ));
+        assert!(t.sent().is_empty(), "camera link up: no Disconnect");
+
+        t.ctx.set_native_rhost_connected(false);
+        let state = t.ctx.snapshot();
+        let cx = MonitorUiContext {
+            ctx: &t.ctx,
+            state: &state,
+        };
+        assert!(matches!(
+            frame(&mut prompt, &t.egui, &cx, false),
+            PromptFrame::Stale
+        ));
+        assert_eq!(t.sent(), ["Monitor(Disconnect)"]);
+    }
+
     #[test]
     fn what_the_unit_would_refuse_cannot_be_saved() {
         let mut prompt = WifiPrompt {

@@ -950,8 +950,7 @@ fn cap_line(
     // SAFETY: stream_modes checked the block is at least this struct and
     // GetStreamCaps just filled it.
     let range = unsafe {
-        let caps_struct =
-            ptr::read_unaligned(caps.as_ptr().cast::<VIDEO_STREAM_CONFIG_CAPS>());
+        let caps_struct = ptr::read_unaligned(caps.as_ptr().cast::<VIDEO_STREAM_CONFIG_CAPS>());
         format!(
             "caps min {}, max {}",
             caps_struct.MinFrameInterval, caps_struct.MaxFrameInterval

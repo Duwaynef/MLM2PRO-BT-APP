@@ -6760,7 +6760,11 @@ fn web_idle_color_is_the_desktop_idle() {
             for level in [ContrastLevel::Standard, ContrastLevel::High] {
                 let p = Palette::new(app_theme, dark, level);
                 let dto = super::dto::palette_dto(&p);
-                assert_eq!(dto.idle, hex(theme::idle(&p)), "{app_theme:?} {dark} {level:?}");
+                assert_eq!(
+                    dto.idle,
+                    hex(theme::idle(&p)),
+                    "{app_theme:?} {dark} {level:?}"
+                );
                 let json = serde_json::to_value(&dto).unwrap();
                 assert_eq!(json["idl"], hex(theme::idle(&p)));
                 seen.insert(dto.idle);
@@ -6783,14 +6787,24 @@ fn web_ink_and_tile_tokens_come_from_the_desktop_theme() {
     let dto = super::dto::palette_dto(&p);
     let json = serde_json::to_value(&dto).unwrap();
     let tiles = theme::category_tiles(&p);
-    let letter = |c: eframe::egui::Color32| if c == eframe::egui::Color32::WHITE { 'w' } else { 'b' };
+    let letter = |c: eframe::egui::Color32| {
+        if c == eframe::egui::Color32::WHITE {
+            'w'
+        } else {
+            'b'
+        }
+    };
     assert_eq!(&json["tl"].as_str().unwrap()[18..24], &hex(tiles[3].0)[1..]);
     let ik: Vec<char> = json["ik"].as_str().unwrap().chars().collect();
     assert_eq!(ik[3], letter(tiles[3].1));
     assert_eq!(ik[10], letter(theme::on_idle(&p)));
     assert_eq!(ik[11], letter(theme::on_danger(&p)));
     let js = include_str!("assets/app.js");
-    assert!(js.contains("on_idle: \"--on-idle\"") && js.contains("palette.ik") && js.contains("palette.tl"));
+    assert!(
+        js.contains("on_idle: \"--on-idle\"")
+            && js.contains("palette.ik")
+            && js.contains("palette.tl")
+    );
     let css = include_str!("assets/app.css");
     assert!(css.contains("color: var(--on-idle)") && css.contains("color: var(--on-danger)"));
 }

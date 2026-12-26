@@ -263,9 +263,10 @@ impl Mlm2ProPanel {
                             .clicked()
                         {
                             // What is shown is what is sent, typed text included.
-                            let ssid = edit
-                                .edits
-                                .shown(SSID_FIELD, &draft.monitors.mlm2pro.native_wifi.wifi_ssid);
+                            let ssid = self.wifi_fields.effective_ssid(
+                                edit.edits,
+                                &draft.monitors.mlm2pro.native_wifi.wifi_ssid,
+                            );
                             let phrase = edit.edits.shown(
                                 PHRASE_FIELD,
                                 &draft.monitors.mlm2pro.native_wifi.wifi_phrase,
@@ -358,7 +359,11 @@ impl Mlm2ProPanel {
                     if device.camera_link_connected() {
                         theme::pill(ui, "Wi-Fi Connected", theme::good(ui.ctx()));
                     } else {
-                        theme::pill(ui, "Wi-Fi Disconnected", theme::idle(&theme::Palette::of(ui.ctx())));
+                        theme::pill(
+                            ui,
+                            "Wi-Fi Disconnected",
+                            theme::idle(&theme::Palette::of(ui.ctx())),
+                        );
                     }
                 });
             },
@@ -397,7 +402,11 @@ impl Mlm2ProPanel {
             if device.camera_link_connected() {
                 theme::pill(ui, "USB Connected", theme::good(ui.ctx()));
             } else {
-                theme::pill(ui, "USB Disconnected", theme::idle(&theme::Palette::of(ui.ctx())));
+                theme::pill(
+                    ui,
+                    "USB Disconnected",
+                    theme::idle(&theme::Palette::of(ui.ctx())),
+                );
             }
         });
         // macOS has no RNDIS driver: the link needs a bridge program, and the
