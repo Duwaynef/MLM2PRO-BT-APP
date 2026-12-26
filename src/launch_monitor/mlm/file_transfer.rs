@@ -734,17 +734,6 @@ impl ShotClipSource for ZmqClipSource {
     }
 }
 
-#[cfg(test)]
-async fn run_download(
-    log: &dyn ChunkLog,
-    ip: &str,
-    device_path: &str,
-    dest: &Path,
-    ports: TransferPorts,
-) -> Result<u64, TransferError> {
-    run_download_with_seed(log, ip, device_path, dest, ports, false).await
-}
-
 async fn run_download_with_seed(
     log: &dyn ChunkLog,
     ip: &str,

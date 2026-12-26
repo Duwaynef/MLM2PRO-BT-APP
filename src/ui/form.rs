@@ -1907,7 +1907,7 @@ mod tests {
             // The same resolver the restore hover uses: the update channel is
             // absent from the default file on purpose (unset follows the
             // build), and restores to null.
-            let default = default_of(&defaults, path)
+            let default = default_of(defaults, path)
                 .unwrap_or_else(|| panic!("{path}: no default value"));
             assert_eq!(
                 readable_value(path, default, ""),
