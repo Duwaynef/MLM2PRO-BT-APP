@@ -201,6 +201,7 @@ pub fn draw_tile(
     overlay: &ImpactOverlay,
     frame: usize,
     toggles: Toggles,
+    marks: &crate::ui::theme::ImpactMarks,
 ) {
     // The two switches are independent: draw nothing only when both are off, so
     // the clubhead still shows with the ball tracer off (and vice versa).
@@ -233,12 +234,12 @@ pub fn draw_tile(
                 pts,
                 egui::Stroke::new(
                     (1.5 * scale).clamp(1.0, 2.5),
-                    crate::ui::theme::impact_trail(),
+                    marks.trail(),
                 ),
             ));
         }
         let stroke =
-            egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), crate::ui::theme::IMPACT_BALL);
+            egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.ball);
         for f in &visible {
             let Some(b) = f.ball else { continue };
             let c = at(b.u, b.v);
@@ -269,7 +270,7 @@ pub fn draw_tile(
                         pts,
                         egui::Stroke::new(
                             (2.0 * scale).clamp(1.0, 3.0),
-                            crate::ui::theme::IMPACT_CONTOUR,
+                            marks.contour,
                         ),
                     ));
                 }
@@ -282,16 +283,16 @@ pub fn draw_tile(
                     );
                 };
                 if let (Some(h), Some(t)) = (club.head, club.toe) {
-                    line(h, t, crate::ui::theme::IMPACT_TOE);
+                    line(h, t, marks.toe);
                 }
                 if let (Some(h), Some(j)) = (club.head, club.joint) {
-                    line(h, j, crate::ui::theme::IMPACT_JOINT);
+                    line(h, j, marks.joint);
                 }
                 let dot_r = (3.0 * scale).clamp(2.0, 5.0);
                 for (p, color) in [
-                    (club.head, crate::ui::theme::IMPACT_HEAD),
-                    (club.toe, crate::ui::theme::IMPACT_TOE),
-                    (club.joint, crate::ui::theme::IMPACT_JOINT),
+                    (club.head, marks.head),
+                    (club.toe, marks.toe),
+                    (club.joint, marks.joint),
                 ]
                 .into_iter()
                 .filter_map(|(p, color)| p.map(|p| (p, color)))
@@ -577,8 +578,9 @@ mod tests {
                 ] {
                     for overlay in [&empty, &with_dots] {
                         for frame in [0usize, 5, 11, 30] {
-                            draw_tile(painter, rect, overlay, frame, toggles);
-                            draw_tile(painter, degenerate, overlay, frame, toggles);
+                            let marks = crate::ui::theme::ImpactMarks::of(ctx);
+                            draw_tile(painter, rect, overlay, frame, toggles, &marks);
+                            draw_tile(painter, degenerate, overlay, frame, toggles, &marks);
                         }
                     }
                 }
@@ -629,7 +631,8 @@ mod tests {
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    draw_tile(ui.painter(), rect, &overlay, 11, toggles);
+                    let marks = crate::ui::theme::ImpactMarks::of(ctx);
+                    draw_tile(ui.painter(), rect, &overlay, 11, toggles, &marks);
                 });
             })
             .shapes

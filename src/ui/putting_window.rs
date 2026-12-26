@@ -11,7 +11,7 @@ use crate::state::SharedContext;
 use crate::ui::ball_picker::BallPicker;
 use crate::ui::camera_controls::CameraControlsPanel;
 use crate::ui::place_controls::{PlaceControls, WindowOptions};
-use crate::ui::putting_settings::{self, PanelInput, START_ZONE, TRACK_ZONE};
+use crate::ui::putting_settings::{self, PanelInput};
 use crate::ui::theme;
 use crate::ui::window_place::{PlacedWindow, SavedPlace};
 use eframe::egui;
@@ -798,6 +798,7 @@ fn draw_camera_view(
             );
 
             // Overlays
+            let marks = theme::PuttingMarks::of(ui.ctx());
             let painter = ui.painter_at(rect);
             let roi_y0 = map_y(cfg_frac(state.draft.roi_y_min) * h as f32);
             let roi_y1 = map_y(cfg_frac(state.draft.roi_y_max) * h as f32);
@@ -808,7 +809,7 @@ fn draw_camera_view(
             painter.rect_stroke(
                 egui::Rect::from_two_pos(egui::pos2(tz_x0, roi_y0), egui::pos2(tz_x1, roi_y1)),
                 0.0,
-                egui::Stroke::new(1.5_f32, TRACK_ZONE),
+                egui::Stroke::new(1.5_f32, marks.track_zone),
                 egui::StrokeKind::Inside,
             );
             let sz_x0 = map_x(cfg_frac(state.draft.start_zone_x_min) * w as f32);
@@ -817,12 +818,12 @@ fn draw_camera_view(
                 egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
                 0.0,
                 // The start zone's own tint over the camera picture.
-                theme::putting_start_zone_fill(),
+                marks.start_zone_fill(),
             );
             painter.rect_stroke(
                 egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
                 0.0,
-                egui::Stroke::new(1.5_f32, START_ZONE),
+                egui::Stroke::new(1.5_f32, marks.start_zone),
                 egui::StrokeKind::Inside,
             );
 
@@ -835,7 +836,7 @@ fn draw_camera_view(
                     .collect();
                 painter.add(egui::Shape::dashed_line(
                     &pts,
-                    egui::Stroke::new(2.0_f32, theme::PUTTING_TRAIL),
+                    egui::Stroke::new(2.0_f32, marks.trail),
                     6.0_f32,
                     4.0_f32,
                 ));
@@ -847,16 +848,16 @@ fn draw_camera_view(
                 painter.circle_stroke(
                     c,
                     (ball.radius_px * tracked).max(4.0),
-                    egui::Stroke::new(2.0_f32, theme::PUTTING_BALL_RING),
+                    egui::Stroke::new(2.0_f32, marks.ball_ring),
                 );
                 let r = (ball.radius_px * tracked).max(6.0) + 3.0;
                 painter.line_segment(
                     [egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)],
-                    egui::Stroke::new(1.0_f32, theme::PUTTING_BALL_CROSS),
+                    egui::Stroke::new(1.0_f32, marks.ball_cross),
                 );
                 painter.line_segment(
                     [egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)],
-                    egui::Stroke::new(1.0_f32, theme::PUTTING_BALL_CROSS),
+                    egui::Stroke::new(1.0_f32, marks.ball_cross),
                 );
             }
 
@@ -864,11 +865,11 @@ fn draw_camera_view(
             if let Some(blob) = &snap.ignored_ball {
                 let c = map_tracked(blob.cx, blob.cy);
                 let r = (blob.radius_px * tracked).max(6.0) + 3.0;
-                painter.circle_stroke(c, r, egui::Stroke::new(2.0_f32, IGNORED));
+                painter.circle_stroke(c, r, egui::Stroke::new(2.0_f32, marks.ignored_ball));
                 let text = painter.layout_no_wrap(
                     format!("Ignored, {}", blob.reason),
                     egui::FontId::proportional(15.0),
-                    IGNORED,
+                    marks.ignored_ball,
                 );
                 let x = (c.x - text.size().x / 2.0)
                     .min(to_disp.x + disp_w - text.size().x - 8.0)
@@ -876,7 +877,7 @@ fn draw_camera_view(
                 let at = egui::pos2(x, c.y + r + 6.0);
                 let back = egui::Rect::from_min_size(at, text.size()).expand(4.0);
                 painter.rect_filled(back, 4.0, theme::video_scrim(190));
-                painter.galley(at, text, IGNORED);
+                painter.galley(at, text, marks.ignored_ball);
             }
 
             // Error banner
@@ -913,34 +914,34 @@ fn draw_camera_view(
             // tracking picture; map_tracked puts them on screen.
             if calibrating {
                 // The guided-calibration marks: the theme owns them.
-                const CALIB: egui::Color32 = theme::PUTTING_CALIB_MARKS;
+                let calib: egui::Color32 = marks.calib;
                 if let Some(a) = state.calib.mark_a {
                     let ca = map_tracked(a.0, a.1);
-                    painter.circle_stroke(ca, 8.0, egui::Stroke::new(2.0_f32, CALIB));
+                    painter.circle_stroke(ca, 8.0, egui::Stroke::new(2.0_f32, calib));
                     painter.line_segment(
                         [egui::pos2(ca.x - 11.0, ca.y), egui::pos2(ca.x + 11.0, ca.y)],
-                        egui::Stroke::new(1.5_f32, CALIB),
+                        egui::Stroke::new(1.5_f32, calib),
                     );
                     painter.line_segment(
                         [egui::pos2(ca.x, ca.y - 11.0), egui::pos2(ca.x, ca.y + 11.0)],
-                        egui::Stroke::new(1.5_f32, CALIB),
+                        egui::Stroke::new(1.5_f32, calib),
                     );
                 }
                 if let (Some(a), Some(b)) = (state.calib.mark_a, state.calib.mark_b) {
                     let ca = map_tracked(a.0, a.1);
                     let cb = map_tracked(b.0, b.1);
-                    painter.line_segment([ca, cb], egui::Stroke::new(1.5_f32, CALIB));
+                    painter.line_segment([ca, cb], egui::Stroke::new(1.5_f32, calib));
                     if let Some(px) = state.calib.mark_distance_px() {
                         let mid = egui::pos2((ca.x + cb.x) / 2.0, (ca.y + cb.y) / 2.0);
                         let text = painter.layout_no_wrap(
                             format!("{px:.0} px"),
                             egui::FontId::proportional(15.0),
-                            CALIB,
+                            calib,
                         );
                         let at = mid - text.size() / 2.0;
                         let back = egui::Rect::from_min_size(at, text.size()).expand(3.0);
                         painter.rect_filled(back, 3.0, theme::video_scrim(190));
-                        painter.galley(at, text, CALIB);
+                        painter.galley(at, text, calib);
                     }
                 }
                 let hint = match state.calib.mode {
@@ -1117,10 +1118,6 @@ fn pick_ball_at(
         },
     );
 }
-
-/// Color of a blob that does not count as ball.
-// The theme owns the ignored-ball colour.
-const IGNORED: egui::Color32 = theme::PUTTING_IGNORED_BALL;
 
 fn tex_tuning() -> egui::TextureOptions {
     egui::TextureOptions::LINEAR

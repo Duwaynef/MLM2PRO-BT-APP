@@ -1086,7 +1086,7 @@ pub fn restore_in(
         ui.painter()
             .rect_filled(rect, theme::CORNER_RADIUS, palette.hover);
     }
-    theme::draw_restore_icon(ui.painter(), rect, palette.readable(theme::MUTED));
+    theme::draw_restore_icon(ui.painter(), rect, palette.readable(palette.muted));
     if response.clicked() {
         // The very path the rows' revert icon takes, so the Undo bar and the
         // driver-write rule stay the one set.

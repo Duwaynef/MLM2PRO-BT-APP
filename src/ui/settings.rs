@@ -1752,7 +1752,7 @@ fn render_custom_theme_editor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiS
             }
             if !warnings.is_empty() {
                 ui.colored_label(
-                    theme::WARN,
+                    theme::warn(ui.ctx()),
                     format!("Low contrast: {}.", warnings.join(", ")),
                 );
             }

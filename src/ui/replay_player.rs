@@ -1035,6 +1035,7 @@ impl ReplayPlayer {
                     overlay,
                     *frame,
                     self.overlays_on,
+                    &theme::ImpactMarks::of(ui.ctx()),
                 );
             }
         }
@@ -3090,6 +3091,7 @@ fn replay_tile_ui(
                         overlay,
                         *frame,
                         extras.toggles,
+                        &theme::ImpactMarks::of(ui.ctx()),
                     );
                 }
             });

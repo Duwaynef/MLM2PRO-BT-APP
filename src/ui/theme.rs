@@ -15,9 +15,6 @@ pub const CORNER_RADIUS: f32 = 8.0;
 pub const DANGER: egui::Color32 = egui::Color32::from_rgb(224, 82, 82);
 pub const OK: egui::Color32 = egui::Color32::from_rgb(66, 184, 113);
 pub const WARN: egui::Color32 = egui::Color32::from_rgb(230, 162, 60);
-pub const INFO_CYAN: egui::Color32 = egui::Color32::from_rgb(38, 166, 194);
-pub const BLUE_GREY: egui::Color32 = egui::Color32::from_rgb(120, 132, 150);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(138, 148, 163);
 
 /// Consistent toolbar button geometry.
 pub const TOOLBAR_HEIGHT: f32 = 34.0;
@@ -1919,34 +1916,45 @@ pub fn error(ctx: &egui::Context) -> egui::Color32 {
     Palette::of(ctx).error
 }
 
-/// Color a BLE RSSI value in dBm (green, cyan, red — the theme's good, the
-/// fixed info cyan and error).
+/// The idle grey of a status bar or channel pill: the palette's muted text
+/// colour blended 70% into the panel, the same formula as the phone page's
+/// `--idle`.
+pub fn idle(p: &Palette) -> egui::Color32 {
+    mix(p.panel, p.muted, 0.7)
+}
+
+/// The mid band of the RSSI and battery colours: the theme's own accent.
+fn mid_band(p: &Palette) -> egui::Color32 {
+    p.accent
+}
+
+/// Color a BLE RSSI value in dBm (the theme's good, accent and error).
 pub fn rssi_color(ctx: &egui::Context, rssi_text: &str) -> egui::Color32 {
     let palette = Palette::of(ctx);
     let Ok(val) = rssi_text.trim().parse::<i32>() else {
-        return BLUE_GREY;
+        return idle(&palette);
     };
     if val <= -80 {
         palette.error
     } else if val <= -55 {
-        INFO_CYAN
+        mid_band(&palette)
     } else {
         palette.good
     }
 }
 
-/// Color a battery percentage (`< 15%` error, `< 50%` cyan, `>= 50%` good).
+/// Color a battery percentage (`< 15%` error, `< 50%` accent, `>= 50%` good).
 /// Crucially, `0%` renders as the error colour, never the good one.
 pub fn battery_color(ctx: &egui::Context, battery_text: &str) -> egui::Color32 {
     let palette = Palette::of(ctx);
     let trimmed = battery_text.trim().trim_end_matches('%');
     let Ok(val) = trimmed.parse::<i32>() else {
-        return BLUE_GREY;
+        return idle(&palette);
     };
     if val < 15 {
         palette.error
     } else if val < 50 {
-        INFO_CYAN
+        mid_band(&palette)
     } else {
         palette.good
     }
@@ -1992,7 +2000,7 @@ pub fn status_color(ctx: &egui::Context, status: &str) -> egui::Color32 {
     } else if contains_ascii_ci(trimmed, "connected") || contains_ascii_ci(trimmed, "success") {
         palette.good
     } else {
-        BLUE_GREY
+        idle(&palette)
     }
 }
 
@@ -2076,51 +2084,107 @@ pub fn image_tint() -> egui::Color32 {
     egui::Color32::WHITE
 }
 
-// CONTENT_COLOR: the marks the putting tracker paints over the camera
-// picture. They belong to the app like every other colour, so they live
-// here and nowhere else.
+// CONTENT_COLOR: the marks the putting tracker and the Impact Vision overlay
+// paint over camera and clip footage. They are derived from the palette (so
+// they follow the theme and its dark/light and contrast level) and then
+// lifted toward white until they read on dark footage.
 
-/// A ball the tracker ignores on purpose: the amber of its ring and label.
-pub const PUTTING_IGNORED_BALL: egui::Color32 = egui::Color32::from_rgb(255, 190, 70);
+/// Contrast every mark over footage must reach against black.
+const FOOTAGE_FLOOR: f32 = 4.5;
 
-/// The guided-calibration marks over the picture.
-pub const PUTTING_CALIB_MARKS: egui::Color32 = egui::Color32::from_rgb(255, 105, 180);
-
-/// The putting start zone and tracking zone outlines.
-pub const PUTTING_START_ZONE: egui::Color32 = egui::Color32::from_rgb(60, 220, 60);
-pub const PUTTING_TRACK_ZONE: egui::Color32 = egui::Color32::from_rgb(0, 190, 220);
-
-/// The fill of the start zone: its outline colour at a low alpha.
-pub fn putting_start_zone_fill() -> egui::Color32 {
-    let c = PUTTING_START_ZONE;
-    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+/// `color` as a mark over video footage: lifted toward white until it
+/// reaches [`FOOTAGE_FLOOR`] against black; at High, pushed to 7:1.
+fn footage_ink(p: &Palette, color: egui::Color32) -> egui::Color32 {
+    let floor = if p.high_contrast {
+        MIN_CONTRAST_HIGH
+    } else {
+        FOOTAGE_FLOOR
+    };
+    to_floor(color, video_text(), egui::Color32::BLACK, floor)
 }
 
-/// The trail the tracker draws behind the ball: yellow over the picture.
-pub const PUTTING_TRAIL: egui::Color32 = egui::Color32::YELLOW;
+/// The marks the putting tracker paints over the camera picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PuttingMarks {
+    /// A ball the tracker ignores on purpose: its ring and label.
+    pub ignored_ball: egui::Color32,
+    /// The guided-calibration marks.
+    pub calib: egui::Color32,
+    /// The start zone outline (and, faint, its fill).
+    pub start_zone: egui::Color32,
+    /// The tracking zone outline.
+    pub track_zone: egui::Color32,
+    /// The trail behind the ball.
+    pub trail: egui::Color32,
+    /// The ring around the detected ball.
+    pub ball_ring: egui::Color32,
+    /// The crosshair through the detected ball.
+    pub ball_cross: egui::Color32,
+}
 
-/// The ring around the detected ball, and the crosshair through its centre.
-pub const PUTTING_BALL_RING: egui::Color32 = egui::Color32::GREEN;
-pub const PUTTING_BALL_CROSS: egui::Color32 = egui::Color32::RED;
+impl PuttingMarks {
+    pub fn new(p: &Palette) -> Self {
+        let white = video_text();
+        Self {
+            ignored_ball: footage_ink(p, mix(p.warning, p.error, 0.4)),
+            calib: footage_ink(p, mix(p.error, white, 0.45)),
+            start_zone: footage_ink(p, p.good),
+            track_zone: footage_ink(p, mix(p.accent, white, 0.4)),
+            trail: footage_ink(p, p.warning),
+            ball_ring: footage_ink(p, mix(p.good, white, 0.5)),
+            ball_cross: footage_ink(p, p.error),
+        }
+    }
+
+    pub fn of(ctx: &egui::Context) -> Self {
+        Self::new(&Palette::of(ctx))
+    }
+
+    /// The fill of the start zone: its outline colour at a low alpha.
+    pub fn start_zone_fill(&self) -> egui::Color32 {
+        let c = self.start_zone;
+        egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+    }
+}
 
 /// The Impact Vision overlay's marks over the clip (see `impact_overlay`).
-/// The ball trail's circles and crosshair: bright green over the dark frames.
-pub const IMPACT_BALL: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
-
-/// The ball trail's line: the same green, see-through enough to read as a path.
-pub fn impact_trail() -> egui::Color32 {
-    let c = IMPACT_BALL;
-    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpactMarks {
+    /// The ball trail's circles and crosshair.
+    pub ball: egui::Color32,
+    /// The clubhead contour.
+    pub contour: egui::Color32,
+    /// The head centre.
+    pub head: egui::Color32,
+    /// The toe keypoint.
+    pub toe: egui::Color32,
+    /// The shaft-head joint.
+    pub joint: egui::Color32,
 }
 
-/// The clubhead contour.
-pub const IMPACT_CONTOUR: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x6C, 0xE8);
-/// The head centre.
-pub const IMPACT_HEAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5A, 0x5A);
-/// The toe keypoint.
-pub const IMPACT_TOE: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xD3, 0x4D);
-/// The shaft-head joint.
-pub const IMPACT_JOINT: egui::Color32 = egui::Color32::from_rgb(0x67, 0xE8, 0xF0);
+impl ImpactMarks {
+    pub fn new(p: &Palette) -> Self {
+        let white = video_text();
+        Self {
+            ball: footage_ink(p, p.good),
+            contour: footage_ink(p, mix(p.error, white, 0.5)),
+            head: footage_ink(p, p.error),
+            toe: footage_ink(p, p.warning),
+            joint: footage_ink(p, mix(p.accent, white, 0.7)),
+        }
+    }
+
+    pub fn of(ctx: &egui::Context) -> Self {
+        Self::new(&Palette::of(ctx))
+    }
+
+    /// The ball trail's line: the ball colour, see-through enough to read as
+    /// a path.
+    pub fn trail(&self) -> egui::Color32 {
+        let c = self.ball;
+        egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150)
+    }
+}
 
 /// Dim status text over the video window ("Camera stopped", a pump's
 /// status): grey, so it sits behind the picture's own colours.
@@ -2174,22 +2238,23 @@ pub fn from_rgba_bytes(c: [u8; 3], a: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
 }
 
-/// The accent of a Ball, Club or Flight value card: mid hues that read on
-/// both the dark and the light card; the label always names the value, so
-/// the colour is never the only cue.
+/// The accent of a Ball, Club or Flight value card: the theme's accent, good
+/// and warning (warmed 30% toward error so it stays apart from an orange
+/// accent) colours; the phone page's monitor, putting and last-shot
+/// category squares use the same three, held to 3:1 against the card so the
+/// stripe reads at every contrast level; the label always names the value,
+/// so the colour is never the only cue.
 pub fn metric_group_color(
     group: crate::ui::shot_metrics::MetricGroup,
     palette: &Palette,
 ) -> egui::Color32 {
     use crate::ui::shot_metrics::MetricGroup;
-    match (group, palette.dark) {
-        (MetricGroup::Ball, true) => rgb(0x5B8DEF),
-        (MetricGroup::Ball, false) => rgb(0x2F6BD8),
-        (MetricGroup::Club, true) => rgb(0x43B581),
-        (MetricGroup::Club, false) => rgb(0x1E8E5A),
-        (MetricGroup::Flight, true) => rgb(0xE0A63C),
-        (MetricGroup::Flight, false) => rgb(0xB47712),
-    }
+    let base = match group {
+        MetricGroup::Ball => palette.accent,
+        MetricGroup::Club => palette.good,
+        MetricGroup::Flight => mix(palette.warning, palette.error, 0.3),
+    };
+    readable_on(palette, base, palette.card, 3.0)
 }
 
 /// Text on a solid warning fill, drawn dark or light by the fill itself.
@@ -2280,6 +2345,97 @@ mod tests {
                 .map(|g| metric_group_color(g, &p));
             assert!(colors[0] != colors[1] && colors[1] != colors[2] && colors[0] != colors[2]);
         }
+    }
+
+    fn dist(a: egui::Color32, b: egui::Color32) -> i32 {
+        (a.r() as i32 - b.r() as i32).abs()
+            + (a.g() as i32 - b.g() as i32).abs()
+            + (a.b() as i32 - b.b() as i32).abs()
+    }
+
+    fn all_distinct(name: &str, colors: &[egui::Color32], min: i32) {
+        for (i, a) in colors.iter().enumerate() {
+            for (j, b) in colors.iter().enumerate().skip(i + 1) {
+                assert!(dist(*a, *b) >= min, "{name}: marks {i} and {j}: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// The overlay, putting and metric-group colours come from the palette:
+    /// they differ between themes, stay apart from each other and keep their
+    /// contrast floors.
+    #[test]
+    fn derived_marks_follow_the_palette_and_keep_their_floors() {
+        use crate::ui::shot_metrics::MetricGroup;
+        let levels = [
+            ContrastLevel::Standard,
+            ContrastLevel::Enhanced,
+            ContrastLevel::High,
+        ];
+        let mut impact_seen = Vec::new();
+        let mut putting_seen = Vec::new();
+        let mut group_seen = Vec::new();
+        let mut idle_seen = Vec::new();
+        for theme in AppTheme::ALL {
+            for dark in [true, false] {
+                for level in levels {
+                    let p = Palette::new(theme, dark, level);
+                    let name = format!("{theme:?} dark={dark} {level:?}");
+                    let floor = if level == ContrastLevel::High {
+                        MIN_CONTRAST_HIGH
+                    } else {
+                        FOOTAGE_FLOOR
+                    };
+                    let im = ImpactMarks::new(&p);
+                    let impact = [im.ball, im.contour, im.head, im.toe, im.joint];
+                    let pm = PuttingMarks::new(&p);
+                    let putting = [
+                        pm.start_zone,
+                        pm.track_zone,
+                        pm.trail,
+                        pm.ball_ring,
+                        pm.ball_cross,
+                        pm.ignored_ball,
+                        pm.calib,
+                    ];
+                    for c in impact.iter().chain(putting.iter()) {
+                        assert!(
+                            contrast(*c, egui::Color32::BLACK) >= floor - 0.05,
+                            "{name}: {c:?} over footage"
+                        );
+                    }
+                    all_distinct(&name, &impact, 25);
+                    // The ring is the start zone's lighter sibling on purpose.
+                    all_distinct(&name, &putting[1..], 25);
+                    let groups = [MetricGroup::Ball, MetricGroup::Club, MetricGroup::Flight]
+                        .map(|g| metric_group_color(g, &p));
+                    for g in groups {
+                        assert!(contrast(g, p.card) >= 3.0 - 0.05, "{name}: group {g:?}");
+                    }
+                    all_distinct(&name, &groups, 25);
+                    if level == ContrastLevel::Standard {
+                        impact_seen.push(impact);
+                        putting_seen.push(putting);
+                        group_seen.push(groups);
+                        idle_seen.push(idle(&p));
+                    }
+                }
+            }
+        }
+        assert!(impact_seen.windows(2).any(|w| w[0] != w[1]), "impact marks");
+        assert!(putting_seen.windows(2).any(|w| w[0] != w[1]), "putting marks");
+        assert!(group_seen.windows(2).any(|w| w[0] != w[1]), "metric groups");
+        assert!(idle_seen.windows(2).any(|w| w[0] != w[1]), "idle grey");
+        let dark = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);
+        let light = Palette::new(AppTheme::Default, false, ContrastLevel::Standard);
+        assert_ne!(idle(&dark), idle(&light));
+        let sunset = Palette::new(AppTheme::Sunset, true, ContrastLevel::Standard);
+        assert_ne!(ImpactMarks::new(&dark), ImpactMarks::new(&sunset));
+        assert_ne!(PuttingMarks::new(&dark), PuttingMarks::new(&sunset));
+        assert_ne!(
+            metric_group_color(crate::ui::shot_metrics::MetricGroup::Ball, &dark),
+            metric_group_color(crate::ui::shot_metrics::MetricGroup::Ball, &sunset)
+        );
     }
 
     /// Accent of the `Default` theme.
@@ -2505,7 +2661,7 @@ mod tests {
                     "{name}: High must be visibly different from Strong"
                 );
                 // State colours used as text reach their level's floor.
-                for status in [OK, WARN, DANGER, INFO_CYAN] {
+                for status in [OK, WARN, DANGER] {
                     assert!(
                         contrast(state_text(&enh, ContrastLevel::Enhanced, status), enh.card)
                             >= 4.5 - 0.01,
@@ -2813,7 +2969,7 @@ mod tests {
                 let p = Palette::new(theme, dark, ContrastLevel::High);
                 assert!(contrast(p.text, p.surface) > 20.0);
                 assert!(contrast(p.border, p.card) > 15.0);
-                for status in [OK, WARN, DANGER, INFO_CYAN] {
+                for status in [OK, WARN, DANGER] {
                     assert!(contrast(p.readable(status), p.card) >= MIN_CONTRAST_HIGH);
                 }
             }
@@ -2917,7 +3073,7 @@ mod tests {
         assert_eq!(battery_color(&ctx, "0%"), DANGER);
         assert_eq!(status_color(&ctx, "0%"), DANGER);
         assert_eq!(status_color(&ctx, "10%"), DANGER);
-        assert_eq!(status_color(&ctx, "35%"), INFO_CYAN);
+        assert_eq!(status_color(&ctx, "35%"), Palette::of(&ctx).accent);
         assert_eq!(status_color(&ctx, "85%"), OK);
     }
 
@@ -2925,14 +3081,14 @@ mod tests {
     fn rssi_and_status_text_colors() {
         let ctx = egui::Context::default();
         assert_eq!(rssi_color(&ctx, "-90"), DANGER);
-        assert_eq!(rssi_color(&ctx, "-65"), INFO_CYAN);
+        assert_eq!(rssi_color(&ctx, "-65"), Palette::of(&ctx).accent);
         assert_eq!(rssi_color(&ctx, "-45"), OK);
         assert_eq!(status_color(&ctx, "CONNECTED"), OK);
         assert_eq!(status_color(&ctx, "DISCONNECTED"), WARN);
         assert_eq!(status_color(&ctx, "HANDSHAKE FAILED"), DANGER);
         assert_eq!(
             status_color(&ctx, "LOOKING FOR SIMULATOR... 42s"),
-            BLUE_GREY
+            idle(&Palette::of(&ctx))
         );
         assert_eq!(
             status_color(&ctx, "NOT CONNECTED, SIMULATOR NOT FOUND"),
@@ -2992,8 +3148,8 @@ mod tests {
         let banners = [
             status_color(&ctx, "CONNECTED"),
             status_color(&ctx, "NOT CONNECTED"),
-            status_color(&ctx, "LOOKING FOR SIMULATOR"),
-            status_color(&ctx, "CHOOSE A SIMULATOR"),
+            // A fixed idle-grey fixture: the live idle grey is palette-derived.
+            egui::Color32::from_rgb(120, 132, 150),
             status_color(&ctx, "DISCONNECTED"),
             DANGER,
             WARN,

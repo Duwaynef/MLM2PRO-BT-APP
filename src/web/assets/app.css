@@ -15,20 +15,21 @@
   --ok: #42b871;
   --warn: #e6a23c;
   --danger: #e05252;
-  /* The settings list's category squares (the mockup's coloured tiles).
-     Dark-mode hues; the light mode and the high contrast level pick
-     variants below, and the glyph stays the theme's on-accent so it reads
-     on every palette. */
-  --cat-device: #6b7385;
-  --cat-monitor: #2f86d6;
-  --cat-sim: #7a5cd6;
-  --cat-putt: #2e9e5b;
-  --cat-replay: #d8503f;
-  --cat-lastshot: #d98b2b;
-  --cat-home: #1f9e9a;
-  --cat-storage: #4f6bd8;
-  --cat-app: #6b7385;
-  --cat-adv: #545b6b;
+  /* The settings list's category squares: derived from the palette (the
+     accent, state colours and muted text, mixed), never typed, so they follow
+     the theme, dark or light and the contrast level. The glyph stays the
+     theme's on-accent. The desktop's Ball/Club/Flight stripes use the same
+     accent, good and warm-warning roots. */
+  --cat-device: var(--muted);
+  --cat-monitor: var(--accent);
+  --cat-sim: color-mix(in srgb, var(--accent) 60%, var(--danger));
+  --cat-putt: var(--ok);
+  --cat-replay: var(--danger);
+  --cat-lastshot: color-mix(in srgb, var(--warn) 70%, var(--danger));
+  --cat-home: color-mix(in srgb, var(--accent) 50%, var(--ok));
+  --cat-storage: color-mix(in srgb, var(--accent) 65%, var(--muted));
+  --cat-app: var(--muted);
+  --cat-adv: color-mix(in srgb, var(--muted) 70%, var(--panel));
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -39,9 +40,10 @@
      the factor from this browser's own store; every plain px font-size is
      multiplied by it. */
   --font-scale: 1;
-  /* Content colours the theme does not own: the video letterbox and the
-     ink drawn over it. Everything else below derives from the palette. */
-  --video-bg: #000000;
+  /* The video letterbox is the page colour pushed almost to black, the
+     desktop's video_bg (pure black at the high contrast level, below). The
+     ink drawn over footage stays white: it must read on any picture. */
+  --video-bg: color-mix(in srgb, var(--surface) 15%, black);
   --video-ink: #ffffff;
   /* Derived from the palette, never typed: the idle grey of a status bar,
      and the ink on a state-coloured fill (dark mode: the page colour, light
@@ -1535,20 +1537,10 @@ html[data-cards="dots"] .card-dots {
 .cat-folder { background: var(--cat-storage); }
 .cat-gear { background: var(--cat-app); }
 .cat-tool { background: var(--cat-adv); }
-/* Light mode: deeper hues so the white glyph and the tile keep their
-   contrast on a light page; the high contrast level outlines the tile. */
+/* The high contrast level letterboxes in pure black, like the desktop. */
+html[data-level="high"] { --video-bg: black; }
 html[data-dark="0"] {
   --state-ink: var(--strong);
-  --cat-device: #59606f;
-  --cat-monitor: #2273c0;
-  --cat-sim: #6a4bc4;
-  --cat-putt: #23854b;
-  --cat-replay: #c04334;
-  --cat-lastshot: #bf7820;
-  --cat-home: #178783;
-  --cat-storage: #3d57c4;
-  --cat-app: #59606f;
-  --cat-adv: #474d59;
 }
 html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 

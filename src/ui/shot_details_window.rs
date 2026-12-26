@@ -268,6 +268,7 @@ impl ShotDetailsWindow {
                         ball_tracer: true,
                         clubhead: true,
                     },
+                    &theme::ImpactMarks::of(ui.ctx()),
                 );
             }
         }

@@ -37,7 +37,7 @@ impl Tone {
         match self {
             Tone::Good => palette.good,
             Tone::Warning => palette.warning,
-            Tone::Idle => crate::ui::theme::BLUE_GREY,
+            Tone::Idle => crate::ui::theme::idle(&palette),
         }
     }
 }

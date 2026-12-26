@@ -6725,3 +6725,23 @@ fn the_summary_document_shows_the_real_serialized_events() {
         );
     }
 }
+
+/// The category squares and the video letterbox come from the palette's CSS
+/// variables, never from typed colours (only the pre-JS `:root` fallback
+/// block and the white ink over footage stay typed).
+#[test]
+fn category_and_video_colors_derive_from_the_palette() {
+    let css = include_str!("assets/app.css");
+    for line in css.lines() {
+        let t = line.trim();
+        if t.starts_with("--cat-") || t.starts_with("--video-bg") {
+            assert!(
+                !t.contains('#'),
+                "typed colour in a palette-derived token: {t}"
+            );
+        }
+    }
+    assert!(css.contains("--video-bg: color-mix(in srgb, var(--surface) 15%, black);"));
+    assert!(!css.contains("--cat-device: #"));
+    assert!(!css.contains("html[data-dark=\"0\"] {\n  --state-ink: var(--strong);\n  --cat-"));
+}
