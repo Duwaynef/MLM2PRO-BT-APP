@@ -1692,18 +1692,24 @@ impl V3Monitor {
                 "trying the Wi-Fi address learned earlier this run: {}",
                 super::trace::loggable_ip(&ip.parse().unwrap_or([0, 0, 0, 0].into()))
             ));
-            if self
-                .start_lan(
+            let remembered_result = tokio::select! {
+                result = self.start_lan(
                     &ip,
                     remembered_serial.as_deref(),
                     &trace,
                     "the Wi-Fi address learned earlier this run",
                     ConnectionMode::Wifi,
-                )
-                .await
-                .is_ok()
-            {
-                return;
+                ) => Some(result),
+                _ = cancel.changed() => None,
+            };
+            match remembered_result {
+                Some(Ok(())) => return,
+                Some(Err(_)) => {}
+                None => {
+                    trace.summary(&AttemptOutcome::Failed("cancelled".into()));
+                    self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+                    return;
+                }
             }
         }
         let Some(found) = self.scan_unit(start).await else {
@@ -1876,7 +1882,14 @@ impl V3Monitor {
         let mut cancelled = false;
         let result = tokio::select! {
             result = async {
-                let link = match usb::detect(&baseline, &trace) {
+                let detect_baseline = baseline.clone();
+                let detect_trace = Arc::clone(&trace);
+                let detected = tokio::task::spawn_blocking(move || {
+                    usb::detect(&detect_baseline, &detect_trace)
+                })
+                .await
+                .unwrap_or(None);
+                let link = match detected {
                     Some(link) => link,
                     None => {
                         self.shared.note_usb_probe_missing();

@@ -368,10 +368,14 @@ impl<T> Default for QueueState<T> {
 impl<T> QueueState<T> {
     fn push(&mut self, item: T, is_zip: bool) {
         if is_zip {
+            let was_empty = self.zips.is_empty();
             self.zips.push_back(item);
             // The zip's wait runs from its arrival: a zip never overtakes a
-            // video that was queued before it.
-            self.videos_since_zip = 0;
+            // video that was queued before it, and a later zip never resets
+            // the wait of one already queued.
+            if was_empty {
+                self.videos_since_zip = 0;
+            }
         } else {
             self.videos.push_back(item);
         }
@@ -629,6 +633,7 @@ async fn run_download(job: DownloadJob) {
     // note in `download`): scrubbed, tagged and numbered like the rest.
     let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip.clone())
         .with_ports(ports)
+        .with_v3_seed()
         .with_log(std::sync::Arc::new(TraceSink {
             trace: trace.clone(),
             on_chunk_timeout,
@@ -1085,5 +1090,19 @@ mod tests {
             resolve_shot(&ctx, far, Some(333)),
             Ok((ids[0].clone(), MatchedBy::Sibling))
         );
+    }
+
+    #[test]
+    fn queued_zip_wait_is_not_reset_by_later_zip() {
+        let mut q = QueueState::default();
+        q.push("zip1", true);
+        for i in 0..ZIP_AGE_LIMIT {
+            q.push("video", false);
+            assert_eq!(q.pop(), Some("video"), "video {i} runs before age limit");
+        }
+        // A second zip arriving now must not reset zip1's elapsed wait.
+        q.push("zip2", true);
+        q.push("video_after", false);
+        assert_eq!(q.pop(), Some("zip1"), "zip1 is not starved by zip2");
     }
 }

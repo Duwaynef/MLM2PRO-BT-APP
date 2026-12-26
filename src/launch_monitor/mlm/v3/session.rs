@@ -318,6 +318,9 @@ pub struct Session {
     /// Whether the one code-14 retry under the factory-null `COMM_KEY` was
     /// spent (see [`Session::key_fallback`]).
     key_fallback_used: bool,
+    /// Whether the transport (LAN) runs its own `APIAuthenticate` walk, so
+    /// [`Session::key_fallback`] must not hijack `10001`.
+    external_auth_walk: bool,
     /// A shorter wait for `SetDeviceTime` (6000), which the LAN sets: right
     /// after the CoAP exchange the unit may stay silent on it while it
     /// answers `10001` at once.
@@ -420,6 +423,7 @@ impl Session {
             comm_key: protocol::comm_seed().unwrap_or([0u8; 32]),
             comm_key_label: "static",
             key_fallback_used: false,
+            external_auth_walk: false,
             clock_wait: None,
             partner_id,
             ball: None,
@@ -691,6 +695,12 @@ impl Session {
     pub fn set_comm_key(&mut self, key: [u8; 32], label: &'static str) {
         self.comm_key = key;
         self.comm_key_label = label;
+    }
+
+    /// Tell the session that the transport runs its own `APIAuthenticate`
+    /// walk (LAN), so code-14 [`Session::key_fallback`] skips `10001`.
+    pub fn set_external_auth_walk(&mut self, external: bool) {
+        self.external_auth_walk = external;
     }
 
     #[cfg(test)]
@@ -1316,6 +1326,7 @@ impl Session {
     /// out again; the authentication body is rebuilt under the new key.
     fn key_fallback(&mut self, pending: &Pending, now: Instant) -> Option<Retry> {
         if self.key_fallback_used
+            || (self.external_auth_walk && pending.command == Command::ApiAuthenticate)
             || !matches!(
                 pending.command,
                 Command::ApiAuthenticate

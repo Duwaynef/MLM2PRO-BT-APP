@@ -53,11 +53,14 @@ fn usable(ip: Ipv4Addr) -> bool {
     mdns::is_usable_ipv4(ip, true)
 }
 
-/// Pick the best instance out of the records: a name that looks like the
-/// unit (`mlm2...`), preferring one carrying `serial`. Instance names are
-/// compared lowercase, as the decoder lowercases them.
-fn pick(records: &[Record], serial: &str) -> Option<Ipv4Addr> {
+/// Pick the best instance out of the records: it must belong to `service`
+/// (its SRV owner ends with `.<service>.`), identify the unit (starts with
+/// `mlm2` or contains `serial`), and prefer one carrying `serial`. Instance
+/// and service names are compared lowercase, as the decoder lowercases them.
+fn pick(records: &[Record], service: &str, serial: &str) -> Option<Ipv4Addr> {
     let serial = serial.trim().to_ascii_lowercase();
+    let service = service.trim().trim_end_matches('.').to_ascii_lowercase();
+    let service_suffix = format!(".{service}.");
     // instance name -> SRV target
     let mut targets: Vec<(String, String)> = Vec::new();
     for rec in records {
@@ -77,14 +80,22 @@ fn pick(records: &[Record], serial: &str) -> Option<Ipv4Addr> {
     }
     let mut best: Option<(i32, Ipv4Addr)> = None;
     for (instance, target) in &targets {
+        if !instance.ends_with(&service_suffix) {
+            continue;
+        }
+        let matches_prefix = instance.starts_with("mlm2");
+        let matches_serial = !serial.is_empty() && instance.contains(&serial);
+        if !matches_prefix && !matches_serial {
+            continue;
+        }
         let Some((_, ip)) = addrs.iter().find(|(name, _)| name == target) else {
             continue;
         };
         let mut score = 0;
-        if instance.starts_with("mlm2") {
+        if matches_prefix {
             score += 2;
         }
-        if !serial.is_empty() && instance.contains(&serial) {
+        if matches_serial {
             score += 4;
         }
         if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -108,7 +119,7 @@ pub async fn browse_service_ip(
     // Accumulate records across packets so PTR/SRV/A can arrive separately.
     mdns::query_multicast(&queries, window, 65535, |pkt| {
         records.extend(parse_records(pkt));
-        pick(&records, serial)
+        pick(&records, service, serial)
     })
     .await
     .ok_or(NoAnswer)
@@ -118,10 +129,9 @@ pub async fn browse_service_ip(
 mod tests {
     use super::*;
 
-    /// A response with PTR -> SRV -> A. `instance` is the announced name,
-    /// `target` the host name and `ip` its address.
-    fn sample_response_with(instance: &str, target: &str, ip: [u8; 4]) -> Vec<u8> {
-        let instance_fqdn = format!("{instance}._rapsodo._tcp.local");
+    /// A response with PTR -> SRV -> A for an arbitrary `service`.
+    fn sample_service_response(service: &str, instance: &str, target: &str, ip: [u8; 4]) -> Vec<u8> {
+        let instance_fqdn = format!("{instance}.{service}");
         let target_fqdn = format!("{target}.local");
         let mut out = Vec::new();
         // Header: response, 1 question, 3 records.
@@ -131,12 +141,12 @@ mod tests {
         out.extend_from_slice(&[0x00, 0x01]);
         out.extend_from_slice(&[0x00, 0x01]);
         out.extend_from_slice(&[0x00, 0x01]);
-        // Question: _rapsodo._tcp.local, PTR.
-        out.extend_from_slice(&encode_name("_rapsodo._tcp.local").unwrap());
+        // Question: service, PTR.
+        out.extend_from_slice(&encode_name(service).unwrap());
         out.extend_from_slice(&TYPE_PTR.to_be_bytes());
         out.extend_from_slice(&[0x00, 0x01]);
-        // Answer: PTR "_rapsodo._tcp.local" -> the instance.
-        out.extend_from_slice(&encode_name("_rapsodo._tcp.local").unwrap());
+        // Answer: PTR service -> the instance.
+        out.extend_from_slice(&encode_name(service).unwrap());
         out.extend_from_slice(&TYPE_PTR.to_be_bytes());
         out.extend_from_slice(&[0x00, 0x80]); // class IN with cache-flush
         out.extend_from_slice(&[0x00, 0x00, 0x2A, 0xF0]); // TTL
@@ -166,6 +176,12 @@ mod tests {
         out
     }
 
+    /// A response with PTR -> SRV -> A. `instance` is the announced name,
+    /// `target` the host name and `ip` its address.
+    fn sample_response_with(instance: &str, target: &str, ip: [u8; 4]) -> Vec<u8> {
+        sample_service_response("_rapsodo._tcp.local", instance, target, ip)
+    }
+
     fn sample_response() -> Vec<u8> {
         sample_response_with("MLM2-M2X001", "mlm2x001", [192, 168, 1, 42])
     }
@@ -187,11 +203,15 @@ mod tests {
         assert_eq!(records[0].rtype, TYPE_PTR);
         assert_eq!(records[0].owner, "_rapsodo._tcp.local.");
         assert_eq!(records[0].rdata.len(), 33, "instance name wire form");
-        let ip = pick(&records, "").expect("found");
+        let ip = pick(&records, "_rapsodo._tcp.local", "").expect("found");
         assert_eq!(ip, Ipv4Addr::new(192, 168, 1, 42));
         // The serial picks the same unit here; a different one changes nothing.
-        assert_eq!(pick(&records, "M2X001"), Some(ip));
-        assert_eq!(pick(&records, "m2x001"), Some(ip), "case does not matter");
+        assert_eq!(pick(&records, "_rapsodo._tcp.local", "M2X001"), Some(ip));
+        assert_eq!(
+            pick(&records, "_rapsodo._tcp.local", "m2x001"),
+            Some(ip),
+            "case does not matter"
+        );
     }
 
     #[test]
@@ -201,14 +221,45 @@ mod tests {
         let second = sample_response_with("MLM2-M2X999", "mlm2x999", [10, 0, 0, 9]);
         records.extend(parse_records(&second));
         assert_eq!(
-            pick(&records, ""),
+            pick(&records, "_rapsodo._tcp.local", ""),
             Some(Ipv4Addr::new(192, 168, 1, 42)),
             "first by default"
         );
         assert_eq!(
-            pick(&records, "M2X999"),
+            pick(&records, "_rapsodo._tcp.local", "M2X999"),
             Some(Ipv4Addr::new(10, 0, 0, 9)),
             "serial wins"
+        );
+    }
+
+    #[test]
+    fn unrelated_services_and_unknown_instances_are_ignored() {
+        let other_service =
+            sample_service_response("_http._tcp.local", "MLM2-M2X001", "printer", [192, 168, 1, 9]);
+        let unknown_instance =
+            sample_response_with("LivingRoomSpeaker", "speaker", [192, 168, 1, 10]);
+        let mut records = parse_records(&other_service);
+        records.extend(parse_records(&unknown_instance));
+        assert_eq!(
+            pick(&records, "_rapsodo._tcp.local", "M2X001"),
+            None,
+            "neither matches the queried service and identifies the unit"
+        );
+        // Once the real unit answers, it is selected over the earlier noise.
+        records.extend(parse_records(&sample_response()));
+        assert_eq!(
+            pick(&records, "_rapsodo._tcp.local", ""),
+            Some(Ipv4Addr::new(192, 168, 1, 42))
+        );
+    }
+
+    #[test]
+    fn serial_match_accepts_unit_without_mlm2_prefix() {
+        let records = parse_records(&sample_response_with("M2X001", "unit", [192, 168, 1, 55]));
+        assert_eq!(pick(&records, "_rapsodo._tcp.local", ""), None);
+        assert_eq!(
+            pick(&records, "_rapsodo._tcp.local", "M2X001"),
+            Some(Ipv4Addr::new(192, 168, 1, 55))
         );
     }
 
