@@ -1448,6 +1448,7 @@ impl Session {
                 }
             }
             event::SHOT_TRIGGERED => {
+                out.push(Output::Info("ShotTrigger (9043) received".into()));
                 self.shot_since_arm = true;
                 // The ball is gone; the next ball view sets it again. The
                 // last view goes too, so the status says PLACE BALL (not
@@ -1532,6 +1533,10 @@ impl Session {
         self.processing = None;
         self.shot_since_arm = true;
         let shot = ShotParameters::parse(data);
+        out.push(Output::Info(format!(
+            "ShotParameters (9005) received and decoded (valid={:?})",
+            shot.valid_shot
+        )));
         if shot.valid_shot != Some(true) {
             out.push(Output::Log(format!("shot not valid: {data}")));
             out.push(notice("The launch monitor could not read that shot."));

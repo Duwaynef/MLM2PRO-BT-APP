@@ -681,6 +681,7 @@ impl Shared {
                 },
             ),
             Output::Shot(metrics, club, elapsed) => {
+                crate::shot_timing::begin(&self.ctx.logger, elapsed);
                 self.log_line(
                     LogLevel::Debug,
                     &format!("MLM2XPRO shot: {metrics:?} {club:?}"),
@@ -1186,6 +1187,7 @@ impl Shared {
         // (the carry): no unit data, no secrets. The shot itself leaves
         // through the event channel, not the log.
         let logger = &self.ctx.logger;
+        crate::shot_timing::stamp(logger, "forward-shot");
         let Some(ball) = shot::ball_data(metrics) else {
             logger.warn(
                 self.identity
@@ -1250,6 +1252,7 @@ impl Shared {
                     .brand("MLM2XPRO: shot dropped - nobody listens for monitor events"),
             );
         }
+        crate::shot_timing::stamp(logger, "monitor-event-sent");
         // One info line per shot: how long after the unit's shot event the
         // app handed it to OpenConnect. Users report their delays with it.
         logger.info(self.identity.brand(&format!(
@@ -3104,7 +3107,10 @@ mod tests {
 
         // The shot event alone: out at once, without club data.
         let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
-        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        assert!(matches!(
+            &outputs[..],
+            [Output::Info(_), Output::Shot(_, None, _)]
+        ));
         for output in outputs {
             shared.handle(output);
         }
@@ -3171,7 +3177,10 @@ mod tests {
         let mut session = Session::new(shared.desired(), None);
 
         let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
-        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        assert!(matches!(
+            &outputs[..],
+            [Output::Info(_), Output::Shot(_, None, _)]
+        ));
         for output in outputs {
             shared.handle(output);
         }

@@ -453,6 +453,8 @@ pub struct LanConnection {
     /// Application frames received since the connect began, the sentinel's
     /// announcement included: any one of them proves the unit's API speaks.
     frames_seen: usize,
+    /// When the last batch of frames left `dealer.recv()` (shot-timing stamps).
+    recv_at: Instant,
     /// Frames received on the DEALER now open; a reopen starts it at 0.
     frames_on_dealer: usize,
     /// When the DEALER now open was opened (reopened), for its first-answer
@@ -737,6 +739,7 @@ pub async fn connect(
         profile,
         profile_cached,
         frames_seen: 0,
+        recv_at: Instant::now(),
         frames_on_dealer: 0,
         dealer_opened_at: None,
         dealer_reopened: false,
@@ -1211,7 +1214,9 @@ impl LanConnection {
             };
             match event {
                 Event::Frames(Ok(frames)) => {
+                    let recv_at = Instant::now();
                     for frame in frames {
+                        self.recv_at = recv_at;
                         self.trace_inbound(&frame, trace, &mut sent_at);
                         if let Flow::Stop(end) = self.feed(frame, shared, trace).await {
                             return end;
@@ -1333,7 +1338,18 @@ impl LanConnection {
     async fn feed(&mut self, frame: Vec<u8>, shared: &Arc<Shared>, trace: &TraceLog) -> Flow {
         self.frames_seen += 1;
         self.frames_on_dealer += 1;
-        for output in self.session.on_message(&frame, Instant::now()) {
+        let outputs = self.session.on_message(&frame, Instant::now());
+        if shared.ctx.logger.is_enabled(LogLevel::Trace)
+            && outputs.iter().any(|o| matches!(o, Output::Shot(..)))
+        {
+            // The frame that produced a shot: dealer.recv() to the end of
+            // `on_message` (the session decoded it).
+            shared.ctx.logger.trace(format!(
+                "[shot-timing] stage=frame-decoded since_dealer_recv={:.3} ms",
+                self.recv_at.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        for output in outputs {
             match self.handle_output(output, shared, trace).await {
                 Flow::Continue => {}
                 stop => return stop,
