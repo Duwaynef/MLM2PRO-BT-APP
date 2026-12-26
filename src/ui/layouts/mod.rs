@@ -429,11 +429,12 @@ pub(super) fn embedded_page(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSta
         Some(page) => app.monitor_panel.embedded_popped_out(page),
         None => app.putting_popped_out,
     };
+    let can_pop_out = embedded.is_some() || crate::ui::putting_master_on(&app.ctx);
     let mut pop_out = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).strong().size(18.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !popped_out(app) && pop_out_button(ui).clicked() {
+            if can_pop_out && !popped_out(app) && pop_out_button(ui).clicked() {
                 pop_out = true;
             }
         });

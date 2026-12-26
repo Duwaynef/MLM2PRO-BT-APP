@@ -576,6 +576,9 @@ impl AppShell {
     /// The putting content leaves the main window for its own one (the
     /// page's pop-out button). The camera keeps running as it is.
     fn pop_out_putting(&mut self, egui_ctx: &egui::Context) {
+        if !putting_master_on(&self.ctx) {
+            return;
+        }
         if !self.show_putting_window {
             self.show_putting();
         }

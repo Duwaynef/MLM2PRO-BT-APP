@@ -1089,17 +1089,16 @@ fn build() -> Vec<Spec> {
             false,
             "From the next connection",
         ),
-        spec(
-            "mlm2proBluetoothName",
-            "/Monitors/Mlm2Pro/BluetoothDeviceName",
-            "Bluetooth name",
-            Kind::Text { max: 64 },
-            "monitor",
-            Some(K::Mlm2Pro),
-            None,
-            false,
-            "Remembers the last device connected.",
-        ),
+        Spec {
+            monitor: Some(K::Mlm2Pro),
+            ..locked_spec(
+                "mlm2proBluetoothName",
+                "/Monitors/Mlm2Pro/BluetoothDeviceName",
+                "Bluetooth name",
+                "monitor",
+                "Remembers the last device connected.",
+            )
+        },
         secure_spec(
             "mlm2proWifiMode",
             "/Monitors/Mlm2Pro/WifiMode",

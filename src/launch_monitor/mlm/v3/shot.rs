@@ -146,11 +146,11 @@ fn provenance(
             Some(speed) if speed > 0.0 => Provenance::Measured,
             _ => Provenance::Missing,
         },
-        attack_angle: match club.map(|c| c.angle_of_attack) {
+        attack_angle: match club.and_then(|c| c.angle_of_attack) {
             Some(_) => Provenance::Measured,
             None => Provenance::Missing,
         },
-        club_path: match club.map(|c| c.path) {
+        club_path: match club.and_then(|c| c.path) {
             Some(_) => Provenance::Measured,
             None => Provenance::Missing,
         },
@@ -339,5 +339,30 @@ mod tests {
             !payload.contains("Carry") && !payload.contains("Apex"),
             "{payload}"
         );
+    }
+
+    #[test]
+    fn club_provenance_marks_missing_attack_angle_and_path() {
+        use crate::open_connect::Provenance;
+
+        let mut shot = parsed();
+        shot.club_path = None;
+        let ball = ball_data(&shot).unwrap();
+
+        // ClubSpeed only: attack angle and path are missing, not measured.
+        let msg = message(1, false, ball.clone(), &shot, None, BallType::default());
+        assert_eq!(msg.provenance.club_speed, Provenance::Measured);
+        assert_eq!(msg.provenance.attack_angle, Provenance::Missing);
+        assert_eq!(msg.provenance.club_path, Provenance::Missing);
+
+        // When the separate club report supplies them, they are measured.
+        let apart = ClubParameters {
+            attack_angle: Some(-2.5),
+            path: Some(1.2),
+        };
+        let msg = message(1, false, ball, &shot, Some(&apart), BallType::default());
+        assert_eq!(msg.provenance.club_speed, Provenance::Measured);
+        assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
+        assert_eq!(msg.provenance.club_path, Provenance::Measured);
     }
 }

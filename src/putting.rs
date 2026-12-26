@@ -321,10 +321,13 @@ impl PuttingManager {
             "Putting: Auto Close is now {}",
             if now_on { "on" } else { "off" }
         ));
-        // With the master off only the setting flips; nothing is started.
-        if self.ctx.read_ui(|ui| {
-            ui.settings.putting.use_native_putting || !ui.settings.putting.putting_enabled
-        }) {
+        // With the master off or putting not wanted, only the setting flips;
+        // nothing is started.
+        if !self.wanted.load(Ordering::SeqCst)
+            || self.ctx.read_ui(|ui| {
+                ui.settings.putting.use_native_putting || !ui.settings.putting.putting_enabled
+            })
+        {
             return;
         }
         self.stop_putting(true).await;
@@ -640,6 +643,9 @@ fn dispatch_putt_shot(
     is_native: bool,
     speed_measured: bool,
 ) {
+    if !ctx.read_ui(|ui| ui.settings.putting.putting_enabled) {
+        return;
+    }
     ctx.set_putting_bar(PuttingBar::PuttReceived);
 
     // The source rules: a recorded round takes the built-in camera only,
@@ -1127,6 +1133,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let mgr = PuttingManager::new(ctx.clone());
         // PT club + enabled so a valid putt dispatches through the receiver.
+        ctx.update_settings(|s| s.putting.putting_enabled = true);
         ctx.set_gspro_club("PT");
         mgr.putting_enabled.store(true, Ordering::SeqCst);
 
@@ -1192,6 +1199,11 @@ mod tests {
         let temp_guard = crate::testdirs::TempDirGuard::new(&format!("putt-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         let ctx = crate::state::SharedContext::new_in_dir(dir, cmd_tx);
+        ctx.update_settings(|s| s.putting.putting_enabled = true);
+        // The settings write queues a SettingsUpdated on the test channel;
+        // drop it so the shot assertions only ever see putt commands.
+        let mut cmd_rx = cmd_rx;
+        while cmd_rx.try_recv().is_ok() {}
         (temp_guard, ctx, Arc::new(AtomicBool::new(true)), cmd_rx)
     }
 
@@ -1497,6 +1509,53 @@ mod tests {
         assert_eq!(v["BallData"]["Hla"], 0.2);
         assert!(v["BallData"].get("Vla").is_none());
         assert!(v["BallData"].get("TotalSpin").is_none());
+        let _ = std::fs::remove_dir_all(&ctx.data_dir);
+    }
+
+    #[tokio::test]
+    async fn toggle_auto_close_does_not_enable_when_not_wanted() {
+        let (_keep, ctx, _enabled, _rx) = putt_ctx("toggle-unwanted");
+        ctx.update_settings(|s| {
+            s.putting.putting_enabled = true;
+            s.putting.use_native_putting = false;
+            s.putting.only_launch_when_putting = false;
+        });
+        ctx.set_putting_bar(PuttingBar::Off);
+        let mgr = PuttingManager::new(ctx.clone());
+        // wanted starts false: toggling auto-close flips the setting only.
+        mgr.toggle_auto_close().await;
+        assert!(ctx.read_ui(|ui| ui.settings.putting.only_launch_when_putting));
+        assert!(mgr.bound_port().await.is_none());
+        assert_eq!(ctx.snapshot().putting_bar, PuttingBar::Off);
+        let _ = std::fs::remove_dir_all(&ctx.data_dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_putt_shot_does_nothing_when_master_switch_is_off() {
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("master-off");
+        ctx.update_settings(|s| s.putting.putting_enabled = false);
+        while rx.try_recv().is_ok() {}
+        ctx.set_putting_bar(PuttingBar::Off);
+
+        dispatch_putt_shot(
+            &ctx,
+            &enabled,
+            Some(PuttingBallData {
+                ball_speed: 3.0,
+                total_spin: 0.0,
+                launch_direction: 0.2,
+            }),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(ctx.snapshot().putting_bar, PuttingBar::Off);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), sent_putt(&mut rx))
+                .await
+                .is_err(),
+            "no putt is sent while the master switch is off"
+        );
         let _ = std::fs::remove_dir_all(&ctx.data_dir);
     }
 }

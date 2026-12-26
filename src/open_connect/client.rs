@@ -458,13 +458,18 @@ fn spawn_spoof_keepalive(
             if !ctx_spoof.get_settings().open_connect.pretend_sgo {
                 continue;
             }
-            // PretendSquareGolf invents values: while Tournament Mode is
-            // active the made-up keepalive does not go out.
-            if ctx_spoof.tournament_active() {
+            // PretendSquareGolf invents values: while Tournament Mode or a
+            // Pureplay simulator is active the made-up keepalive does not go out.
+            if ctx_spoof.tournament_active() || ctx_spoof.pureplay_simulator_active() {
                 if !paused_logged {
-                    ctx_spoof.logger.info(
-                        "OpenConnectTCPClient: SGO keepalive paused - Tournament Mode is active.",
-                    );
+                    let reason = if ctx_spoof.pureplay_simulator_active() {
+                        "Pureplay simulator is active"
+                    } else {
+                        "Tournament Mode is active"
+                    };
+                    ctx_spoof.logger.info(format!(
+                        "OpenConnectTCPClient: SGO keepalive paused - {reason}."
+                    ));
                     paused_logged = true;
                 }
                 continue;
@@ -2182,6 +2187,38 @@ impl OpenConnectManager {
         }
     }
 
+    fn resolve_shot_payload(
+        &self,
+        msg: &OpenConnectApiMessage,
+        pretend_sgo: bool,
+    ) -> Option<String> {
+        match self.shot_payload(msg, pretend_sgo) {
+            ShotPayload::Send(p) => Some(p),
+            ShotPayload::Refuse(reason) => {
+                // Pureplay over OpenConnect: the shot must not go. One
+                // line says why; the shot is recorded as not sent.
+                self.ctx.logger.info(format!(
+                    "Pureplay (OpenConnect): shot #{} not sent - {reason}",
+                    msg.shot_number
+                ));
+                self.ctx
+                    .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
+                if self.is_connected() {
+                    self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
+                }
+                None
+            }
+            ShotPayload::Failed(e) => {
+                self.ctx.logger.error(format!(
+                    "OpenConnectTCPClient: Failed to serialize shot payload: {e}"
+                ));
+                self.ctx
+                    .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
+                None
+            }
+        }
+    }
+
     /// The JSON payload of one club-only packet for the connected
     /// simulator: the filtered payload for Pureplay over OpenConnect (a
     /// packet with nothing measured in it says nothing and does not go —
@@ -2241,30 +2278,8 @@ impl OpenConnectManager {
         // PretendSquareGolf invents values: while Tournament Mode is active
         // the normal format goes out instead, and the keepalive stays paused.
         let pretend_sgo = settings.open_connect.pretend_sgo && !self.ctx.tournament_active();
-        let payload = match self.shot_payload(&msg, pretend_sgo) {
-            ShotPayload::Send(p) => p,
-            ShotPayload::Refuse(reason) => {
-                // Pureplay over OpenConnect: the shot must not go. One
-                // line says why; the shot is recorded as not sent.
-                self.ctx.logger.info(format!(
-                    "Pureplay (OpenConnect): shot #{} not sent - {reason}",
-                    msg.shot_number
-                ));
-                self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                if self.is_connected() {
-                    self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
-                }
-                return;
-            }
-            ShotPayload::Failed(e) => {
-                self.ctx.logger.error(format!(
-                    "OpenConnectTCPClient: Failed to serialize shot payload: {e}"
-                ));
-                self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                return;
-            }
+        let Some(payload) = self.resolve_shot_payload(&msg, pretend_sgo) else {
+            return;
         };
         self.ctx
             .logger
@@ -2303,6 +2318,13 @@ impl OpenConnectManager {
             // on that wire instead of the JSON one.
             return self.send_pureplay_shot(msg).await;
         }
+        // Reconnect may have landed on a different target (such as Pureplay
+        // over OpenConnect): rebuild the payload against the active target.
+        let pretend_sgo = self.ctx.get_settings().open_connect.pretend_sgo
+            && !self.ctx.tournament_active();
+        let Some(payload) = self.resolve_shot_payload(&msg, pretend_sgo) else {
+            return;
+        };
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("Second attempt worked!");

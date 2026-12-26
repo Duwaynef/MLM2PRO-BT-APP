@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 pub const VERSION_KEY: &str = "SettingsVersion";
-pub const CURRENT_VERSION: u64 = 7;
+pub const CURRENT_VERSION: u64 = 8;
 
 type Document = Map<String, Value>;
 
@@ -51,6 +51,46 @@ pub fn upgrade(document: &mut Document) {
     }
     if version < 7 {
         ball_video_on_for_everyone(document);
+    }
+    if version < 8 {
+        migrate_mlm2xpro_wifi(document);
+    }
+}
+
+/// Version 8 removed `Monitors.Mlm2xPro.WifiSsid` / `WifiPassword` so both
+/// Rapsodo units share `Monitors.Mlm2Pro`'s saved Wi-Fi credentials. Copy any
+/// non-empty XPRO credentials (keeping `WifiPassword`'s `enc:<hex>` value as
+/// is) into `Monitors.Mlm2Pro` when `Mlm2Pro.WifiSsid` is empty or absent, and
+/// remove the deprecated keys from `Mlm2xPro`.
+fn migrate_mlm2xpro_wifi(document: &mut Document) {
+    let Some(Value::Object(monitors)) = document.get_mut("Monitors") else {
+        return;
+    };
+    let (xpro_ssid, xpro_pass) = {
+        let Some(Value::Object(xpro)) = monitors.get_mut("Mlm2xPro") else {
+            return;
+        };
+        (xpro.remove("WifiSsid"), xpro.remove("WifiPassword"))
+    };
+    let has_mlm2pro_ssid = monitors
+        .get("Mlm2Pro")
+        .and_then(|v| v.get("WifiSsid"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let xpro_ssid = xpro_ssid.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    let xpro_pass = xpro_pass.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    if !has_mlm2pro_ssid && (xpro_ssid.is_some() || xpro_pass.is_some()) {
+        let entry = monitors
+            .entry("Mlm2Pro".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(mlm2pro) = entry {
+            if let Some(ssid) = xpro_ssid {
+                mlm2pro.insert("WifiSsid".to_string(), ssid);
+            }
+            if let Some(pass) = xpro_pass {
+                mlm2pro.insert("WifiPassword".to_string(), pass);
+            }
+        }
     }
 }
 
@@ -1140,5 +1180,72 @@ mod tests {
         let before = again.clone();
         upgrade(&mut again);
         assert_eq!(again, before);
+    }
+
+    /// Version 8: deprecated `Monitors.Mlm2xPro.WifiSsid` / `WifiPassword`
+    /// migrate to `Monitors.Mlm2Pro` when `Mlm2Pro.WifiSsid` is empty/absent,
+    /// keeping `enc:<hex>` untouched, and are removed from `Mlm2xPro`.
+    #[test]
+    fn mlm2xpro_wifi_migrates_to_mlm2pro_in_version_8() {
+        use crate::settings_upgrade::upgrade;
+        use serde_json::json;
+
+        // Mlm2Pro absent: created and populated with XPRO credentials.
+        let mut d = json!({
+            "SettingsVersion": 7,
+            "Monitors": {
+                "Mlm2xPro": {
+                    "WifiSsid": "ClubHouse",
+                    "WifiPassword": "enc:deadbeef"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        upgrade(&mut d);
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiSsid"], "ClubHouse");
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiPassword"], "enc:deadbeef");
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiSsid").is_none());
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiPassword").is_none());
+
+        // Mlm2Pro already has a non-empty WifiSsid: kept, XPRO keys removed.
+        let mut d = json!({
+            "SettingsVersion": 7,
+            "Monitors": {
+                "Mlm2Pro": {
+                    "WifiSsid": "ExistingNet",
+                    "WifiPassword": "enc:1122"
+                },
+                "Mlm2xPro": {
+                    "WifiSsid": "OtherNet",
+                    "WifiPassword": "enc:3344"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        upgrade(&mut d);
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiSsid"], "ExistingNet");
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiPassword"], "enc:1122");
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiSsid").is_none());
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiPassword").is_none());
+
+        // Version 8 file is left alone.
+        let mut v8 = json!({
+            "SettingsVersion": 8,
+            "Monitors": {
+                "Mlm2xPro": {
+                    "WifiSsid": "Untouched"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let before = v8.clone();
+        upgrade(&mut v8);
+        assert_eq!(v8, before);
     }
 }

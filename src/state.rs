@@ -1733,7 +1733,7 @@ impl SharedContext {
             }
             report
         };
-        let report = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        let report = match crate::crash::guard(run) {
             Ok(report) => report,
             Err(_) => {
                 self.logger

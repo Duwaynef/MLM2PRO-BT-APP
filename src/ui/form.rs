@@ -306,7 +306,7 @@ pub fn u64_drag_enabled(
                 drag.update_while_editing(false),
             )
         })
-        .response;
+        .inner;
     if response.changed() {
         *dirty = true;
     }

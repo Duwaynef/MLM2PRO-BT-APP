@@ -785,6 +785,7 @@ async fn dto_never_carries_made_up_secrets() {
     let (ctx, _rx, _guard) = context("secrets");
     let dir = _guard.path().to_path_buf();
     ctx.update_settings(|s| {
+        s.monitors.mlm2pro.bluetooth_device_name = "MLM2-SERIAL-SECRET".into();
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "WIFI-SSID-SECRET".into();
         s.monitors.mlm2pro.native_wifi.wifi_phrase = "WIFI-PASS-SECRET".into();
         s.monitors.mlm2pro.web_api.web_api_code = "TOKEN-SECRET".into();
