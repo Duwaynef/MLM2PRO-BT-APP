@@ -1517,8 +1517,28 @@ pub fn badge_colors(
     fill: egui::Color32,
     banner_bg: egui::Color32,
 ) -> (egui::Color32, egui::Color32, egui::Color32) {
-    (fill, text_on(fill), text_on(banner_bg))
+    let preferred = text_on(banner_bg);
+    let other = if preferred == egui::Color32::WHITE {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    // The banner's own choice keeps the ring off the banner; when that
+    // leaves the ring too close to its fill (a mid-grey banner), the other
+    // pole is used if it still reaches 4.5:1 on the banner.
+    let ring = if contrast(preferred, fill) >= RING_FILL_FLOOR
+        || contrast(other, banner_bg) < MIN_CONTRAST
+        || contrast(other, fill) <= contrast(preferred, fill)
+    {
+        preferred
+    } else {
+        other
+    };
+    (fill, text_on(fill), ring)
 }
+
+/// The least contrast the thin ring keeps against its own badge fill.
+const RING_FILL_FLOOR: f32 = 2.5;
 
 /// The pill itself. The response covers the badge, so hover text can attach.
 fn pill_response(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
@@ -1919,8 +1939,18 @@ pub fn error(ctx: &egui::Context) -> egui::Color32 {
 /// The idle grey of a status bar or channel pill: the palette's muted text
 /// colour blended 70% into the panel, the same formula as the phone page's
 /// `--idle`.
+///
+/// A mid-grey between about 3.8:1 and 4.5:1 against black leaves no ring
+/// colour that clears both the banner (4.5:1) and a bright badge fill (2.5:1),
+/// so a darker result is lifted toward white until it reaches 4.6:1 against
+/// black; the ring on this banner is then black.
 pub fn idle(p: &Palette) -> egui::Color32 {
-    mix(p.panel, p.muted, 0.7)
+    to_floor(
+        mix(p.panel, p.muted, 0.7),
+        egui::Color32::WHITE,
+        egui::Color32::BLACK,
+        4.6,
+    )
 }
 
 /// The mid band of the RSSI and battery colours: the theme's own accent.
@@ -3148,8 +3178,8 @@ mod tests {
         let banners = [
             status_color(&ctx, "CONNECTED"),
             status_color(&ctx, "NOT CONNECTED"),
-            // A fixed idle-grey fixture: the live idle grey is palette-derived.
-            egui::Color32::from_rgb(120, 132, 150),
+            status_color(&ctx, "LOOKING FOR SIMULATOR"),
+            status_color(&ctx, "CHOOSE A SIMULATOR"),
             status_color(&ctx, "DISCONNECTED"),
             DANGER,
             WARN,
@@ -3164,6 +3194,16 @@ mod tests {
             egui::Color32::DARK_GREEN,
             egui::Color32::from_gray(96),
         ];
+        let mut banners = banners.to_vec();
+        // The live idle banner of every built-in theme, dark and light, at
+        // every contrast level.
+        for level in ContrastLevel::ALL {
+            for theme in AppTheme::ALL {
+                for dark in [true, false] {
+                    banners.push(idle(&Palette::new(theme, dark, level)));
+                }
+            }
+        }
         for bg in banners {
             for fill in fills {
                 let (f, text, ring) = badge_colors(fill, bg);
