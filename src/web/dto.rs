@@ -158,6 +158,8 @@ pub struct ThemeDto {
     pub ok: String,
     pub warn: String,
     pub danger: String,
+    /// The idle grey of a status bar, the desktop's `theme::idle`.
+    pub idle: String,
 }
 
 /// One palette as the page paints it: every colour of the desktop's
@@ -201,6 +203,9 @@ pub struct PaletteDto {
     pub warning: String,
     #[serde(rename = "dg")]
     pub error: String,
+    /// The idle grey of a status bar, the desktop's `theme::idle`.
+    #[serde(rename = "idl")]
+    pub idle: String,
     #[serde(rename = "okt")]
     pub good_text: String,
     #[serde(rename = "wnt")]
@@ -1121,6 +1126,7 @@ pub(crate) fn palette_dto(p: &crate::ui::theme::Palette) -> PaletteDto {
         good: hex(p.good),
         warning: hex(p.warning),
         error: hex(p.error),
+        idle: hex(crate::ui::theme::idle(p)),
         good_text: hex(lift(p.good)),
         warning_text: hex(lift(p.warning)),
         error_text: hex(lift(p.error)),
@@ -1152,6 +1158,7 @@ fn theme_dto(settings: &AppSettings) -> ThemeDto {
         ok: hex(palette.good),
         warn: hex(palette.warning),
         danger: hex(palette.error),
+        idle: hex(crate::ui::theme::idle(&palette)),
     }
 }
 

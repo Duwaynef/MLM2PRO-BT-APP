@@ -49,6 +49,8 @@
      and the ink on a state-coloured fill (dark mode: the page colour, light
      mode: the strong text colour, so it reads on both). */
   --idle: color-mix(in srgb, var(--muted) 70%, var(--panel));
+  /* (app.js overwrites it with the desktop's theme::idle value, which
+     lifts this mix to 4.6:1 against black.) */
   --state-ink: var(--surface);
   /* Style preset tokens (html[data-style] overrides them below). */
   --r-card: 12px;

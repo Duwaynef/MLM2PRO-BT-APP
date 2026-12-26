@@ -6745,3 +6745,29 @@ fn category_and_video_colors_derive_from_the_palette() {
     assert!(!css.contains("--cat-device: #"));
     assert!(!css.contains("html[data-dark=\"0\"] {\n  --state-ink: var(--strong);\n  --cat-"));
 }
+
+/// The page's idle grey is the desktop's `theme::idle`, shipped from Rust in
+/// both palette shapes (`idl` short key, `idle` long key), and app.js maps
+/// both keys to `--idle`.
+#[test]
+fn web_idle_color_is_the_desktop_idle() {
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{self, ContrastLevel, Palette};
+    let hex = |c: eframe::egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let mut seen = std::collections::HashSet::new();
+    for app_theme in [AppTheme::Default, AppTheme::Sunset, AppTheme::Fairway] {
+        for dark in [true, false] {
+            for level in [ContrastLevel::Standard, ContrastLevel::High] {
+                let p = Palette::new(app_theme, dark, level);
+                let dto = super::dto::palette_dto(&p);
+                assert_eq!(dto.idle, hex(theme::idle(&p)), "{app_theme:?} {dark} {level:?}");
+                let json = serde_json::to_value(&dto).unwrap();
+                assert_eq!(json["idl"], hex(theme::idle(&p)));
+                seen.insert(dto.idle);
+            }
+        }
+    }
+    assert!(seen.len() > 1, "idle follows the theme");
+    let js = include_str!("assets/app.js");
+    assert!(js.contains("idle: \"--idle\"") && js.contains("idl: \"--idle\""));
+}

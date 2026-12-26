@@ -55,14 +55,14 @@ const LONG_PALETTE_KEYS = {
   accent: "--accent", onAccent: "--on-accent", surface: "--surface", panel: "--panel",
   card: "--card", stripe: "--stripe", button: "--button", hover: "--hover",
   border: "--border", text: "--text", strong: "--strong", muted: "--muted",
-  ok: "--ok", warn: "--warn", danger: "--danger",
+  ok: "--ok", warn: "--warn", danger: "--danger", idle: "--idle",
 };
 const SHORT_PALETTE_KEYS = {
   ac: "--accent", oa: "--on-accent", su: "--surface", pa: "--panel",
   ca: "--card", st: "--stripe", bu: "--button", ho: "--hover",
   bo: "--border", te: "--text", sg: "--strong", mu: "--muted",
   ok: "--ok", wn: "--warn", dg: "--danger",
-  okt: "--ok-text", wnt: "--warn-text", dgt: "--danger-text",
+  idl: "--idle", okt: "--ok-text", wnt: "--warn-text", dgt: "--danger-text",
 };
 
 function applyPalette(palette, short, dark) {
