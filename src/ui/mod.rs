@@ -311,6 +311,13 @@ pub struct AppShell {
     tray_failed: bool,
     /// The window is hidden to the tray (so a minimize is not noticed twice).
     hidden_to_tray: bool,
+    /// Previous frame's OS-minimized state (to edge-trigger minimize-to-tray).
+    was_os_minimized: bool,
+    /// A tray "Show Window" restore was requested; ignore OS-minimized until
+    /// the window reports `!minimized`.
+    tray_restore_pending: bool,
+    /// Power-off was requested by the user (bypasses Close-to-Tray).
+    power_off_requested: bool,
     /// The drag of the frameless main window: the offset of the pointer from
     /// the window's outer top left, from the moment the bar's empty space was
     /// grabbed until the button is released.
@@ -449,6 +456,9 @@ impl AppShell {
             tray: None,
             tray_failed: false,
             hidden_to_tray: false,
+            was_os_minimized: false,
+            tray_restore_pending: false,
+            power_off_requested: false,
             chrome_drag_grab: None,
             last_replay_prompt,
             pending_replay: None,
@@ -601,6 +611,20 @@ impl AppShell {
         putting_window::start_camera(&self.ctx, &self.putting_tracker, &self.putting_window_state);
     }
 
+    /// Whether any putting view other than the auto-close popup is open.
+    fn other_putting_view_open(&self) -> bool {
+        self.putting_window_shown() || (self.inline_layout && self.page == ActivePage::Putting)
+    }
+
+    /// Stops the putting camera and closes its controls when no putting view
+    /// remains open (full window, inline Putting page, or popup).
+    fn stop_putting_if_unused(&mut self) {
+        if !self.other_putting_view_open() && self.putting_popup.is_none() {
+            self.putting_tracker.stop_nonblocking();
+            self.putting_window_state.camera_controls.close();
+        }
+    }
+
     fn close_putting(&mut self) {
         self.show_putting_window = false;
         self.putting_popped_out = false;
@@ -651,9 +675,7 @@ impl AppShell {
                     .logger
                     .info(format!("Putting popup closed: {reason}"));
                 self.retire_putting_popup(popup);
-                if self.show_putting_window || self.putting_tracker.is_running() {
-                    self.close_putting();
-                }
+                self.stop_putting_if_unused();
             }
             self.putting_follow = None;
             return;
@@ -685,11 +707,9 @@ impl AppShell {
                     ));
                     self.retire_putting_popup(popup);
                 }
-                // The full window or a popped-out page still wants the camera:
+                // The full window or the inline page still wants the camera:
                 // closing the popup alone leaves it running for them.
-                if self.show_putting_window || self.putting_tracker.is_running() {
-                    self.close_putting();
-                }
+                self.stop_putting_if_unused();
             }
             None => {}
         }
@@ -1278,6 +1298,7 @@ impl AppShell {
         match tray::effect_for(action) {
             tray::TrayEffect::ShowWindow => {
                 self.hidden_to_tray = false;
+                self.tray_restore_pending = true;
                 tray::show_window(egui_ctx);
             }
             // The tray's callback already closed the window; the close meets
@@ -1294,6 +1315,7 @@ impl AppShell {
                     // The driver asks something first (a Wi-Fi prompt): it
                     // shows in the window.
                     self.hidden_to_tray = false;
+                    self.tray_restore_pending = true;
                     tray::show_window(egui_ctx);
                 } else {
                     self.ctx.send(command);
@@ -1341,6 +1363,7 @@ impl AppShell {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             UnsavedThen::PowerOff => {
+                self.power_off_requested = true;
                 self.ctx.send(BackendCommand::Shutdown);
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1487,8 +1510,10 @@ impl eframe::App for AppShell {
         // unsaved text: it is discarded.
         self.sync_tray(egui_ctx, &ui_state);
         let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
-        let forced_exit =
-            ui_state.should_exit || ui_state.update_install_state.is_installing() || tray_quit;
+        let forced_exit = ui_state.should_exit
+            || ui_state.update_install_state.is_installing()
+            || tray_quit
+            || self.power_off_requested;
         let hides = tray::hides_to_tray(
             &ui_state.settings.application_settings,
             self.tray.as_ref().is_some_and(|t| t.is_active()),
@@ -1499,6 +1524,11 @@ impl eframe::App for AppShell {
         let os_close = egui_ctx.input(|i| i.viewport().close_requested());
         let chrome_close = std::mem::take(&mut self.chrome_close_pressed);
         let os_minimized = egui_ctx.input(|i| i.viewport().minimized) == Some(true);
+        if !os_minimized {
+            self.tray_restore_pending = false;
+        }
+        let just_minimized = os_minimized && !self.was_os_minimized;
+        self.was_os_minimized = os_minimized;
         if forced_exit {
             self.discard_unsaved();
             egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1510,7 +1540,7 @@ impl eframe::App for AppShell {
                 egui_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
             self.hide_to_tray(egui_ctx);
-        } else if hides && os_minimized && !self.hidden_to_tray {
+        } else if hides && just_minimized && !self.hidden_to_tray && !self.tray_restore_pending {
             // The system's own minimize (title bar, taskbar) hides as well.
             self.hide_to_tray(egui_ctx);
         } else if (os_close || chrome_close) && self.has_unsaved_text(&ui_state) {
@@ -1637,6 +1667,7 @@ impl eframe::App for AppShell {
                                     if self.has_unsaved_text(&ui_state) {
                                         self.open_unsaved_dialog(UnsavedThen::PowerOff);
                                     } else {
+                                        self.power_off_requested = true;
                                         self.ctx.send(BackendCommand::Shutdown);
                                         egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
@@ -2043,8 +2074,10 @@ impl eframe::App for AppShell {
             if !still_open {
                 if self.inline_layout {
                     // Closing the pop-out brings the content back to its
-                    // page; the camera keeps running.
+                    // page; stop the camera if no putting view remains.
+                    self.show_putting_window = false;
                     self.putting_popped_out = false;
+                    self.stop_putting_if_unused();
                 } else {
                     self.close_putting();
                 }
@@ -2067,6 +2100,7 @@ impl eframe::App for AppShell {
                 self.ctx
                     .logger
                     .info("Putting popup closed: closed by the user");
+                self.stop_putting_if_unused();
             }
         }
 
@@ -6400,15 +6434,14 @@ mod tests {
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
             });
-            // The ball position video, as an armed unit over
-            // the V3 LAN link waiting for a ball leaves it open: every
-            // window test draws it too.
-            use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView;
+            // The ball position video, as an armed unit waiting for a ball.
+            // The V3 LAN link stays down: with a camera link up the Wi-Fi
+            // prompt is stale (B), and the prompt window is what every window
+            // test draws.
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.fw6.show_ball_position_video = true;
             });
             self.ctx.update_ui(|ui| {
-                ui.mlm2pro_mut().v3_lan_connected = true;
                 ui.ball_wait = crate::launch_monitor::BallWait {
                     armed: true,
                     processing: false,

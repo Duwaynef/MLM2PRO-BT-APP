@@ -1868,6 +1868,7 @@ mod tests {
         }
         let shown = |path: &str, default: &Value| -> String {
             match path {
+                "/ApplicationSettings/UpdateChannel" => "this build's own channel".to_string(),
                 "/Video/ReplayAsPopup" => if default.as_bool() == Some(true) {
                     "Video Popup"
                 } else {
@@ -1903,8 +1904,10 @@ mod tests {
             }
         };
         for path in paths {
-            let default = defaults
-                .pointer(path)
+            // The same resolver the restore hover uses: the update channel is
+            // absent from the default file on purpose (unset follows the
+            // build), and restores to null.
+            let default = default_of(&defaults, path)
                 .unwrap_or_else(|| panic!("{path}: no default value"));
             assert_eq!(
                 readable_value(path, default, ""),

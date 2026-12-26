@@ -217,10 +217,11 @@ impl PuttingPopup {
             self.window = None;
             return false;
         }
+        self.window = Some(window);
         if !still_open {
             self.save_drag(app_ctx);
+            self.window = None;
         }
-        self.window = still_open.then_some(window);
         still_open
     }
 

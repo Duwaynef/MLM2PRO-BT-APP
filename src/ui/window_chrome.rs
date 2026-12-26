@@ -813,10 +813,18 @@ fn on_wayland() -> bool {
 /// after beat the corner itself. [`Edge::ALL`] lists the corners last: the
 /// last zone that contains the pointer is the one that acts.
 pub fn edge_resize_zones(ctx: &egui::Context) {
+    let (maximized, fullscreen) = ctx.input(|i| {
+        let vp = i.viewport();
+        (vp.maximized == Some(true), vp.fullscreen == Some(true))
+    });
+    if maximized || fullscreen {
+        return;
+    }
     let screen = ctx.screen_rect();
+    let vp_id = ctx.viewport_id();
     for edge in [Edge::North, Edge::South, Edge::East, Edge::West] {
         let rect = edge.rect(screen);
-        egui::Area::new(egui::Id::new(("titlebar_resize", edge)))
+        egui::Area::new(egui::Id::new(("titlebar_resize", vp_id, edge)))
             .fixed_pos(rect.min)
             .default_size(rect.size())
             .order(egui::Order::Foreground)
@@ -842,7 +850,7 @@ pub fn edge_resize_zones(ctx: &egui::Context) {
         // The press frame is the resize frame: the system takes the mouse
         // from here (a modal resize loop on Windows and X11), so the drag
         // never has to be followed.
-        if ctx.input(|i| i.pointer.any_pressed()) {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge.resize_direction()));
         }
     }

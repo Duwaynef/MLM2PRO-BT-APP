@@ -554,6 +554,7 @@ pub fn apply(ctx: &egui::Context, (source, level, design): ThemeKey) {
             font.size += TEXT_SIZE_BUMP;
         }
         style.spacing.button_padding = BUTTON_PADDING;
+        style.spacing.item_spacing = egui::Spacing::default().item_spacing;
         if tokens.compact_density_scale != 1.0 {
             style.spacing.button_padding.x *= tokens.compact_density_scale;
             style.spacing.item_spacing.x *= tokens.compact_density_scale;

@@ -901,7 +901,8 @@ impl ReplayPlayer {
     pub(crate) fn playing_frames(&self) -> bool {
         self.playing
             && (self.pump_a.status().is_live()
-                || (self.angle == ReplayAngle::SideBySide && self.pump_b.status().is_live()))
+                || ((self.angle == ReplayAngle::SideBySide || self.compare.is_some())
+                    && self.pump_b.status().is_live()))
     }
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
@@ -1498,7 +1499,22 @@ impl ReplayPlayer {
     /// their impact — is sought as soon as the clips are measured.
     fn sync_timeline_compare(&mut self) {
         let duration = |clip: &Option<ClipFrames>| clip.as_ref().and_then(ClipFrames::duration);
-        let (Some(dur_a), Some(dur_b)) = (duration(&self.clip_a), duration(&self.clip_b)) else {
+        let (dur_a, dur_b) = (duration(&self.clip_a), duration(&self.clip_b));
+        let (Some(dur_a), Some(dur_b)) = (dur_a, dur_b) else {
+            if let Some(dur) = dur_a.or(dur_b) {
+                if self.timeline.duration != dur {
+                    self.timeline.duration = dur;
+                    self.timeline.seek(self.timeline.position);
+                }
+            }
+            if let Some(info) = self
+                .clip_a
+                .as_ref()
+                .or(self.clip_b.as_ref())
+                .and_then(ClipFrames::info)
+            {
+                self.timeline.fps = info.fps as f64;
+            }
             return;
         };
         if let Some(info) = self.clip_a.as_ref().and_then(ClipFrames::info) {
@@ -1645,11 +1661,12 @@ impl ReplayPlayer {
     /// `true` when the next Play press should rewind to `0.0` before launching
     /// decoders (nominal end, pump `Finished`, or an earlier clip EOF).
     pub(crate) fn should_restart_from_zero(&self) -> bool {
+        let dual = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
+        let a_done = matches!(self.pump_a.status(), PumpStatus::Finished);
+        let b_done = matches!(self.pump_b.status(), PumpStatus::Finished);
         self.reached_eof
             || self.timeline.position >= self.timeline.duration
-            || matches!(self.pump_a.status(), PumpStatus::Finished)
-            || (self.angle == ReplayAngle::SideBySide
-                && matches!(self.pump_b.status(), PumpStatus::Finished))
+            || if dual { a_done && b_done } else { a_done }
     }
 
     /// `true` while decoders are actively producing frames or waiting for a
@@ -2083,7 +2100,7 @@ impl ReplayPlayer {
         // The clock runs while any clip of the angle is producing frames:
         // side by side keeps going after the shorter one has ended.
         let any_running = matches!(self.pump_a.status(), PumpStatus::Running)
-            || (self.angle == ReplayAngle::SideBySide
+            || ((self.angle == ReplayAngle::SideBySide || self.compare.is_some())
                 && matches!(self.pump_b.status(), PumpStatus::Running));
         if self.playing && any_running {
             let dt = self

@@ -817,11 +817,11 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 if labels.show_shot {
                     let mut title = format!("Shot {}", shot.shot_number);
                     if labels.show_date {
-                        if let Some(stored) = state.shot_store.first() {
-                            if let Some(at) =
-                                chrono::DateTime::from_timestamp(stored.created_at, 0)
+                        if let Some(stored) = state.shot_store.first().filter(|s| s.shot == *shot) {
+                            if let Some(at) = chrono::DateTime::from_timestamp(stored.created_at, 0)
                             {
-                                title = format!("{title} · {}", at.format("%b %d %H:%M"));
+                                let local = at.with_timezone(&chrono::Local);
+                                title = format!("{title} · {}", local.format("%b %d %H:%M"));
                             }
                         }
                     }

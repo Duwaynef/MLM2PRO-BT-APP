@@ -288,6 +288,7 @@ pub(super) fn open_replays(app: &mut AppShell, ctx: &egui::Context, state: &UiSt
     let list = entries(state);
     let target = selected_index(&list, &app.layout.selected)
         .and_then(|i| list[i].stored)
+        .filter(|shot| shot.video_count() > 0)
         .cloned();
     match target {
         Some(shot) => app.open_shot_replay(&shot, ctx),

@@ -766,6 +766,29 @@ pub fn render_band_with_badge(
     }
 
     let mut rects: Vec<egui::Rect> = Vec::with_capacity(cards.len());
+    let draw_badge = |ui: &mut egui::Ui, rects: &[egui::Rect]| {
+        if let Some((idx, warning, hover)) = badge_info.as_ref() {
+            if let Some(&rect) = rects.get(*idx) {
+                if *warning {
+                    let palette = theme::Palette::of(ui.ctx());
+                    let stripe = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + 5.0, rect.min.y + 6.0),
+                        egui::vec2(3.0, (rect.height() - 12.0).max(4.0)),
+                    );
+                    ui.painter()
+                        .rect_filled(stripe, egui::CornerRadius::same(2), palette.warning);
+                }
+                if let Some(hover) = hover {
+                    ui.interact(
+                        rect,
+                        ui.id().with("quality_badge_hover"),
+                        egui::Sense::hover(),
+                    )
+                    .on_hover_text(hover);
+                }
+            }
+        }
+    };
     ui.allocate_ui_with_layout(
         egui::vec2(cards_w, band_h),
         egui::Layout::top_down(egui::Align::LEFT),
@@ -788,7 +811,8 @@ pub fn render_band_with_badge(
                             &mut rects,
                             Sizing::Scale(1.0),
                             None,
-                        )
+                        );
+                        draw_badge(ui, &rects);
                     });
             } else {
                 draw_rows(
@@ -801,30 +825,10 @@ pub fn render_band_with_badge(
                     Sizing::Scale(1.0),
                     None,
                 );
+                draw_badge(ui, &rects);
             }
         },
     );
-    if let Some((idx, warning, hover)) = badge_info {
-        if let Some(&rect) = rects.get(idx) {
-            if warning {
-                let palette = theme::Palette::of(ui.ctx());
-                let stripe = egui::Rect::from_min_size(
-                    egui::pos2(rect.min.x + 5.0, rect.min.y + 6.0),
-                    egui::vec2(3.0, (rect.height() - 12.0).max(4.0)),
-                );
-                ui.painter()
-                    .rect_filled(stripe, egui::CornerRadius::same(2), palette.warning);
-            }
-            if let Some(hover) = hover {
-                ui.interact(
-                    rect,
-                    ui.id().with("quality_badge_hover"),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(hover);
-            }
-        }
-    }
     rects
 }
 

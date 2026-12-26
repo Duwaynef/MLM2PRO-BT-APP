@@ -99,10 +99,7 @@ impl ReplayBrowser {
             // The shot on screen — the pick, else the newest one the player
             // shows — and its Details button, which asks the host window for
             // the shot's details window.
-            let target = self
-                .shot
-                .as_deref()
-                .unwrap_or(candidates[current].id.as_str());
+            let target = candidates[picked].id.as_str();
             if ui
                 .button("Details")
                 .on_hover_text("Show this shot's extra data from the unit's zip")
