@@ -47,6 +47,15 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_INTERVAL: Duration = Duration::from_millis(200);
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// A stream waits this long after a wake before it looks at the state. The
+/// shot path changes the state many times in its first fraction of a
+/// millisecond, and every look takes the state lock; the stream stays out of
+/// that window so the simulator send and the launch monitor intake never
+/// queue behind it. It is the only wait: no timer tick, no batching window.
+const SETTLE: Duration = Duration::from_millis(2);
+/// The page stream sends the first change at once; changes that follow within
+/// this long merge into the next patch, so a burst never floods a phone.
+const MERGE: Duration = Duration::from_millis(20);
 /// A stalled client must not hold an event slot: give up on it after this.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause after a failing accept so the loop cannot spin.
@@ -296,6 +305,13 @@ pub struct App {
     /// The gap between the event-stream heartbeats; production keeps the
     /// page's silence clock fed, tests shorten it.
     pub(crate) heart_interval: Duration,
+    /// Test hook: replaces the safety-net timer of both streams (the 200 ms
+    /// page tick, the status API's interval) so a test can prove a push came
+    /// from the state-change wake and not from a timer.
+    pub(crate) fallback_interval: Option<Duration>,
+    /// Test hook: the status API producer rests this long after handling a
+    /// message, so a test can make a stream fall behind on purpose.
+    pub(crate) api_pause: Duration,
     /// Pairing outcomes, for the log: counts only, never a code or a token.
     pub(crate) pair_ok: std::sync::atomic::AtomicU64,
     pub(crate) pair_fail: std::sync::atomic::AtomicU64,
@@ -403,6 +419,8 @@ impl App {
             bind_ip: None,
             header_timeout: HEADER_TIMEOUT,
             heart_interval: HEARTBEAT,
+            fallback_interval: None,
+            api_pause: Duration::ZERO,
             pair_ok: std::sync::atomic::AtomicU64::new(0),
             pair_fail: std::sync::atomic::AtomicU64::new(0),
             page_loads: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1095,10 +1113,13 @@ impl Router {
             token,
             generation: self.app.runtime.generation(),
             last,
-            state_timer: tokio::time::interval_at(
-                tokio::time::Instant::now() + STATE_INTERVAL,
-                STATE_INTERVAL,
-            ),
+            // None = "the cached revision is unknown": the producer checks once
+            // at start, so a change between the snapshot and the spawn is sent.
+            seen_rev: None,
+            state_timer: {
+                let every = self.app.fallback_interval.unwrap_or(STATE_INTERVAL);
+                tokio::time::interval_at(tokio::time::Instant::now() + every, every)
+            },
             heart_timer: tokio::time::interval_at(
                 tokio::time::Instant::now() + self.app.heart_interval,
                 self.app.heart_interval,
@@ -1148,9 +1169,9 @@ impl Router {
     }
 
     /// `GET /api/v1/stream`: the same document as Server-Sent Events — one
-    /// `status` event at once, then a `status` event on every change (coalesced
-    /// to the stream's tick) and a `shot` event on every new shot, with a
-    /// comment keep-alive in the quiet. Its own cap, apart from the paired
+    /// `status` event at once, then, event-driven, a `status` event, a `shot`
+    /// event and the typed envelope events on every change, with a comment
+    /// keep-alive in the quiet. Its own cap, apart from the paired
     /// page's event streams.
     fn status_stream(self) -> Response<Body> {
         if self.app.api_streams.fetch_add(1, Ordering::SeqCst) >= MAX_API_STREAMS {
@@ -1166,13 +1187,22 @@ impl Router {
             "Phone & tablet page: status API stream opened from {}",
             net::log_peer_tag(self.peer)
         ));
-        let initial = super::status_api::status_json(&self.app.ctx);
+        // Subscribed before the first look: a change in between is caught by
+        // the first message or the safety-net check.
+        let (rx, listen) = self.app.ctx.subscribe_api_events();
+        let initial_parts = super::status_api::parts(&self.app.ctx);
+        let initial_sections: Vec<Value> = initial_parts
+            .sections
+            .iter()
+            .map(|(_, _, v)| v.clone())
+            .collect();
+        let initial = initial_parts.status;
         let interval = api_stream_interval(&self.app.ctx);
         // Missed ticks are delayed, not burst: a producer that fell behind (a
         // stalled send, a busy frame) must not fire a burst of ticks the
         // moment it wakes — one event per interval, always.
-        let mut state_timer =
-            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let every = self.app.fallback_interval.unwrap_or(interval);
+        let mut state_timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let state = ApiStreamState {
             app: self.app.clone(),
@@ -1180,12 +1210,16 @@ impl Router {
             // receive, so the first event is the first real change.
             last: without_time(&initial),
             last_shot: initial.get("lastShot").cloned(),
+            sections: initial_sections,
+            seq: 0,
+            rx,
             state_timer,
             state_interval: interval,
             heart_timer: tokio::time::interval_at(
                 tokio::time::Instant::now() + self.app.heart_interval,
                 self.app.heart_interval,
             ),
+            _listen: listen,
             _guard: ApiStreamGuard {
                 app: self.app.clone(),
                 tag: net::log_peer_tag(self.peer),
@@ -1289,9 +1323,18 @@ struct PairRequest {
 }
 
 async fn event_producer(mut state: EventState, tx: mpsc::Sender<Frame<Bytes>>) {
+    // Counted as a listener for state-change wakes for as long as this runs.
+    let app = state.app.clone();
+    let _watch = app.ctx.watch_state_changes();
+    state
+        .state_timer
+        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let notify = state.app.runtime.notify();
         let renewed = notify.notified();
+        // Created before the revision is read: a change in between wakes it.
+        let changed = app.ctx.state_changed();
+        let dirty = state.seen_rev != Some(state.app.ctx.state_revision());
         // When the client goes away (a reload drops the response body and with
         // it the receiver), end at once so the event slot is freed immediately.
         let closed = tx.closed();
@@ -1302,15 +1345,24 @@ async fn event_producer(mut state: EventState, tx: mpsc::Sender<Frame<Bytes>>) {
             _ = closed => {
                 break;
             }
+            _ = async { if !dirty { changed.await } } => {
+                // Something moved: send it after the settle. The only other
+                // wait comes after the send, so changes right behind it merge
+                // into the next patch.
+                tokio::select! {
+                    _ = tokio::time::sleep(SETTLE) => {}
+                    _ = tx.closed() => { break; }
+                }
+                if !push_patch(&mut state, &tx).await { break; }
+                tokio::select! {
+                    _ = tokio::time::sleep(MERGE) => {}
+                    _ = tx.closed() => { break; }
+                }
+            }
             _ = state.state_timer.tick() => {
-                if state.expired() { break; }
-                let now = state.app.snapshot_for(state.secure);
-                if now == state.last { continue; }
-                let patch = json_patch(&state.last, &now);
-                state.last = now;
-                let data = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_string());
-                let frame = Frame::data(Bytes::from(format!("event: patch\ndata: {data}\n\n")));
-                if !send_frame(&tx, frame).await { break; }
+                // The safety net: the same comparison on a timer, so nothing
+                // can stall if a wake were ever missed.
+                if !push_patch(&mut state, &tx).await { break; }
             }
             _ = state.heart_timer.tick() => {
                 // A visible event, not a comment: the page's silence clock
@@ -1321,6 +1373,26 @@ async fn event_producer(mut state: EventState, tx: mpsc::Sender<Frame<Bytes>>) {
             }
         }
     }
+}
+
+/// One state check of a page stream: false when the stream must end. Sends a
+/// patch only when the snapshot really differs from the last one sent.
+async fn push_patch(state: &mut EventState, tx: &mpsc::Sender<Frame<Bytes>>) -> bool {
+    if state.expired() {
+        return false;
+    }
+    // Read before the snapshot is built: a change during the build leaves the
+    // stream dirty, so the next round picks it up.
+    state.seen_rev = Some(state.app.ctx.state_revision());
+    let now = state.app.snapshot_for(state.secure);
+    if now == state.last {
+        return true;
+    }
+    let patch = json_patch(&state.last, &now);
+    state.last = now;
+    let data = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_string());
+    let frame = Frame::data(Bytes::from(format!("event: patch\ndata: {data}\n\n")));
+    send_frame(tx, frame).await
 }
 
 /// Send one SSE frame, but never hang on a stalled client: a slow send closes
@@ -1338,6 +1410,8 @@ struct EventState {
     secure: bool,
     generation: u64,
     last: PageDto,
+    /// The state revision the last comparison started from.
+    seen_rev: Option<u64>,
     state_timer: tokio::time::Interval,
     heart_timer: tokio::time::Interval,
     _guard: EventGuard,
@@ -1386,10 +1460,13 @@ fn api_stream_interval(ctx: &crate::state::SharedContext) -> Duration {
     Duration::from_millis(clamped)
 }
 
-/// The read-only Status API's stream producer: the status document on every
-/// change (coalesced to the tick), the last shot on every new one, and a
-/// comment keep-alive in the quiet. It ends when the client goes, when the
-/// API's own switch goes off, or when a send stalls.
+/// The read-only Status API's stream producer. Event-driven: every state
+/// change reaches it as one message from the context and is turned into
+/// events at once — the old `status` document and `shot` event unchanged,
+/// plus one typed envelope event per section that really changed. A timer at
+/// the configured interval stays as a safety net (it sends only a real
+/// difference too), a comment keep-alive covers the quiet. It ends when the
+/// client goes, when the API's own switch goes off, or when a send stalls.
 async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<Bytes>>) {
     loop {
         // When the client goes away (a reload drops the response body and
@@ -1399,6 +1476,34 @@ async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<B
             _ = closed => {
                 break;
             }
+            message = state.rx.recv() => {
+                let mut lagged = match message {
+                    Ok(_) => None,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Some(n),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                // Stay out of the shot path's first moments (see SETTLE).
+                tokio::time::sleep(SETTLE).await;
+                // Whatever else is already waiting is part of the same look
+                // at the state: no timer, no window, just no pointless repeat.
+                loop {
+                    match state.rx.try_recv() {
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                            lagged = Some(lagged.unwrap_or(0) + n);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let ok = match lagged {
+                    Some(missed) => api_resync(&mut state, &tx, missed).await,
+                    None => api_check(&mut state, &tx).await,
+                };
+                if !ok { break; }
+                if !state.app.api_pause.is_zero() {
+                    tokio::time::sleep(state.app.api_pause).await;
+                }
+            }
             _ = state.state_timer.tick() => {
                 // Re-arm immediately if the user changed the interval while
                 // this stream was open — delayed ticks there too, so the new
@@ -1406,52 +1511,16 @@ async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<B
                 let desired = api_stream_interval(&state.app.ctx);
                 if desired != state.state_interval {
                     state.state_interval = desired;
+                    let every = state.app.fallback_interval.unwrap_or(desired);
                     let mut timer = tokio::time::interval_at(
-                        tokio::time::Instant::now() + desired,
-                        desired,
+                        tokio::time::Instant::now() + every,
+                        every,
                     );
                     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     state.state_timer = timer;
                 }
-                // The API's own switch: off means off, and the streams end
-                // with it (the page off stops the whole listener).
-                if !state.app.ctx.get_settings().web.status_api {
-                    break;
-                }
-                let now = super::status_api::status_json(&state.app.ctx);
-                let now_shot = now.get("lastShot").cloned();
-                // A shot's number and time are its identity on the wire: the
-                // document carries no id or file name.
-                let shot_fresh = match (&now_shot, &state.last_shot) {
-                    (Some(cur), Some(prev)) => {
-                        cur.get("number") != prev.get("number")
-                            || cur.get("time") != prev.get("time")
-                    }
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-                if shot_fresh {
-                    if let Some(shot) = &now_shot {
-                        let data =
-                            serde_json::to_string(shot).unwrap_or_else(|_| "{}".to_string());
-                        let frame = Frame::data(Bytes::from(format!("event: shot\ndata: {data}\n\n")));
-                        if !send_frame(&tx, frame).await {
-                            break;
-                        }
-                    }
-                }
-                // The change comparison ignores the top-level clock: it moves
-                // every tick, and a moving clock is not a change.
-                let now_body = without_time(&now);
-                if now_body != state.last {
-                    state.last = now_body;
-                    state.last_shot = now_shot;
-                    let data = serde_json::to_string(&now).unwrap_or_else(|_| "{}".to_string());
-                    let frame = Frame::data(Bytes::from(format!("event: status\ndata: {data}\n\n")));
-                    if !send_frame(&tx, frame).await {
-                        break;
-                    }
-                }
+                // The safety net: the same check on a timer.
+                if !api_check(&mut state, &tx).await { break; }
             }
             _ = state.heart_timer.tick() => {
                 // A comment keep-alive: no event, just keeping the path warm.
@@ -1464,15 +1533,136 @@ async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<B
     }
 }
 
+fn sse_frame(event: &str, data: &str) -> Frame<Bytes> {
+    Frame::data(Bytes::from(format!("event: {event}\ndata: {data}\n\n")))
+}
+
+/// One typed envelope event.
+async fn send_envelope(
+    state: &mut ApiStreamState,
+    tx: &mpsc::Sender<Frame<Bytes>>,
+    event: &'static str,
+    section: &str,
+    data: Value,
+) -> bool {
+    state.seq += 1;
+    let envelope = super::status_api::Envelope::new(state.seq, event, section, data);
+    let json = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string());
+    send_frame(tx, sse_frame(event, &json)).await
+}
+
+/// The stream missed messages: tell the client, give it the full status, and
+/// then the current value of every typed section, so nothing stays unknown.
+async fn api_resync(
+    state: &mut ApiStreamState,
+    tx: &mpsc::Sender<Frame<Bytes>>,
+    missed: u64,
+) -> bool {
+    if !state.app.ctx.get_settings().web.status_api {
+        return false;
+    }
+    if !send_envelope(
+        state,
+        tx,
+        "resync",
+        "resync",
+        serde_json::json!({ "missed": missed }),
+    )
+    .await
+    {
+        return false;
+    }
+    api_check_inner(state, tx, true).await
+}
+
+/// One status check of an API stream: false when the stream must end.
+async fn api_check(state: &mut ApiStreamState, tx: &mpsc::Sender<Frame<Bytes>>) -> bool {
+    // The API's own switch: off means off, and the streams end with it (the
+    // page off stops the whole listener).
+    if !state.app.ctx.get_settings().web.status_api {
+        return false;
+    }
+    api_check_inner(state, tx, false).await
+}
+
+/// Looks at the state once and sends what really changed: the `shot` event
+/// for a new last shot, the typed envelope events for the sections that
+/// moved, and the `status` document when it differs (the top-level clock
+/// ignored). `everything` sends the full status and every section.
+async fn api_check_inner(
+    state: &mut ApiStreamState,
+    tx: &mpsc::Sender<Frame<Bytes>>,
+    everything: bool,
+) -> bool {
+    let parts = super::status_api::parts(&state.app.ctx);
+    let now = parts.status;
+    let now_shot = now.get("lastShot").cloned();
+    // A shot's number and time are its identity on the wire: the document
+    // carries no id or file name.
+    let shot_fresh = match (&now_shot, &state.last_shot) {
+        (Some(cur), Some(prev)) => {
+            cur.get("number") != prev.get("number") || cur.get("time") != prev.get("time")
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if shot_fresh {
+        if let Some(shot) = &now_shot {
+            let data = serde_json::to_string(shot).unwrap_or_else(|_| "{}".to_string());
+            if !send_frame(tx, sse_frame("shot", &data)).await {
+                return false;
+            }
+        }
+    }
+    let first = state.sections.is_empty();
+    let mut next_sections = Vec::with_capacity(parts.sections.len());
+    for (index, (event, section, value)) in parts.sections.into_iter().enumerate() {
+        let changed = if event == "shot_event" {
+            // The shot section follows the identity above.
+            shot_fresh && !value.is_null()
+        } else {
+            everything || (!first && state.sections.get(index) != Some(&value))
+        };
+        if changed
+            && !(everything && value.is_null())
+            && !send_envelope(state, tx, event, section, value.clone()).await
+        {
+            return false;
+        }
+        next_sections.push(value);
+    }
+    state.sections = next_sections;
+    // The change comparison ignores the top-level clock: it moves every tick,
+    // and a moving clock is not a change.
+    let now_body = without_time(&now);
+    if everything || now_body != state.last {
+        state.last = now_body;
+        state.last_shot = now_shot;
+        let data = serde_json::to_string(&now).unwrap_or_else(|_| "{}".to_string());
+        if !send_frame(tx, sse_frame("status", &data)).await {
+            return false;
+        }
+    }
+    true
+}
+
 struct ApiStreamState {
     app: Arc<App>,
     /// The last status document sent, without its top-level clock.
     last: Value,
     /// The last `lastShot` document sent, for the shot event's identity.
     last_shot: Option<Value>,
+    /// The typed sections as last looked at, in `status_api::parts` order;
+    /// empty until the first look.
+    sections: Vec<Value>,
+    /// Counts the typed events sent on this stream.
+    seq: u64,
+    /// State-change messages from the context.
+    rx: tokio::sync::broadcast::Receiver<u64>,
     state_timer: tokio::time::Interval,
     state_interval: Duration,
     heart_timer: tokio::time::Interval,
+    _listen: crate::state::StateWatchGuard,
     _guard: ApiStreamGuard,
 }
 
