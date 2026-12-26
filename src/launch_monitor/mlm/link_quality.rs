@@ -183,6 +183,19 @@ impl LinkQualityMonitor {
         }
     }
 
+    /// Unexpected drops of `transport` inside [`WINDOW`], read-only.
+    pub fn drops_in_window(&self, transport: LinkTransport, now: Instant) -> usize {
+        let stats = match transport {
+            LinkTransport::Usb => &self.usb,
+            LinkTransport::Wifi => &self.wifi,
+        };
+        stats
+            .drops
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= WINDOW)
+            .count()
+    }
+
     pub fn record_drop(
         &mut self,
         transport: LinkTransport,

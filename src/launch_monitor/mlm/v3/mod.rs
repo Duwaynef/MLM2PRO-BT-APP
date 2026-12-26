@@ -47,6 +47,7 @@ pub mod framing;
 pub mod identity;
 pub mod lan;
 pub mod link;
+pub mod link_health;
 pub mod mode;
 pub mod monitor;
 pub mod protocol;

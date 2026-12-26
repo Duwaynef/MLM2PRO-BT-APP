@@ -298,6 +298,9 @@ struct Inner {
     baseline: BTreeMap<String, Vec<(Ipv4Addr, u8)>>,
     /// Number of the connection attempt now running, or the last one.
     attempt: u64,
+    /// The link-health totals of the run that just ended, until the
+    /// connection task logs them.
+    health_summary: Option<super::link_health::HealthSummary>,
     /// The LAN address learned in this app run, for Wi-Fi reconnects.
     remembered_ip: Option<String>,
     /// Which transport that address came from. Only a Wi-Fi-learned address
@@ -425,6 +428,7 @@ impl Shared {
                 unit: None,
                 baseline: interface_snapshot(),
                 attempt: 0,
+                health_summary: None,
                 remembered_ip: None,
                 remembered_transport: None,
                 remembered_serial: None,
@@ -813,6 +817,44 @@ impl Shared {
         if let Some(v) = verdict {
             self.notify_unstable_link(v);
         }
+    }
+
+    /// The transport name the app labels this link with, and the USB
+    /// interface (for the host counters), for the link-health log.
+    pub(super) fn link_health_context(&self) -> (&'static str, Option<String>) {
+        let inner = self.lock();
+        let label = inner
+            .mode
+            .and_then(LinkTransport::from_mode)
+            .map_or("LAN", LinkTransport::label);
+        let iface = (inner.mode == Some(ConnectionMode::Usb))
+            .then(|| inner.last_usb_iface.clone())
+            .flatten();
+        (label, iface)
+    }
+
+    pub(super) fn set_health_summary(&self, summary: super::link_health::HealthSummary) {
+        self.lock().health_summary = Some(summary);
+    }
+
+    pub(super) fn take_health_summary(&self) -> Option<super::link_health::HealthSummary> {
+        self.lock().health_summary.take()
+    }
+
+    /// The end-of-run Info line: the totals the run left, with the drop and
+    /// attempt counters read from the driver (nothing is changed).
+    fn log_health_summary(&self, transport: ConnectionMode) {
+        let Some(summary) = self.take_health_summary() else {
+            return;
+        };
+        let attempts = self.lock().attempt;
+        let drops = LinkTransport::from_mode(transport).map_or(0, |t| {
+            self.lock().link_quality.drops_in_window(t, Instant::now())
+        });
+        self.log_line(
+            LogLevel::Info,
+            &summary.line(drops, attempts.saturating_sub(1)),
+        );
     }
 
     fn note_link_drop(&self, transport: ConnectionMode) {
@@ -2045,6 +2087,7 @@ impl V3Monitor {
             };
             shared.link_closed();
             shared.set_lan_ip(None);
+            shared.log_health_summary(transport);
             shared.set_trace(None);
             trace_for_task.summary(&outcome);
         });

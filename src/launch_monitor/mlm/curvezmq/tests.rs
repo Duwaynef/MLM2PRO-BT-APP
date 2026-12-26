@@ -13,10 +13,10 @@ use super::handshake::{
     BOX_PREFIX_WELCOME, COOKIE_LEN, HELLO_NAME, INITIATE_NAME, LONG_NONCE_LEN, WELCOME_NAME,
 };
 use super::zmtp::{
-    build_greeting, build_ping, command_plaintext, decode_frame, encode_frame, parse_properties,
-    validate_greeting, zmtp_property, PING_NAME, PING_TTL_DECISEC, PONG_NAME, READY_NAME,
-    ZMTP_FLAG_COMMAND, ZMTP_FLAG_LONG, ZMTP_FLAG_MORE, ZMTP_GREETING_LEN, ZMTP_MAJOR_VERSION,
-    ZMTP_MAX_FRAME, ZMTP_SIGNATURE,
+    build_greeting, build_ping, build_pong, command_plaintext, decode_frame, encode_frame,
+    parse_properties, validate_greeting, zmtp_property, PING_NAME, PING_TTL_DECISEC, PONG_NAME,
+    READY_NAME, ZMTP_FLAG_COMMAND, ZMTP_FLAG_LONG, ZMTP_FLAG_MORE, ZMTP_GREETING_LEN,
+    ZMTP_MAJOR_VERSION, ZMTP_MAX_FRAME, ZMTP_SIGNATURE,
 };
 use super::{
     box_nonce, generate_curve_client_pair, generate_keypair, key_bytes, random_bytes, z85_decode,
@@ -535,6 +535,65 @@ async fn plaintext_ping_is_answered_with_pong() {
     // The plain PING is invisible to recv(); only the echo surfaces.
     let message = dealer.recv().await.expect("recv");
     assert_eq!(message, vec![b"after-ping".to_vec()]);
+
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
+}
+
+/// The unit's PONG to our `ping()` closes the round-trip sample, in each of
+/// the three shapes a peer may use (sealed COMMAND, sealed data flags, plain
+/// command frame); the PONGs never reach the application.
+#[tokio::test]
+async fn pong_in_every_shape_closes_the_ping_sample() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_private = SecretKey::generate(&mut OsRng);
+    let server_seed_z85 = z85_encode(&key_bytes(server_private.public_key().as_bytes()));
+
+    let server_task = tokio::spawn(async move {
+        let AcceptedCurve {
+            mut stream,
+            curve_box,
+            ..
+        } = accept_curve_handshake(&listener, &server_private).await;
+        let mut nonce = 1u64;
+        for shape in 0..3 {
+            let plain = read_client_message(&mut stream, &curve_box).await;
+            assert!(plain[1..].starts_with(PING_NAME));
+            match shape {
+                0 => {
+                    let p = command_plaintext(&build_pong(b""));
+                    send_message(&mut stream, &curve_box, nonce, &p).await;
+                }
+                1 => {
+                    let mut p = vec![0u8];
+                    p.extend_from_slice(&build_pong(b""));
+                    send_message(&mut stream, &curve_box, nonce, &p).await;
+                }
+                _ => write_frame_raw(&mut stream, ZMTP_FLAG_COMMAND, &build_pong(b"")).await,
+            }
+            nonce += 1;
+            let mut data = vec![0u8];
+            data.extend_from_slice(format!("data{shape}").as_bytes());
+            send_message(&mut stream, &curve_box, nonce, &data).await;
+            nonce += 1;
+        }
+    });
+
+    let mut dealer = CurveDealer::connect(addr, &server_seed_z85, Duration::from_secs(10))
+        .await
+        .expect("curve handshake");
+    for shape in 0..3 {
+        dealer.ping().await.expect("ping");
+        let message = dealer.recv().await.expect("recv");
+        assert_eq!(message, vec![format!("data{shape}").into_bytes()]);
+    }
+    let samples = dealer.take_ping_samples();
+    assert_eq!((samples.sent, samples.missed), (3, 0));
+    assert_eq!(samples.rtts.len(), 3);
+    assert_eq!(dealer.take_ping_samples().rtts.len(), 0);
 
     tokio::time::timeout(Duration::from_secs(10), server_task)
         .await

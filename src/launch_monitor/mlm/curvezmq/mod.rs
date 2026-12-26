@@ -56,7 +56,7 @@ pub(crate) mod zmtp;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use dealer::CurveDealer;
+pub use dealer::{CurveDealer, PingSamples};
 pub use handshake::{generate_curve_client_pair, CurveClientPair};
 pub use z85::{z85_decode, z85_encode};
 
