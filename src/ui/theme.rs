@@ -2103,6 +2103,25 @@ pub const PUTTING_TRAIL: egui::Color32 = egui::Color32::YELLOW;
 pub const PUTTING_BALL_RING: egui::Color32 = egui::Color32::GREEN;
 pub const PUTTING_BALL_CROSS: egui::Color32 = egui::Color32::RED;
 
+/// The Impact Vision overlay's marks over the clip (see `impact_overlay`).
+/// The ball trail's circles and crosshair: bright green over the dark frames.
+pub const IMPACT_BALL: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
+
+/// The ball trail's line: the same green, see-through enough to read as a path.
+pub fn impact_trail() -> egui::Color32 {
+    let c = IMPACT_BALL;
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150)
+}
+
+/// The clubhead contour.
+pub const IMPACT_CONTOUR: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x6C, 0xE8);
+/// The head centre.
+pub const IMPACT_HEAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5A, 0x5A);
+/// The toe keypoint.
+pub const IMPACT_TOE: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xD3, 0x4D);
+/// The shaft-head joint.
+pub const IMPACT_JOINT: egui::Color32 = egui::Color32::from_rgb(0x67, 0xE8, 0xF0);
+
 /// Dim status text over the video window ("Camera stopped", a pump's
 /// status): grey, so it sits behind the picture's own colours.
 pub fn video_dim_text() -> egui::Color32 {

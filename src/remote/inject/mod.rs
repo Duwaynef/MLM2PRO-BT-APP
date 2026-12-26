@@ -475,16 +475,20 @@ impl<C: Clock> RemoteEngine<C> {
     /// action when it did.
     fn expire(&mut self) -> Option<String> {
         let held = self.held.as_ref()?;
-        if held.mode != HoldState::KeepDown {
-            return None;
-        }
         if self.clock.now_ms().saturating_sub(held.started_ms) <= self.max_hold_ms {
             return None;
         }
         let combo = held.combo;
         let action = held.action.clone();
+        let was_down = held.mode == HoldState::KeepDown;
         self.held = None;
         self.pending_after = None;
+        if !was_down {
+            // A Waiting hold has no key down; its Release was lost, so it
+            // only ends here instead of wedging the next press forever.
+            log::warn!("remote: waiting hold of {action} expired");
+            return Some(action);
+        }
         // Best effort: the key must not stay down even if the release
         // fails; the failure is logged, not thrown.
         if release_combo(self.inj.as_mut(), &self.clock, &combo).is_err() {
@@ -630,6 +634,12 @@ impl<C: Clock> RemoteEngine<C> {
             // wrong window.
             if let Err(e) = gate.before_send(self.inj.as_mut()) {
                 log::warn!("remote: hold key not sent: {e}");
+                // Decided: the key is skipped, not retried every tick (each
+                // retry would bring the simulator to the front again).
+                if let Some(h) = self.held.as_mut() {
+                    h.fired = true;
+                }
+                self.pending_after = None;
                 return;
             }
             if let Some(h) = self.held.as_mut() {
@@ -983,6 +993,25 @@ mod tests {
         // And the old key is down no more.
         assert_eq!(engine.held_action(), None);
         assert_eq!(events.steps().iter().filter(|(_, up)| *up).count(), 1);
+    }
+
+    #[test]
+    fn a_waiting_hold_with_a_lost_release_expires() {
+        let clock = FakeClock::default();
+        clock.at(0);
+        let inj = FakeInjector::new(clock.clone());
+        let mut engine = RemoteEngine::new(Box::new(inj), clock.clone());
+        let c = card("scorecard", Some("t"), HoldMode::Off);
+        engine.press(&c, &base_gate()).unwrap();
+        assert!(engine.held_action().is_some());
+        clock.sleep_ms(MAX_HOLD_MS + 1);
+        engine.tick(&base_gate());
+        assert_eq!(
+            engine.held_action(),
+            None,
+            "the lost release no longer wedges"
+        );
+        engine.press(&c, &base_gate()).unwrap();
     }
 
     #[test]

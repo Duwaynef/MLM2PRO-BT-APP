@@ -393,3 +393,15 @@ fn the_status_message_without_a_ball_key_has_the_plain_shape() {
         r#"{"DeviceID":"GSPRO-MLM2PRO","Units":"Yards","ShotNumber":0,"APIversion":"1","ShotDataOptions":{"ContainsBallData":false,"ContainsClubData":false,"LaunchMonitorIsReady":true,"IsHeartBeat":true}}"#
     );
 }
+
+#[test]
+fn gate_reset_forgets_everything_in_flight() {
+    let t0 = Instant::now();
+    let mut gate = ShotGate::default();
+    gate.shot_sent(t0);
+    gate.status_sent(t0);
+    gate.reset();
+    assert_eq!(gate.in_flight(), 0);
+    assert!(gate.open(t0));
+    assert_eq!(gate.since_shot(t0), None);
+}

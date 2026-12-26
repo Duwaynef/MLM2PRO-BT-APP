@@ -570,7 +570,7 @@ function action(payload, quiet = false, keepalive = false) {
       if (!response.ok) {
         if (!quiet) toast(body.error || "That change was refused.");
         // A refused change must not leave the control on the refused value.
-        refreshSettingsUI();
+        refreshSettingsUI(false);
         return { ok: false, error: body.error || "That change was refused." };
       }
       // Any write can move the settings (the Home card's Auto Close is one);
@@ -1525,14 +1525,26 @@ function renderSettingsTab() {
 
 // Redraw the whole settings tab in place: values move, the open page stays,
 // the scroll positions and the focused control survive the redraw.
-function refreshSettingsUI() {
+// keepDraft=false is a refused write: the control goes back to the computer's
+// value instead of keeping what was typed. Otherwise the redraw waits while a
+// password box has the focus or a value-list drag runs (the draft or the drag
+// would be lost) and runs once they end.
+let settingsRefreshDeferred = false;
+function refreshSettingsUI(keepDraft = true) {
   if (page !== "settings") return;
+  const active = document.activeElement;
+  const editingSecret = !!(active && active.dataset && active.dataset.writeOnly);
+  if (valueListDragging || (keepDraft && editingSecret)) {
+    settingsRefreshDeferred = true;
+    return;
+  }
+  settingsRefreshDeferred = false;
   const listScroll = $("settings-list-pane").scrollTop;
   const detailScroll = $("settings-detail-pane").scrollTop;
   const focused = document.activeElement;
   const focusedId = focused && focused.id ? focused.id : null;
   const focusedValue =
-    focused && "value" in focused ? focused.value : null;
+    keepDraft && focused && "value" in focused ? focused.value : null;
   renderSettingsTab();
   $("settings-list-pane").scrollTop = listScroll;
   $("settings-detail-pane").scrollTop = detailScroll;
@@ -1695,8 +1707,12 @@ function settingRow(field) {
       const input = element("input");
       input.type = "text";
       input.id = `setting-${field.id}`;
+      input.dataset.writeOnly = "1";
       row.replaceChild(input, edit);
       input.focus();
+      input.addEventListener("blur", () => {
+        if (settingsRefreshDeferred) refreshSettingsUI();
+      });
       input.addEventListener("change", () => {
         const value = input.value;
         if (value) {
@@ -1704,7 +1720,7 @@ function settingRow(field) {
             action({ action: "setSetting", id: field.id, value: { text: value } }),
           );
         }
-        refreshSettingsUI();
+        refreshSettingsUI(false);
       });
     });
     row.appendChild(wrap);
@@ -1827,13 +1843,15 @@ function addReset(row, field) {
   const reset = element("button", "set-reset-btn", "Reset");
   reset.type = "button";
   reset.addEventListener("click", () => {
-    action(
-      { action: "setSetting", id: field.id, value: actionValueFor(field.default) },
-      true,
-    ).then((res) => {
-      if (!res.ok) toast(res.error);
-      refreshSettingsUI();
-    });
+    confirmWrite(field, () =>
+      action(
+        { action: "setSetting", id: field.id, value: actionValueFor(field.default) },
+        true,
+      ).then((res) => {
+        if (!res.ok) toast(res.error);
+        refreshSettingsUI(false);
+      }),
+    );
   });
   line.appendChild(reset);
   row.appendChild(line);
@@ -2456,6 +2474,7 @@ function valueListView(options, entries, big, onChange) {
       valueListDragging = false;
       row.classList.remove("dragging");
       if (moved) commit(orderFromDom());
+      if (settingsRefreshDeferred) refreshSettingsUI();
     };
     drag.addEventListener("pointerup", end);
     drag.addEventListener("pointercancel", end);
@@ -4019,7 +4038,7 @@ function remoteCardButton(r, card, group) {
   btn.type = "button";
   btn.dataset.action = card.action;
   if (card.size === "Wide") btn.classList.add("w");
-  const colorClass = { Accent: "acc", Ok: "ok", Warn: "warn" }[card.color];
+  const colorClass = { Accent: "acc", Ok: "ok", Warn: "warn", Danger: "danger" }[card.color];
   if (colorClass) btn.classList.add(colorClass);
   if (card.changed) btn.classList.add("changed");
   btn.appendChild(remoteIconSvg(card.icon));
@@ -4388,6 +4407,17 @@ function remoteCardPatch(card, patch) {
   });
 }
 
+// Patches the card the sheet is open on; a card that is gone closes the sheet.
+function remoteCardPatchOpen(r, patch) {
+  const card = remoteFindCard(r, remoteSheetAction);
+  if (!card) {
+    remoteSheetClose();
+    return false;
+  }
+  remoteCardPatch(card, patch);
+  return true;
+}
+
 function renderRemoteSheet(r) {
   const sheet = $("remote-sheet");
   if (!remoteSheetKind) {
@@ -4627,7 +4657,7 @@ function renderIconsSheet(sheet, r) {
     btn.appendChild(remoteIconSvg(name));
     btn.appendChild(element("span", "rc-lbl", name.replaceAll("_", " ")));
     btn.addEventListener("click", () => {
-      remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: name });
+      if (!remoteCardPatchOpen(r, { icon: name })) return;
       remoteSheetKind = "card";
       renderRemoteSheet(r);
     });
@@ -4646,7 +4676,7 @@ function renderIconsSheet(sheet, r) {
       btn.addEventListener("click", () => {
         // One form everywhere: the bare icon name (the operations read the
         // old `user/`-prefixed entries too).
-        remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: name });
+        if (!remoteCardPatchOpen(r, { icon: name })) return;
         remoteSheetKind = "card";
         renderRemoteSheet(r);
       });
@@ -4686,7 +4716,7 @@ function renderKeySheet(sheet, r) {
       const patch = remoteSheetField === "holdkey"
         ? { hold: { SendAfter: { delay_ms: remoteFindCard(r, remoteSheetAction)?.hold_ms || 500, key: combo } } }
         : { key: combo };
-      remoteCardPatch(remoteFindCard(r, remoteSheetAction), patch);
+      if (!remoteCardPatchOpen(r, patch)) return;
       remoteSheetKind = "card";
       renderRemoteSheet(r);
     });

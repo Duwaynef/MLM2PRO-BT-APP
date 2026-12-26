@@ -104,6 +104,11 @@ impl ShotGate {
         self.queue.push_back((now, InFlight::Shot));
     }
 
+    /// The connection ended: nothing is in flight any more.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// A status message went out: its answer is in line too.
     pub fn status_sent(&mut self, now: Instant) {
         self.queue.push_back((now, InFlight::Status));

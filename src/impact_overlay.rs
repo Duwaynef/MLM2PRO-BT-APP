@@ -186,22 +186,6 @@ pub fn save(shots: &Path, stored: &StoredShot, overlay: &ImpactOverlay) -> Resul
 
 // -- painting -----------------------------------------------------------------
 
-/// The ball trail's colours: bright green over the dark GS frames, the hue
-/// the research record's verified example drawings use.
-const BALL_COLOR: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
-/// The trail line: the same green, see-through enough to read as a path.
-fn trail_color() -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(0x45, 0xE0, 0x7A, 150)
-}
-/// The clubhead contour: magenta, as in the verified example drawings.
-const CONTOUR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x6C, 0xE8);
-/// The head centre: red.
-const HEAD_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5A, 0x5A);
-/// The toe keypoint: the app's GS ring amber.
-const TOE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xD3, 0x4D);
-/// The shaft-head joint: cyan.
-const JOINT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x67, 0xE8, 0xF0);
-
 /// Paint one tile's overlays at the frame the tile shows: the ball's
 /// detected positions up to the playhead as circles with a crosshair, joined
 /// by a thin trail that grows with playback, scrubbing and stepping; and the
@@ -247,10 +231,14 @@ pub fn draw_tile(
         if pts.len() > 1 {
             painter.add(egui::Shape::line(
                 pts,
-                egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), trail_color()),
+                egui::Stroke::new(
+                    (1.5 * scale).clamp(1.0, 2.5),
+                    crate::ui::theme::impact_trail(),
+                ),
             ));
         }
-        let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), BALL_COLOR);
+        let stroke =
+            egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), crate::ui::theme::IMPACT_BALL);
         for f in &visible {
             let Some(b) = f.ball else { continue };
             let c = at(b.u, b.v);
@@ -279,7 +267,10 @@ pub fn draw_tile(
                     pts.push(pts[0]); // closed
                     painter.add(egui::Shape::line(
                         pts,
-                        egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), CONTOUR_COLOR),
+                        egui::Stroke::new(
+                            (2.0 * scale).clamp(1.0, 3.0),
+                            crate::ui::theme::IMPACT_CONTOUR,
+                        ),
                     ));
                 }
                 // The head reaches the toe and the joint, as the unit sees
@@ -291,16 +282,16 @@ pub fn draw_tile(
                     );
                 };
                 if let (Some(h), Some(t)) = (club.head, club.toe) {
-                    line(h, t, TOE_COLOR);
+                    line(h, t, crate::ui::theme::IMPACT_TOE);
                 }
                 if let (Some(h), Some(j)) = (club.head, club.joint) {
-                    line(h, j, JOINT_COLOR);
+                    line(h, j, crate::ui::theme::IMPACT_JOINT);
                 }
                 let dot_r = (3.0 * scale).clamp(2.0, 5.0);
                 for (p, color) in [
-                    (club.head, HEAD_COLOR),
-                    (club.toe, TOE_COLOR),
-                    (club.joint, JOINT_COLOR),
+                    (club.head, crate::ui::theme::IMPACT_HEAD),
+                    (club.toe, crate::ui::theme::IMPACT_TOE),
+                    (club.joint, crate::ui::theme::IMPACT_JOINT),
                 ]
                 .into_iter()
                 .filter_map(|(p, color)| p.map(|p| (p, color)))

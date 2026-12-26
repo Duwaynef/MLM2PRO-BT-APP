@@ -255,9 +255,9 @@ fn bind_source(device: &DshowDevice) -> Result<IBaseFilter, String> {
 }
 
 /// Whether a listed device is the one wanted: the path when both sides know
-/// it, else the name (as [`super::merge`] decides).
+/// the wanted one has it, else the name.
 fn same_device(name: &str, path: &str, wanted: &DshowDevice) -> bool {
-    if !path.is_empty() && !wanted.path.is_empty() {
+    if !wanted.path.is_empty() {
         path == wanted.path
     } else {
         name == wanted.name
@@ -839,7 +839,10 @@ fn stream_modes(
         if described.is_err() || media.is_null() {
             lines.push(format!(
                 "Putting camera {name}: capability {index}: skipped (the driver cannot describe it: {})",
-                described.unwrap_err()
+                described.err().map_or_else(
+                    || "no media type returned".to_string(),
+                    |e| e.to_string()
+                )
             ));
             continue;
         }
@@ -947,7 +950,8 @@ fn cap_line(
     // SAFETY: stream_modes checked the block is at least this struct and
     // GetStreamCaps just filled it.
     let range = unsafe {
-        let caps_struct = &*(caps.as_ptr() as *const VIDEO_STREAM_CONFIG_CAPS);
+        let caps_struct =
+            ptr::read_unaligned(caps.as_ptr().cast::<VIDEO_STREAM_CONFIG_CAPS>());
         format!(
             "caps min {}, max {}",
             caps_struct.MinFrameInterval, caps_struct.MaxFrameInterval

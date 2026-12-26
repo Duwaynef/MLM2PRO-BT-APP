@@ -1729,7 +1729,9 @@ impl SharedContext {
             );
             if video.dont_keep_videos && (end_of_run || startup) {
                 let keep = (!end_of_run).then_some(active.as_str());
-                report.videos_removed = shot_store::remove_all_videos(&shots_dir, keep);
+                let ids = shot_store::remove_all_videos_ids(&shots_dir, keep);
+                report.videos_removed += ids.len();
+                report.videos_stripped.extend(ids);
             }
             report
         };
@@ -1752,15 +1754,21 @@ impl SharedContext {
         ));
         // The lists must not show shots that are gone, or clips that are.
         let gone: HashSet<&str> = report.shots_removed.iter().map(String::as_str).collect();
-        if !gone.is_empty() || report.videos_removed > 0 {
-            let strip = report.videos_removed > 0;
+        let stripped: HashSet<&str> = report.videos_stripped.iter().map(String::as_str).collect();
+        if !gone.is_empty() || !stripped.is_empty() {
             self.update_ui(|ui| {
                 let clean = |list: &mut Vec<StoredShot>| {
                     list.retain(|s| !gone.contains(s.id.as_str()));
-                    if strip && end_of_run {
-                        for s in list.iter_mut() {
-                            s.angle1 = None;
-                            s.angle2 = None;
+                    // Only the shots whose clips were really deleted, whenever
+                    // the cleanup ran (mid-session prunes included).
+                    for s in list.iter_mut().filter(|s| stripped.contains(s.id.as_str())) {
+                        s.angle1 = None;
+                        s.angle2 = None;
+                        s.impact_zip = None;
+                        s.swing_impact_frame = None;
+                        s.angle2_clip_fps = None;
+                        if s.video == crate::shot_store::VideoFlag::Expected {
+                            s.video = crate::shot_store::VideoFlag::None;
                         }
                     }
                 };
@@ -2539,11 +2547,19 @@ impl SharedContext {
         &self,
         spawn: impl FnOnce() -> Result<crate::remote::RemoteController, crate::remote::Refusal>,
     ) -> Option<Arc<crate::remote::RemoteController>> {
+        if let Some(ready) = self.remote_ctrl.lock().expect("remote lock").clone() {
+            return Some(ready);
+        }
+        // The spawn can block (the portal probe takes up to 5 s): it runs
+        // outside the lock, so readers of the controller are not held up. The
+        // result is stored only if nobody else stored one meanwhile; a spare
+        // controller is dropped.
+        let spawned = spawn().ok().map(Arc::new);
         let fresh = {
             let mut guard = self.remote_ctrl.lock().expect("remote lock");
-            if guard.is_none() {
-                *guard = spawn().ok().map(Arc::new);
-                guard.is_some()
+            if guard.is_none() && spawned.is_some() {
+                *guard = spawned;
+                true
             } else {
                 false
             }

@@ -124,18 +124,23 @@ pub fn load_frame_rgba(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
         }
         "jpg" | "jpeg" => {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = |e: std::io::Error| format!("{}: {e}", path.display());
-            let decoder = mozjpeg::Decompress::new_mem(&data).map_err(text)?;
-            let mut picture = decoder.rgb().map_err(text)?;
-            let (w, h) = (picture.width(), picture.height());
-            let mut rgb = vec![0u8; picture.min_flat_buffer_size()];
-            picture.read_scanlines_into::<u8>(&mut rgb).map_err(text)?;
-            picture.finish().map_err(text)?;
-            let mut rgba = Vec::with_capacity(w * h * 4);
-            for px in rgb.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            Ok((rgba, w, h))
+            // The C decoder's panics (a damaged file) end this one frame,
+            // not the run.
+            crate::crash::guard(|| -> Result<(Vec<u8>, usize, usize), String> {
+                let text = |e: std::io::Error| format!("{}: {e}", path.display());
+                let decoder = mozjpeg::Decompress::new_mem(&data).map_err(text)?;
+                let mut picture = decoder.rgb().map_err(text)?;
+                let (w, h) = (picture.width(), picture.height());
+                let mut rgb = vec![0u8; picture.min_flat_buffer_size()];
+                picture.read_scanlines_into::<u8>(&mut rgb).map_err(text)?;
+                picture.finish().map_err(text)?;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for px in rgb.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                Ok((rgba, w, h))
+            })
+            .unwrap_or_else(|_| Err(format!("{}: the JPEG decoder failed", path.display())))
         }
         _ => Err(format!("{}: unsupported image extension", path.display())),
     }

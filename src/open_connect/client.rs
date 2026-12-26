@@ -309,6 +309,7 @@ impl SessionShared {
         self.ctx.set_pureplay_markerless(false);
         self.ctx.set_simulator_port(None);
         self.ctx.set_simulator(None);
+        self.ctx.update_ui(|ui| ui.shot_gate.reset());
         if let Ok(mut w) = self.writer_tx.lock() {
             *w = None;
         }
@@ -490,11 +491,11 @@ fn spawn_spoof_keepalive(
                     readiness_reported: ctx_spoof.readiness_reported(),
                     wait: &ctx_spoof.simulator_readiness(),
                 });
+                // Not between a shot and its answer, with or without a plan.
+                if !ctx_spoof.read_ui(|ui| ui.shot_gate.open(Instant::now())) {
+                    continue;
+                }
                 match plan {
-                    // Not between a shot and its answer.
-                    Some(_) if !ctx_spoof.read_ui(|ui| ui.shot_gate.open(Instant::now())) => {
-                        continue;
-                    }
                     Some(p) => p.json,
                     None => build_sgo_keepalive_message().to_string(),
                 }
@@ -510,6 +511,7 @@ fn spawn_spoof_keepalive(
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             };
             if sent {
+                note_status_sent(&ctx_spoof, Instant::now());
                 ctx_spoof
                     .logger
                     .trace("OpenConnectTCPClient: SGO keepalive sent.");
@@ -523,6 +525,24 @@ fn spawn_spoof_keepalive(
     });
     handle.abort_handle()
 }
+/// Whether the chosen simulator is known to answer status messages 1:1
+/// (GSPro). For the others a status is not put in line, so a shot's 200 is
+/// never taken for a status answer.
+fn simulator_acks_status(ctx: &SharedContext) -> bool {
+    use crate::settings::Simulator;
+    matches!(
+        ctx.get_settings().open_connect.simulator,
+        Simulator::Auto | Simulator::GsPro
+    )
+}
+
+/// Records a status message on the gate (when its answer is expected).
+fn note_status_sent(ctx: &SharedContext, now: Instant) {
+    if simulator_acks_status(ctx) {
+        ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+    }
+}
+
 /// Run an OpenConnect JSON session until the link ends.
 async fn run_json_session(
     shared: SessionShared,
@@ -1760,7 +1780,10 @@ impl OpenConnectManager {
             self.is_device_armed.store(false, Ordering::SeqCst);
             self.is_putting.store(false, Ordering::SeqCst);
             self.ctx.take_simulator_ready_dropped();
-            self.ctx.update_ui(|ui| ui.status_sent_at = None);
+            self.ctx.update_ui(|ui| {
+                ui.status_sent_at = None;
+                ui.shot_gate.reset();
+            });
             // The choice ends with the connection: a fresh search starts
             // clean instead of waiting for the old target.
             if let Ok(mut chosen) = self.chosen.lock() {
@@ -1854,7 +1877,7 @@ impl OpenConnectManager {
             self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
             // In line with the answers: a 200 answering this must not stand
             // in for a shot's answer.
-            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+            note_status_sent(&self.ctx, now);
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent (ready={}, ball={})",
                 message.fields.0,
@@ -1884,7 +1907,7 @@ impl OpenConnectManager {
         if self.send_raw_json(&json) {
             let now = Instant::now();
             self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
-            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+            note_status_sent(&self.ctx, now);
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent now (ready={ready}, ball={})",
                 ball_detected.map_or("omitted".to_string(), |b| b.to_string())
@@ -2403,6 +2426,8 @@ impl OpenConnectManager {
             };
             if sent {
                 self.ctx.logger.info("Second attempt worked!");
+                self.ctx
+                    .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
                 self.remember_sent(&msg);
                 self.ctx
                     .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
@@ -2533,9 +2558,11 @@ impl OpenConnectManager {
                 None
             };
             if let Some(kind) = kind {
+                let acks = simulator_acks_status(&self.ctx);
                 self.ctx.update_ui(|ui| match kind {
                     status::InFlight::Shot => ui.shot_gate.shot_sent(Instant::now()),
-                    status::InFlight::Status => ui.shot_gate.status_sent(Instant::now()),
+                    status::InFlight::Status if acks => ui.shot_gate.status_sent(Instant::now()),
+                    status::InFlight::Status => {}
                 });
             }
         }
