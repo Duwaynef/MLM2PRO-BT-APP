@@ -295,14 +295,27 @@ pub fn usb_ids_of(iface_name: &str) -> Option<String> {
 
 /// The advice when no link was found.
 pub fn missing_link_advice() -> &'static str {
-    "is the MLM2XPRO plugged in with a data-capable USB cable? On macOS the \
-     OS has no RNDIS driver: start a bridge (TetherKit) first. The trace log \
+    "is the unit plugged in with a data-capable USB cable? On macOS the \
+     OS has no RNDIS driver: start a USB bridge first (the built-in one \
+     under Settings -> USB Bridge Setup, or TetherKit). The trace log \
      lists every interface that appeared since the app started."
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The advice is neutral to the unit and names both macOS bridges.
+    #[test]
+    fn the_missing_link_advice_names_both_bridges() {
+        let advice = missing_link_advice();
+        assert!(advice.contains("USB Bridge Setup"), "{advice}");
+        assert!(advice.contains("TetherKit"), "{advice}");
+        assert!(
+            !advice.contains("MLM2XPRO") && !advice.contains("MLM2PRO"),
+            "{advice}"
+        );
+    }
 
     #[test]
     fn gadget_subnets_are_small_private_ones() {

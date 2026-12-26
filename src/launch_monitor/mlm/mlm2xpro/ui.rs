@@ -40,6 +40,8 @@ pub struct Mlm2xProPanel {
     ball_video_place: PlaceControls,
     /// Shared Windows "Remove Old MLM Pairings" button and confirm modal.
     old_pairings: fw6::old_pairings::OldPairingsUi,
+    /// The shared FW 6 USB bridge prompt and button (macOS).
+    usb_bridge: fw6::usb_bridge_prompt::UsbBridgeUi,
 }
 
 impl Default for Mlm2xProPanel {
@@ -55,6 +57,7 @@ impl Default for Mlm2xProPanel {
             ball_video: fw6::ball_video::BallVideo::for_identity(V3Identity::Mlm2xPro),
             ball_video_place: PlaceControls::default(),
             old_pairings: fw6::old_pairings::OldPairingsUi::default(),
+            usb_bridge: fw6::usb_bridge_prompt::UsbBridgeUi::default(),
         }
     }
 }
@@ -96,6 +99,10 @@ impl MonitorUiPanel for Mlm2xProPanel {
         true
     }
 
+    fn sync_draft(&mut self, draft: &mut AppSettings, saved: &AppSettings) {
+        self.usb_bridge.sync_draft(draft, saved);
+    }
+
     fn on_exit(&mut self) {
         self.align.show_alignment = false;
         self.ball_video.stop_decoder();
@@ -118,6 +125,7 @@ impl MonitorUiPanel for Mlm2xProPanel {
                 self.wifi_prompt = None;
             }
         }
+        self.usb_bridge.window(egui_ctx, cx);
         self.old_pairings.window(egui_ctx, cx);
         // The camera is the Alignment window's while that is open.
         self.ball_video
@@ -171,6 +179,11 @@ impl MonitorUiPanel for Mlm2xProPanel {
             &mut draft.monitors.mlm2xpro.connection_mode,
         );
         note(ui, draft.monitors.mlm2xpro.connection_mode.hint());
+        // macOS has no RNDIS driver: the mode becoming USB opens the shared bridge prompt.
+        self.usb_bridge.sync_mode(
+            ui.ctx(),
+            draft.monitors.mlm2xpro.connection_mode == ConnectionMode::Usb,
+        );
         dirty
     }
 
@@ -274,6 +287,9 @@ impl MonitorUiPanel for Mlm2xProPanel {
         }
         fw6::settings_ui::advanced_rows(ui, cx, V3Identity::Mlm2xPro, draft, edit);
         self.old_pairings.show(ui, cx);
+        if draft.monitors.mlm2xpro.connection_mode == ConnectionMode::Usb {
+            self.usb_bridge.setup_button(ui);
+        }
         if draft.monitors.mlm2xpro.connection_mode == ConnectionMode::Wifi {
             wifi_setup(ui, &mut self.wifi_fields, draft, edit);
         }

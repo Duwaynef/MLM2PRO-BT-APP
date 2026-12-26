@@ -1,6 +1,7 @@
-//! Asks how the MLM2PRO's USB network link is to be provided on macOS:
-//! selecting USB mode on the Settings page opens this window, and the
-//! "USB Bridge Setup..." button in the USB settings section reopens it.
+//! Asks how the unit's USB network link is to be provided on macOS. Shared by
+//! the MLM2PRO (FW 6) and MLM2XPRO panels, with one saved choice
+//! (`Monitors/Mlm2Pro/UsbBridge`): selecting USB mode on the Settings page
+//! opens this window, and the "USB Bridge Setup..." button reopens it.
 //!
 //! macOS has no RNDIS driver, so the link needs a user-space bridge: either
 //! the third-party [TetherKit] app/CLI, or this project's own
@@ -11,7 +12,7 @@
 //! [TetherKit]: https://github.com/XiaoMiku01/TetherKit
 
 use crate::launch_monitor::mlm2pro::settings::UsbBridge;
-use crate::launch_monitor::mlm2pro::{usb, ConnectionMode};
+use crate::launch_monitor::mlm2pro::usb;
 use crate::launch_monitor::MonitorUiContext;
 use crate::state::SharedContext;
 use crate::ui::theme::{self, copyable_field};
@@ -24,9 +25,10 @@ pub fn bridge_needed() -> bool {
 }
 
 /// Pure decision for opening the window when the Settings page edits the
-/// connection mode: only an actual edit to USB mode on macOS opens it.
-pub fn should_open_prompt(edited: bool, mode: ConnectionMode, macos: bool) -> bool {
-    edited && macos && mode == ConnectionMode::Usb
+/// connection mode: only an actual edit to USB mode on macOS opens it. The
+/// caller says whether its own unit's mode is USB, so both units share this.
+pub fn should_open_prompt(edited: bool, usb_mode: bool, macos: bool) -> bool {
+    edited && macos && usb_mode
 }
 
 #[derive(Default)]
@@ -59,7 +61,7 @@ fn start_script(helper: &Path) -> String {
     format!(
         "#!/bin/sh\n\
          clear\n\
-         echo 'MLM2PRO USB bridge'\n\
+         echo 'Rapsodo USB bridge'\n\
          echo\n\
          echo 'Enter your Mac password to start it. macOS lets only an administrator'\n\
          echo 'add a network connection. The password goes to macOS, not to the app,'\n\
@@ -69,7 +71,7 @@ fn start_script(helper: &Path) -> String {
          echo\n\
          until {command}; do\n\
          \x20 echo\n\
-         \x20 echo 'The bridge is not running. Check that the MLM2PRO is on and plugged in,'\n\
+         \x20 echo 'The bridge is not running. Check that the unit is on and plugged in,'\n\
          \x20 echo 'then press Return to try again.'\n\
          \x20 read -r _ || exit 1\n\
          done\n",
@@ -146,7 +148,7 @@ impl UsbBridgePrompt {
         let still_open = theme::show_secondary_window(
             egui_ctx,
             viewport_id(),
-            "MLM2PRO — USB Bridge",
+            "USB Bridge",
             [600.0, 620.0],
             [460.0, 440.0],
             scale_percent,
@@ -174,9 +176,9 @@ impl UsbBridgePrompt {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Over USB the MLM2PRO acts as a network adapter, and macOS has no \
+                "Over USB the unit acts as a network adapter, and macOS has no \
                  driver for this kind. A small bridge program fills the gap. Pick \
-                 one of the two below, and plug the MLM2PRO in with a data-capable \
+                 one of the two below, and plug the unit in with a data-capable \
                  USB-C cable.\n\n\
                  Both ask for your Mac password, because macOS lets only an \
                  administrator add a network connection. You type it into macOS's own \
@@ -312,30 +314,129 @@ impl UsbBridgePrompt {
     }
 }
 
+/// The panel-side glue both FW 6 panels (MLM2PRO and MLM2XPRO) use: the
+/// open prompt, the "USB Bridge Setup..." button and the draft refresh after
+/// a save. One copy, so the two units cannot drift apart.
+#[derive(Default)]
+pub struct UsbBridgeUi {
+    prompt: Option<UsbBridgePrompt>,
+    /// The prompt saved a choice the Settings page draft does not know yet.
+    saved: bool,
+    /// Whether the unit's mode was USB when last looked at, so the prompt
+    /// opens when it becomes USB, whichever way it got there.
+    last_usb: Option<bool>,
+}
+
+/// Whether the "USB Bridge Setup..." button shows: only where the OS has no
+/// RNDIS driver. Either unit, same rule.
+pub fn setup_button_shown(macos: bool) -> bool {
+    macos
+}
+
+impl UsbBridgeUi {
+    fn open(&mut self, ctx: &egui::Context) {
+        self.prompt.get_or_insert_default();
+        theme::focus_window(ctx, viewport_id());
+    }
+
+    /// Call every frame the connection mode is drawn.
+    pub fn sync_mode(&mut self, ctx: &egui::Context, usb_mode: bool) {
+        let Some(last) = self.last_usb.replace(usb_mode) else {
+            // The first look records the mode without opening anything.
+            return;
+        };
+        if should_open_prompt(last != usb_mode, usb_mode, bridge_needed()) {
+            self.open(ctx);
+        }
+    }
+
+    /// The "USB Bridge Setup..." button of the USB settings section.
+    pub fn setup_button(&mut self, ui: &mut egui::Ui) {
+        if !setup_button_shown(bridge_needed()) {
+            return;
+        }
+        ui.add_space(4.0);
+        if ui
+            .button("USB Bridge Setup...")
+            .on_hover_text("Choose how this computer provides the unit's USB network link")
+            .clicked()
+        {
+            self.open(ui.ctx());
+        }
+    }
+
+    /// Draw the window while open; call from the panel's `windows`.
+    pub fn window(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        if let Some(prompt) = &mut self.prompt {
+            let still_open = prompt.render(egui_ctx, cx);
+            // Starting the built-in bridge saves the choice, too.
+            self.saved |= std::mem::take(&mut prompt.saved);
+            if !still_open {
+                self.prompt = None;
+            }
+        }
+    }
+
+    /// Call from `sync_draft`: refresh the draft's choice once after a save.
+    pub fn sync_draft(
+        &mut self,
+        draft: &mut crate::settings::AppSettings,
+        saved: &crate::settings::AppSettings,
+    ) {
+        if std::mem::take(&mut self.saved) {
+            draft
+                .monitors
+                .mlm2pro
+                .usb
+                .clone_from(&saved.monitors.mlm2pro.usb);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.prompt.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_prompt_only_opens_for_an_edit_to_usb_on_macos() {
-        assert!(should_open_prompt(true, ConnectionMode::Usb, true));
+        assert!(should_open_prompt(true, true, true));
+        assert!(!should_open_prompt(false, true, true), "not an edit");
+        assert!(!should_open_prompt(true, true, false), "not macOS");
         assert!(
-            !should_open_prompt(false, ConnectionMode::Usb, true),
-            "not an edit"
-        );
-        assert!(
-            !should_open_prompt(true, ConnectionMode::Usb, false),
-            "not macOS"
-        );
-        assert!(
-            !should_open_prompt(true, ConnectionMode::NativeWifi, true),
+            !should_open_prompt(true, false, true),
             "other modes need no bridge"
         );
-        assert!(!should_open_prompt(
-            true,
-            ConnectionMode::ThirdPartyBle,
-            true
-        ));
+    }
+
+    /// The button rule and the saved-choice refresh are the same for both
+    /// units: the one `Monitors/Mlm2Pro` choice feeds either panel's draft.
+    #[test]
+    fn both_units_share_the_button_rule_and_the_saved_choice() {
+        assert!(setup_button_shown(true));
+        assert!(!setup_button_shown(false));
+        let mut saved = crate::settings::AppSettings::default();
+        saved.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
+        let mut draft = crate::settings::AppSettings::default();
+        let mut ui = UsbBridgeUi::default();
+        ui.sync_draft(&mut draft, &saved);
+        assert_ne!(
+            draft.monitors.mlm2pro.usb, saved.monitors.mlm2pro.usb,
+            "nothing saved yet"
+        );
+        ui.saved = true;
+        ui.sync_draft(&mut draft, &saved);
+        assert_eq!(draft.monitors.mlm2pro.usb, saved.monitors.mlm2pro.usb);
+        assert!(!ui.saved);
+        // Off macOS the mode becoming USB opens nothing, for either unit.
+        let egui_ctx = egui::Context::default();
+        ui.sync_mode(&egui_ctx, false);
+        ui.sync_mode(&egui_ctx, true);
+        assert_eq!(ui.is_open(), bridge_needed());
     }
 
     #[test]

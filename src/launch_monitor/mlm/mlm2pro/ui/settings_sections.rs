@@ -1,7 +1,6 @@
 //! The MLM2PRO's part of the Settings page. Functions that edit the draft
 //! return whether they changed it.
 
-use super::usb_bridge_prompt;
 use super::Mlm2ProPanel;
 use crate::launch_monitor::mlm::fw6;
 use crate::launch_monitor::mlm::v3::V3Identity;
@@ -400,19 +399,8 @@ impl Mlm2ProPanel {
                 theme::pill(ui, "USB Disconnected", theme::MUTED);
             }
         });
-        // macOS has no RNDIS driver: the link needs a bridge program, and the
-        // user picks which one. Every other OS gets the link from the kernel.
-        if usb_bridge_prompt::bridge_needed() {
-            ui.add_space(4.0);
-            if ui
-                .button("USB Bridge Setup...")
-                .on_hover_text("Choose how this computer provides the MLM2PRO's USB network link")
-                .clicked()
-            {
-                self.usb_bridge_prompt.get_or_insert_default();
-                crate::ui::theme::focus_window(ui.ctx(), usb_bridge_prompt::viewport_id());
-            }
-        }
+        // macOS has no RNDIS driver: shared FW 6 bridge button.
+        self.usb_bridge.setup_button(ui);
         false
     }
 

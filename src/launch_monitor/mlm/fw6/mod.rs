@@ -8,6 +8,7 @@ pub mod ball_video;
 pub mod old_pairings;
 pub mod settings;
 pub mod settings_ui;
+pub mod usb_bridge_prompt;
 
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::{MonitorSettingsSection, SectionPlacement};

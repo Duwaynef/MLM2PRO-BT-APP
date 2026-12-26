@@ -5,10 +5,10 @@
 
 mod debug_tool;
 mod settings_sections;
-mod usb_bridge_prompt;
 
 use crate::launch_monitor::mlm::connected_unit;
 use crate::launch_monitor::mlm::fw6;
+use crate::launch_monitor::mlm::fw6::usb_bridge_prompt::UsbBridgeUi;
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::mlm::wifi_fields::WifiFields;
 use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
@@ -20,7 +20,6 @@ use crate::launch_monitor::{
 use crate::settings::AppSettings;
 use debug_tool::DebugTool;
 use eframe::egui;
-use usb_bridge_prompt::UsbBridgePrompt;
 
 const SECTIONS: [MonitorSettingsSection; 3] = [
     MonitorSettingsSection {
@@ -55,35 +54,13 @@ pub struct Mlm2ProPanel {
     pub(crate) wifi_prompt: Option<WifiPrompt>,
     /// The window has saved settings the Settings page does not know yet.
     wifi_saved: bool,
-    /// Asks which program provides the USB link on macOS, while it is open.
-    usb_bridge_prompt: Option<UsbBridgePrompt>,
-    /// The USB bridge window saved a choice the Settings page does not know yet.
-    usb_bridge_saved: bool,
-    /// The connection mode the Settings page last showed, so the bridge
-    /// window opens when the mode becomes USB, whichever way it got there.
-    last_mode: Option<ConnectionMode>,
+    /// The shared FW 6 USB bridge prompt and button (macOS).
+    usb_bridge: UsbBridgeUi,
     /// Shared Windows "Remove Old MLM Pairings" button and confirm modal.
     old_pairings: fw6::old_pairings::OldPairingsUi,
 }
 
 impl Mlm2ProPanel {
-    /// Open the USB bridge choice when the mode becomes USB, whichever way it
-    /// got there: the Settings menu or a confirmed switch.
-    fn sync_usb_bridge_prompt(&mut self, ui: &mut egui::Ui, mode: ConnectionMode) {
-        let Some(last) = self.last_mode else {
-            // The first look records the mode without opening anything.
-            self.last_mode = Some(mode);
-            return;
-        };
-        self.last_mode = Some(mode);
-        if last != mode
-            && usb_bridge_prompt::should_open_prompt(true, mode, usb_bridge_prompt::bridge_needed())
-        {
-            self.usb_bridge_prompt.get_or_insert_default();
-            crate::ui::theme::focus_window(ui.ctx(), usb_bridge_prompt::viewport_id());
-        }
-    }
-
     /// The open condition of the Wi-Fi prompt: Connect asks in Native-Wi-Fi
     /// mode while nothing is configured and no RHost link is up. Checked
     /// every frame the prompt is open — when it stops holding (the network
@@ -126,10 +103,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
             );
             draft.clone_from(saved);
         }
-        if std::mem::take(&mut self.usb_bridge_saved) {
-            let (draft, saved) = (&mut draft.monitors.mlm2pro.usb, &saved.monitors.mlm2pro.usb);
-            draft.clone_from(saved);
-        }
+        self.usb_bridge.sync_draft(draft, saved);
     }
 
     fn connection_mode(
@@ -142,7 +116,10 @@ impl MonitorUiPanel for Mlm2ProPanel {
         let edited = settings_sections::connection_mode(ui, cx, &mut draft.monitors.mlm2pro, edit);
         // On macOS the USB link needs a user-space bridge: the mode becoming
         // USB opens the choice window, whichever way it got there.
-        self.sync_usb_bridge_prompt(ui, draft.monitors.mlm2pro.connection_mode);
+        self.usb_bridge.sync_mode(
+            ui.ctx(),
+            draft.monitors.mlm2pro.connection_mode == ConnectionMode::Usb,
+        );
         edited
     }
 
@@ -258,14 +235,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
                 wifi_prompt::PromptFrame::Stale => self.wifi_prompt = None,
             }
         }
-        if let Some(prompt) = &mut self.usb_bridge_prompt {
-            let still_open = prompt.render(egui_ctx, cx);
-            // Starting the built-in bridge saves the choice, too.
-            self.usb_bridge_saved |= std::mem::take(&mut prompt.saved);
-            if !still_open {
-                self.usb_bridge_prompt = None;
-            }
-        }
+        self.usb_bridge.window(egui_ctx, cx);
         self.old_pairings.window(egui_ctx, cx);
         // The camera is the Alignment window's while that is open.
         self.ball_video

@@ -1152,9 +1152,20 @@ fn build() -> Vec<Spec> {
             "mlm2proUsbBridge",
             "/Monitors/Mlm2Pro/UsbBridge",
             "USB bridge",
-            Kind::Choice(usb_bridge),
+            Kind::Choice(usb_bridge.clone()),
             "monitor",
             Some(K::Mlm2Pro),
+            None,
+            false,
+            "Only needed on a Mac with the USB cable.",
+        ),
+        spec(
+            "mlm2xproUsbBridge",
+            "/Monitors/Mlm2Pro/UsbBridge",
+            "USB bridge",
+            Kind::Choice(usb_bridge),
+            "monitor",
+            Some(K::Mlm2xPro),
             None,
             false,
             "Only needed on a Mac with the USB cable.",
@@ -2900,6 +2911,7 @@ pub static LAYOUT: [PageDef; 27] = [
                     "mlm2proWifiPassword",
                     "mlm2proAutoProvision",
                     "mlm2proUsbBridge",
+                    "mlm2xproUsbBridge",
                     "mlm2proBluetoothName",
                     "mlm2xproDeviceNameFilter",
                 ],
@@ -5021,6 +5033,19 @@ mod tests {
             list: None,
         };
         assert_eq!(validate(spec, &write).unwrap(), json!("Stable"));
+    }
+
+    /// Both FW 6 units show the one shared USB bridge setting, same condition.
+    #[test]
+    fn both_fw6_units_get_the_usb_bridge_row() {
+        let find = |id: &str| specs().iter().find(|s| s.id == id).unwrap();
+        let (pro, xpro) = (find("mlm2proUsbBridge"), find("mlm2xproUsbBridge"));
+        assert_eq!(pro.path, "/Monitors/Mlm2Pro/UsbBridge");
+        assert_eq!(xpro.path, pro.path, "one shared setting");
+        assert_eq!(pro.monitor, Some(LaunchMonitorKind::Mlm2Pro));
+        assert_eq!(xpro.monitor, Some(LaunchMonitorKind::Mlm2xPro));
+        assert_eq!(pro.when.is_none(), xpro.when.is_none());
+        assert_eq!(pro.label, xpro.label);
     }
 
     #[test]
