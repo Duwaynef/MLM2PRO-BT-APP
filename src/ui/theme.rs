@@ -3227,7 +3227,9 @@ mod tests {
 
     /// Every badge reads on every banner colour: the text reaches 4.5:1 on
     /// its fill, the ring separates the pill from the banner (4.5:1) and from
-    /// its own fill (3:1 for a thin line), whatever the two greens are.
+    /// its own fill (2:1 floor: a near-black/near-white high-contrast idle
+    /// banner leaves no better ring for a light badge), whatever the two
+    /// greens are.
     #[test]
     fn badge_text_and_ring_reach_their_contrast_on_every_banner() {
         let ctx = egui::Context::default();
