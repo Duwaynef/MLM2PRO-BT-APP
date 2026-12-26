@@ -166,7 +166,10 @@ fn arc_points(
             delta += two_pi;
         }
         let dtheta = if sweep { delta } else { delta - two_pi };
-        if (dtheta.abs() >= std::f32::consts::PI) == large {
+        // An exact half circle is both "large" and "small": accept it with
+        // either flag, or the 180° arc collapses to a straight line.
+        let half_turn = (dtheta.abs() - std::f32::consts::PI).abs() < 1e-3;
+        if half_turn || (dtheta.abs() > std::f32::consts::PI) == large {
             let steps = 16;
             return (1..=steps)
                 .map(|k| {
@@ -315,8 +318,7 @@ fn bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stroke: Stroke)
 /// Draw one icon, tinted `color`, centred in `rect`'s middle at `size` px.
 /// Unknown names fall back to the first letter, so a hand-added icon that
 /// this build cannot draw still shows something of its own.
-pub fn glyph(ui: &egui::Ui, icon: &str, color: Color32, size: f32, rect: Rect) {
-    let painter = ui.painter();
+pub fn glyph(painter: &egui::Painter, icon: &str, color: Color32, size: f32, rect: Rect) {
     let centre = rect.center();
     let half = size / 2.0;
     if let Some((_, paths, circles)) = SVG_PATHS.iter().find(|(id, _, _)| *id == icon) {
@@ -533,6 +535,21 @@ mod tests {
                 w > 12.0 && h > 12.0,
                 "{id} arc bbox is {w:.1}x{h:.1}, not a ring"
             );
+        }
+    }
+
+    #[test]
+    fn an_exact_half_circle_arc_keeps_its_bulge() {
+        // (0,0) to (10,0), r=5: a 180° arc, with either large-arc flag.
+        for large in [false, true] {
+            let pts = arc_points((0.0, 0.0), 5.0, 5.0, large, true, (10.0, 0.0));
+            assert!(
+                pts.len() > 2,
+                "large={large}: collapsed to {} point(s)",
+                pts.len()
+            );
+            let far = pts.iter().map(|p| p.1.abs()).fold(0.0_f32, f32::max);
+            assert!(far > 4.5, "large={large}: bulge {far}");
         }
     }
 }

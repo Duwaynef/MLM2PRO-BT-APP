@@ -129,6 +129,13 @@ pub struct RemoteEditor {
     pub refusal: Option<String>,
     /// Operations collected while drawing, applied after it.
     pub ops: Vec<RemoteOp>,
+    /// Decoded custom icons, uploaded once (`None`: unreadable, drawn as a
+    /// glyph). Cleared on open and whenever an operation is applied.
+    pub icon_textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// The icon folder's listing for the picker; `None` reloads it.
+    pub user_icons: Option<Vec<String>>,
+    /// The (selection, card) the open picker belongs to.
+    picker_for: Option<(Selection, Option<String>)>,
 }
 
 impl Default for RemoteEditor {
@@ -145,11 +152,33 @@ impl Default for RemoteEditor {
             drag: None,
             refusal: None,
             ops: Vec::new(),
+            icon_textures: std::collections::HashMap::new(),
+            user_icons: None,
+            picker_for: None,
         }
     }
 }
 
 impl RemoteEditor {
+    /// Forget the cached icon textures and listing (an icon or layout changed).
+    pub fn refresh_icons(&mut self) {
+        self.icon_textures.clear();
+        self.user_icons = None;
+    }
+
+    /// Close the picker when the selection or the card it was opened for
+    /// changed.
+    fn sync_picker(&mut self) {
+        let now = (self.selection.clone(), self.card.clone());
+        if self.picker.is_some()
+            && self.picker_for.is_some()
+            && self.picker_for.as_ref() != Some(&now)
+        {
+            self.picker = None;
+        }
+        self.picker_for = Some(now);
+    }
+
     /// Queue a settings operation; a refusal replaces the notice.
     pub fn push_op(&mut self, op: RemoteOp) {
         self.ops.push(op);
@@ -168,16 +197,32 @@ impl RemoteEditor {
             return;
         }
         let mut refusal = None;
+        let mut deleted: Vec<String> = Vec::new();
         ctx.update_settings(|s| {
             for op in &ops {
-                if let Err(e) = crate::remote::ops::apply(op, &mut s.remote) {
-                    refusal = Some(e.to_string());
-                    break;
+                match crate::remote::ops::apply(op, &mut s.remote) {
+                    Ok(_) => {
+                        if let RemoteOp::DeleteLayout { id } = op {
+                            deleted.push(id.clone());
+                        }
+                    }
+                    Err(e) => {
+                        refusal = Some(e.to_string());
+                        break;
+                    }
                 }
             }
         });
-        if let Some(reason) = refusal {
-            self.refusal = Some(reason);
+        // A success clears the last refusal.
+        self.refusal = refusal;
+        self.refresh_icons();
+        if matches!(&self.selection, Selection::Custom(id) if deleted.contains(id)) {
+            self.selection = Selection::Builtin {
+                template: Template::General,
+            };
+            self.card = None;
+            self.picker = None;
+            self.drag = None;
         }
     }
 }
@@ -203,6 +248,7 @@ pub fn render(
         .with_min_inner_size(MIN_SIZE)
         .with_inner_size([1200.0, 780.0]);
     let settings = &ui_state.settings.remote;
+    state.sync_picker();
     let selection = state.selection.clone();
     // The keys shown are the connected simulator's (GSPro's with none).
     let def = ui_state
@@ -248,6 +294,7 @@ pub fn render(
             });
         },
     );
+    state.sync_picker();
     state.apply_ops(ctx);
     still_open
 }
@@ -308,7 +355,11 @@ fn left_panel(
             let full = settings.custom_layouts.len() >= crate::remote::settings::MAX_CUSTOM_LAYOUTS;
             let builtin_id = match selection {
                 Selection::Builtin { .. } => selection.id(settings),
-                Selection::Custom(_) => String::new(),
+                // On a custom layout the copy starts from the General built-in.
+                Selection::Custom(_) => Selection::Builtin {
+                    template: Template::General,
+                }
+                .id(settings),
             };
             if ui
                 .add_enabled(!full, egui::Button::new("+ New layout"))
@@ -318,7 +369,6 @@ fn left_panel(
                     "A copy of the selected built-in to edit as your own."
                 })
                 .clicked()
-                && !builtin_id.is_empty()
             {
                 let name = unique_name(settings, "New layout");
                 state.push_op(RemoteOp::NewLayout {
@@ -545,6 +595,7 @@ fn center_panel(
         draw_card(
             ui,
             &flow_painter,
+            &mut state.icon_textures,
             &palette,
             rect,
             &card.card,
@@ -556,6 +607,7 @@ fn center_panel(
         draw_card(
             ui,
             painter,
+            &mut state.icon_textures,
             &palette,
             card.rect,
             &card.card,
@@ -794,7 +846,7 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
         let band_h = rows.len() as f32 * row_h;
         let band = Rect::from_two_pos(
             Pos2::new(flow_area.left(), y),
-            Pos2::new(flow_area.right(), y + band_h),
+            Pos2::new(flow_area.right(), y + head_h + band_h),
         );
         y += band_h + gap + head_h;
         bands.push(Band {
@@ -883,7 +935,7 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     let flow_bottom = if flow_groups.is_empty() {
         flow_area.top()
     } else {
-        y - gap - head_h
+        y - gap
     };
     let flow_overflow = (flow_bottom - flow_area.top() - flow_area.height()).max(0.0);
 
@@ -936,6 +988,7 @@ pub fn switch_row(ui: &mut egui::Ui, label: &str, on: bool, palette: &theme::Pal
 fn draw_card(
     ui: &egui::Ui,
     painter: &egui::Painter,
+    textures: &mut std::collections::HashMap<String, Option<egui::TextureHandle>>,
     palette: &theme::Palette,
     rect: Rect,
     card: &ResolvedCard,
@@ -967,33 +1020,36 @@ fn draw_card(
     );
     // The user's own icons come from the folder; a name this build cannot
     // draw falls back to the glyph letter.
-    let bytes = if crate::remote::defs::ICONS.contains(&card.icon.as_str()) {
-        None
-    } else {
-        crate::remote::icons::load_icon(&card.icon)
-    };
-    match bytes {
-        None => glyphs::glyph(ui, &card.icon, tint, icon_size, glyph_rect),
-        Some(bytes) => match image::load_from_memory(&bytes) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let texture = ui.ctx().load_texture(
+    let custom = !crate::remote::defs::ICONS.contains(&card.icon.as_str());
+    let texture = if custom {
+        textures
+            .entry(card.icon.clone())
+            .or_insert_with(|| {
+                let bytes = crate::remote::icons::load_icon(&card.icon)?;
+                let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                Some(ui.ctx().load_texture(
                     format!("remote_editor_icon/{}", card.icon),
                     egui::ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],
                         rgba.as_raw(),
                     ),
                     egui::TextureOptions::LINEAR,
-                );
-                painter.image(
-                    texture.id(),
-                    glyph_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    tint,
-                );
-            }
-            Err(_) => glyphs::glyph(ui, &card.icon, tint, icon_size, glyph_rect),
-        },
+                ))
+            })
+            .as_ref()
+    } else {
+        None
+    };
+    match texture {
+        Some(texture) => {
+            painter.image(
+                texture.id(),
+                glyph_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        }
+        None => glyphs::glyph(painter, &card.icon, tint, icon_size, glyph_rect),
     }
     if card.show_label {
         // The label never runs past its card: at preview scales the card can
@@ -1077,8 +1133,8 @@ fn handle_drags(
     settings: &RemoteSettings,
     slot: DeviceSlot,
 ) {
-    let pointer =
-        ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO) + Vec2::new(0.0, space.scroll);
+    let screen_pointer = ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO);
+    let pointer = screen_pointer + Vec2::new(0.0, space.scroll);
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(Drag::Move { pos, .. }) = &mut state.drag {
         *pos = pointer;
@@ -1087,7 +1143,9 @@ fn handle_drags(
         *current = pointer;
     }
     let off = Vec2::new(0.0, space.scroll);
-    let placed: Vec<(String, Rect)> = space
+    // Each card with the area it may be hit in: the flow cards only inside
+    // the flow area (the clip they are drawn in), the aim cells anywhere.
+    let placed: Vec<(String, Rect, Rect)> = space
         .boxes
         .flow_cards
         .iter()
@@ -1095,6 +1153,7 @@ fn handle_drags(
             (
                 c.action.clone(),
                 Rect::from_min_max(c.rect.min - off, c.rect.max - off),
+                space.boxes.flow_area,
             )
         })
         .chain(
@@ -1102,16 +1161,21 @@ fn handle_drags(
                 .boxes
                 .aim_cells
                 .iter()
-                .map(|c| (c.action.clone(), c.rect)),
+                .map(|c| (c.action.clone(), c.rect, Rect::EVERYTHING)),
         )
         .collect();
-    for (action, rect) in placed {
+    for (action, rect, area) in placed {
         let id = egui::Id::new("remote_card").with(action.as_str());
         let corner = Rect::from_min_size(
             Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0),
             Vec2::splat(12.0),
-        );
-        let body = ui.interact(rect, id, egui::Sense::click_and_drag());
+        )
+        .intersect(area);
+        let visible = rect.intersect(area);
+        if visible.width() <= 0.0 || visible.height() <= 0.0 {
+            continue;
+        }
+        let body = ui.interact(visible, id, egui::Sense::click_and_drag());
         let corner_hit = ui.interact(corner, id.with("corner"), egui::Sense::drag());
         if body.clicked() {
             state.card = Some(action.clone());
@@ -1144,7 +1208,7 @@ fn handle_drags(
     let version_slot = if custom { Some(slot) } else { None };
     match drag {
         Drag::Move { action, .. } => {
-            if let Some(to) = drop_target(space.boxes, preview, pointer) {
+            if let Some(to) = drop_target(space.boxes, preview, screen_pointer, space.scroll) {
                 state.push_op(RemoteOp::MoveCard {
                     layout,
                     slot: version_slot,
@@ -1200,7 +1264,14 @@ pub fn step_size(preview: &PreviewLayout, action: &str, step: i32) -> Option<Car
 
 /// Where a dropped card lands: the full-list index under the pointer (the
 /// group band it is over, then the place within that group by position).
-pub fn drop_target(boxes: &PreviewBoxes, preview: &PreviewLayout, pointer: Pos2) -> Option<usize> {
+/// `pointer` is in screen space; the flow content is lifted by `scroll`, so
+/// the flow tests use the pointer moved into the content's space.
+pub fn drop_target(
+    boxes: &PreviewBoxes,
+    preview: &PreviewLayout,
+    pointer: Pos2,
+    scroll: f32,
+) -> Option<usize> {
     // The aim pad: dropping on a cell puts the card at the pad's end.
     let aim_group = preview.groups.iter().position(|g| g.is_aim);
     if let (Some(aim), Some(g)) = (preview.aim_cards(), aim_group) {
@@ -1213,14 +1284,18 @@ pub fn drop_target(boxes: &PreviewBoxes, preview: &PreviewLayout, pointer: Pos2)
             return Some(offset + aim.len());
         }
     }
+    if !boxes.flow_area.contains(pointer) {
+        return None;
+    }
+    let pointer = pointer + Vec2::new(0.0, scroll);
     for band in &boxes.bands {
         if !band.rect.contains(pointer) {
             continue;
         }
         let g = band.group;
         let offset: usize = preview.groups[..g].iter().map(|gr| gr.cards.len()).sum();
-        // The place within the group: the cards whose middle is left of the
-        // pointer come first.
+        // The place within the group, in reading order: the cards in the rows
+        // above the pointer, and those left of it in its own row, come first.
         let mut idx = 0;
         for cell in boxes.flow_cards.iter().filter(|c| {
             preview.groups[g]
@@ -1228,7 +1303,9 @@ pub fn drop_target(boxes: &PreviewBoxes, preview: &PreviewLayout, pointer: Pos2)
                 .iter()
                 .any(|card| card.action == c.action)
         }) {
-            if cell.rect.center().x < pointer.x {
+            let row_above = cell.rect.bottom() <= pointer.y;
+            let same_row = cell.rect.top() <= pointer.y && pointer.y < cell.rect.bottom();
+            if row_above || (same_row && cell.rect.center().x < pointer.x) {
                 idx += 1;
             }
         }
@@ -1463,5 +1540,52 @@ mod tests {
         let placed = boxes.flow_cards.len();
         let total: usize = p.groups.iter().map(|g| g.cards.len()).sum();
         assert_eq!(placed, total);
+    }
+
+    #[test]
+    fn the_last_row_is_inside_the_flow_area_and_drops_follow_reading_order() {
+        let settings = RemoteSettings::default();
+        let def = crate::remote::defs::gspro();
+        let slot = DeviceSlot::PhonePortrait;
+        let preview = PreviewLayout::from_resolved(settings.resolve_active(def, slot), def, slot);
+        let (aw, ah) = frame_aspect(slot);
+        let frame = Rect::from_center_size(Pos2::ZERO, Vec2::new(aw, ah));
+        let boxes = layout_preview(&preview, frame);
+        // Every flow card sits inside its band and, with no overflow, the
+        // flow area; the content's bottom is the last card's bottom.
+        for band in &boxes.bands {
+            for c in boxes.flow_cards.iter().filter(|c| {
+                preview.groups[band.group]
+                    .cards
+                    .iter()
+                    .any(|k| k.action == c.action)
+            }) {
+                assert!(c.rect.bottom() <= band.rect.bottom() + 0.01);
+            }
+        }
+        let last = boxes
+            .flow_cards
+            .iter()
+            .map(|c| c.rect.bottom())
+            .fold(f32::MIN, f32::max);
+        assert!(boxes.flow_overflow > 0.0 || last <= boxes.flow_area.bottom() + 0.01);
+        // A pointer in the second row of the first group lands after every
+        // card of the first row, wherever its x is.
+        let first = &preview.groups[boxes.bands[0].group];
+        let rows = pack_rows(&first.cards);
+        if rows.len() > 1 {
+            let cell = boxes
+                .flow_cards
+                .iter()
+                .find(|c| c.action == first.cards[rows[1][0]].action)
+                .unwrap();
+            let p = Pos2::new(boxes.flow_area.left() + 1.0, cell.rect.center().y);
+            let to = drop_target(&boxes, &preview, p, 0.0).unwrap();
+            let offset: usize = preview.groups[..boxes.bands[0].group]
+                .iter()
+                .map(|g| g.cards.len())
+                .sum();
+            assert_eq!(to, offset + rows[0].len());
+        }
     }
 }
