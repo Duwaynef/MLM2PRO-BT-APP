@@ -2083,7 +2083,9 @@ pub struct WebSettings {
     /// same port: no pairing, no login, no personal data. Only ever served
     /// while the page itself is on; off makes those addresses answer 404.
     pub status_api: bool,
-    /// How often `/api/v1/stream` checks for status changes, in milliseconds
+    /// How often `/api/v1/stream` runs its safety-net check, in milliseconds (the
+    /// stream itself is event-driven: changes are sent at once, this timer only
+    /// catches a missed wake)
     /// (`50..=1000`, default `250`). Out-of-range values clamp on load; missing
     /// or garbage values fall back to the default.
     #[serde(

@@ -722,6 +722,19 @@ fn find_stored_by_number(shots_dir: &Path, session: &str, shot_number: i32) -> O
     None
 }
 
+/// How many state-change messages a status API stream may lag behind before it
+/// is told to resync.
+const API_EVENT_CAPACITY: usize = 64;
+
+/// Keeps one web stream counted as a listener for state-change wakes.
+pub struct StateWatchGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for StateWatchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedContext {
     pub ui: Arc<Mutex<UiState>>,
@@ -735,6 +748,23 @@ pub struct SharedContext {
     /// Bumped on every UI or settings change, so the tablet page can rebuild
     /// its shared snapshot only when something actually moved.
     state_rev: Arc<AtomicU64>,
+    /// Woken after every state change while a web stream is listening, so the
+    /// tablet page and the status API stream push at once instead of on a
+    /// timer. Waking is one atomic load when nobody listens.
+    state_notify: Arc<tokio::sync::Notify>,
+    /// How many web stream producers are listening on `state_notify`.
+    state_watchers: Arc<std::sync::atomic::AtomicUsize>,
+    /// One small message per state change (the new revision) for the status
+    /// API streams. Sent only while a stream listens; a stream that lags gets
+    /// a `resync` event and a full snapshot.
+    api_events: tokio::sync::broadcast::Sender<u64>,
+    /// How many status API streams listen on `api_events`.
+    api_listeners: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by the first change after a stream's last look: the following
+    /// changes of the same burst send nothing (the look that is already on
+    /// its way will see them), so a shot's run of setters wakes the streams
+    /// once, not once per setter.
+    api_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Bumped only when the settings document changes: the tablet page loads
     /// its settings model on its own, and this tells it when to load again —
     /// not with every shot.
@@ -851,6 +881,11 @@ impl SharedContext {
             repaint_ctx: Arc::new(Mutex::new(None)),
             repaints: Arc::new(AtomicU64::new(0)),
             state_rev: Arc::new(AtomicU64::new(0)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
+            state_watchers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            api_events: tokio::sync::broadcast::channel(API_EVENT_CAPACITY).0,
+            api_listeners: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            api_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             settings_rev: Arc::new(AtomicU64::new(0)),
             settings_fetches: Arc::new(AtomicUsize::new(0)),
             boot_hold_ms: Arc::new(AtomicU64::new(0)),
@@ -1151,7 +1186,7 @@ impl SharedContext {
         // Every state change asks for a repaint, so the repaint count is the
         // universal "something moved" signal the tablet snapshot cache keys on.
         // Read-only paths never repaint, so this cannot cause false rebuilds.
-        self.note_state_change();
+        let rev = self.note_state_change();
         self.repaints.fetch_add(1, Ordering::Relaxed);
         let ctx_opt = self
             .repaint_ctx
@@ -1161,6 +1196,53 @@ impl SharedContext {
         if let Some(ctx) = ctx_opt {
             ctx.request_repaint();
         }
+        // Last, after all the existing work: wake the web streams. No await,
+        // no new lock, no clone, no allocation; with no stream open it is one
+        // atomic load. The streams coalesce the wakes themselves.
+        if self.state_watchers.load(Ordering::SeqCst) > 0 {
+            self.state_notify.notify_waiters();
+        }
+        // The status API streams get the revision as one message: a slot
+        // write, never an await, nothing built here. With no stream open the
+        // cost is one atomic load. What changed is worked out on the stream's
+        // own task, not on the caller's thread.
+        if self.api_listeners.load(Ordering::SeqCst) > 0
+            && !self.api_pending.swap(true, Ordering::SeqCst)
+        {
+            let _ = self.api_events.send(rev);
+        }
+    }
+
+    /// Subscribes a status API stream to state-change messages. Hold the
+    /// guard as long as the receiver is used.
+    /// A stream calls this right before it looks at the state: changes from
+    /// here on send a new message.
+    pub fn api_look_starts(&self) {
+        self.api_pending.store(false, Ordering::SeqCst);
+    }
+
+    pub fn subscribe_api_events(&self) -> (tokio::sync::broadcast::Receiver<u64>, StateWatchGuard) {
+        self.api_listeners.fetch_add(1, Ordering::SeqCst);
+        // Subscribed after the count: a change in between is caught by the
+        // stream's first check.
+        (
+            self.api_events.subscribe(),
+            StateWatchGuard(self.api_listeners.clone()),
+        )
+    }
+
+    /// Registers a web stream producer for state-change wakes; hold the guard
+    /// for as long as the stream listens.
+    pub fn watch_state_changes(&self) -> StateWatchGuard {
+        self.state_watchers.fetch_add(1, Ordering::SeqCst);
+        StateWatchGuard(self.state_watchers.clone())
+    }
+
+    /// Completes at the next state change after it was created (create it
+    /// before reading [`state_revision`](Self::state_revision) so no change
+    /// slips between the two).
+    pub fn state_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state_notify.notified()
     }
 
     /// The current state revision; the tablet snapshot cache keys on it.
@@ -1171,8 +1253,8 @@ impl SharedContext {
     /// Record that the state moved, so shared readers (the tablet snapshot
     /// cache) rebuild once. Called from [`request_repaint`](Self::request_repaint),
     /// which every mutator goes through.
-    pub fn note_state_change(&self) {
-        self.state_rev.fetch_add(1, Ordering::SeqCst);
+    pub fn note_state_change(&self) -> u64 {
+        self.state_rev.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// The settings-document revision: the tablet page carries it in its
@@ -1338,7 +1420,16 @@ impl SharedContext {
     }
 
     pub fn set_lm_battery(&self, pct: u8) {
-        self.lock_ui().lm_battery = format!("{pct}%");
+        {
+            let mut guard = self.lock_ui();
+            let next = format!("{pct}%");
+            // The unit repeats its battery every couple of seconds: an
+            // unchanged value is no change and wakes nobody.
+            if guard.lm_battery == next {
+                return;
+            }
+            guard.lm_battery = next;
+        }
         self.request_repaint();
     }
 
@@ -1448,7 +1539,14 @@ impl SharedContext {
     }
 
     pub fn set_lm_rssi(&self, rssi: i16) {
-        self.lock_ui().lm_rssi = rssi.to_string();
+        {
+            let mut guard = self.lock_ui();
+            let next = rssi.to_string();
+            if guard.lm_rssi == next {
+                return;
+            }
+            guard.lm_rssi = next;
+        }
         self.request_repaint();
     }
 

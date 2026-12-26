@@ -24,17 +24,170 @@ pub const API_VERSION: i64 = 1;
 
 /// The whole status document: the top-level clock plus the four blocks.
 pub fn status_json(ctx: &SharedContext) -> Value {
-    let state = ctx.snapshot();
+    parts(ctx).status
+}
+
+/// Everything the status API says about the app, built in ONE short pass
+/// under the state lock: the full document plus every typed section. Nothing
+/// is cloned wholesale (the shot store stays where it is) so a stream's
+/// check holds the lock only as long as it takes to read a few fields.
+pub struct Parts {
+    pub status: Value,
+    /// `(event name, section name, fixed-schema section)`, in send order.
+    pub sections: Vec<(&'static str, &'static str, Value)>,
+}
+
+pub fn parts(ctx: &SharedContext) -> Parts {
+    // Changes from here on send a new message to the streams.
+    ctx.api_look_starts();
+    // These take their own locks: read first, never inside the state lock.
     let status = ctx.monitor_status();
     let wait = ctx.simulator_readiness();
-    json!({
-        "apiVersion": API_VERSION,
-        "time": rfc3339_now(),
-        "simulator": simulator_json(&state),
-        "launchMonitor": launch_monitor_json(&state, status.as_ref(), &wait),
-        "putting": putting_json(&state),
-        "lastShot": last_shot_json(&state),
+    let settings_rev = ctx.settings_revision();
+    ctx.read_ui(|state| {
+        let link = state
+            .monitor_link
+            .or_else(|| status.as_ref().map(|status| status.link));
+        let monitor = launch_monitor_json(state, status.as_ref(), &wait);
+        let simulator = simulator_json(state);
+        let putting = putting_json(state);
+        let last_shot = last_shot_json(state);
+        let state_word = monitor_state(link, &wait, status.as_ref());
+        let battery_known = state.lm_battery.ends_with('%');
+        let percent: i64 = state
+            .lm_battery
+            .trim_end_matches('%')
+            .parse()
+            .unwrap_or(0);
+        let rssi: Option<i64> = state.lm_rssi.parse().ok();
+        let document = json!({
+            "apiVersion": API_VERSION,
+            "time": rfc3339_now(),
+            "simulator": simulator,
+            "launchMonitor": monitor,
+            "putting": putting,
+            "lastShot": last_shot,
+        });
+        let sections = vec![
+            // The shot keeps the document's own object; `null` before any.
+            ("shot_event", "shot", document["lastShot"].clone()),
+            (
+                "ready",
+                "ready",
+                json!({ "state": state_word, "ready": state_word == "ready" }),
+            ),
+            ("arm", "arm", json!({ "armed": wait.armed })),
+            (
+                "ball",
+                "ball",
+                json!({ "ball": ball_json(wait.ball), "processing": wait.processing }),
+            ),
+            (
+                "battery",
+                "battery",
+                json!({ "known": battery_known, "percent": percent }),
+            ),
+            (
+                "launch_monitor",
+                "launchMonitor",
+                json!({
+                    "kind": document["launchMonitor"]["kind"].as_str().unwrap_or(""),
+                    "connection": document["launchMonitor"]["connection"].as_str().unwrap_or(""),
+                    "link": link_word(link),
+                    "charging": state.lm_charging.label(),
+                    "rssiKnown": rssi.is_some(),
+                    "rssi": rssi.unwrap_or(0),
+                }),
+            ),
+            (
+                "simulator",
+                "simulator",
+                json!({
+                    "state": document["simulator"]["state"].as_str().unwrap_or(""),
+                    "name": document["simulator"]["name"].as_str().unwrap_or(""),
+                }),
+            ),
+            (
+                "link",
+                "link",
+                json!({
+                    "warning": state.link_warning.is_some(),
+                    "mode": state
+                        .link_warning
+                        .as_ref()
+                        .map(|w| if w.mode == "usb" || w.mode == "wifi" { w.mode.as_str() } else { "" })
+                        .unwrap_or(""),
+                }),
+            ),
+            ("putting", "putting", document["putting"].clone()),
+            ("settings", "settings", json!({ "revision": settings_rev })),
+        ];
+        Parts {
+            status: document,
+            sections,
+        }
     })
+}
+
+fn link_word(link: Option<MonitorLinkState>) -> &'static str {
+    match link {
+        None | Some(MonitorLinkState::Disconnected) => "disconnected",
+        Some(MonitorLinkState::Connecting) => "connecting",
+        Some(MonitorLinkState::Connected) => "connected",
+    }
+}
+
+/// The uniform envelope of every typed stream event: the same top-level keys
+/// in the same order in every event, one key per section, and only the
+/// event's own section holds data — every other one is `null`.
+#[derive(serde::Serialize, Default)]
+pub struct Envelope {
+    /// Per-stream counter: 1, 2, 3 … for every typed event on the stream.
+    pub seq: u64,
+    /// RFC3339 UTC, millisecond precision.
+    pub time: String,
+    /// The event's name, the same as the SSE `event:` line.
+    pub event: &'static str,
+    pub shot: Option<Value>,
+    pub ready: Option<Value>,
+    pub arm: Option<Value>,
+    pub ball: Option<Value>,
+    pub battery: Option<Value>,
+    #[serde(rename = "launchMonitor")]
+    pub launch_monitor: Option<Value>,
+    pub simulator: Option<Value>,
+    pub link: Option<Value>,
+    pub putting: Option<Value>,
+    pub settings: Option<Value>,
+    pub resync: Option<Value>,
+}
+
+impl Envelope {
+    /// An event whose data sits in `section` (a name from [`parts`], or
+    /// `"resync"`).
+    pub fn new(seq: u64, event: &'static str, section: &str, data: Value) -> Self {
+        let mut envelope = Envelope {
+            seq,
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            event,
+            ..Default::default()
+        };
+        let slot = match section {
+            "shot" => &mut envelope.shot,
+            "ready" => &mut envelope.ready,
+            "arm" => &mut envelope.arm,
+            "ball" => &mut envelope.ball,
+            "battery" => &mut envelope.battery,
+            "launchMonitor" => &mut envelope.launch_monitor,
+            "simulator" => &mut envelope.simulator,
+            "link" => &mut envelope.link,
+            "putting" => &mut envelope.putting,
+            "settings" => &mut envelope.settings,
+            _ => &mut envelope.resync,
+        };
+        *slot = Some(data);
+        envelope
+    }
 }
 
 /// The last shot as the API shows it, or `None` with an empty list. The

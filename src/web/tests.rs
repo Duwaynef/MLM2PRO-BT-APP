@@ -11,6 +11,7 @@ use crate::shot_store::{self, StoredShot};
 use crate::state::{BackendCommand, SharedContext, SimulatorLink, SimulatorPhase, Tournament};
 use crate::web::actions::Action;
 use hyper::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
+use serde_json::Value;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -120,6 +121,17 @@ async fn harness_from(
     guard: crate::testdirs::TempDirGuard,
     header_timeout: Duration,
 ) -> Harness {
+    harness_tuned(ctx, rx, guard, header_timeout, |_| {}).await
+}
+
+/// The harness with the app's test knobs set before the listener starts.
+async fn harness_tuned(
+    ctx: SharedContext,
+    rx: UnboundedReceiver<BackendCommand>,
+    guard: crate::testdirs::TempDirGuard,
+    header_timeout: Duration,
+    tune: impl FnOnce(&mut server::App),
+) -> Harness {
     let dir = guard.path().to_path_buf();
     let runtime = WebRuntime::new(&dir);
     runtime.set_section_open(true);
@@ -127,6 +139,7 @@ async fn harness_from(
     let mut app = server::App::new(ctx.clone(), runtime.clone(), videos.clone());
     app.bind_ip = Some(IpAddr::from([127, 0, 0, 1]));
     app.header_timeout = header_timeout;
+    tune(&mut app);
     let server = server::start(std::sync::Arc::new(app), 0).expect("test server starts");
     let base = format!("http://127.0.0.1:{}", server.port);
     Harness {
@@ -6162,4 +6175,552 @@ fn the_master_switch_blocks_the_putting_actions() {
     crate::web::actions::apply(&ctx, Action::PuttingConnect, false).expect("allowed");
     crate::web::actions::apply(&ctx, Action::PuttingAutoClose, false).expect("allowed");
     assert!(rx.try_recv().is_ok());
+}
+
+/// A harness whose safety-net timers and heartbeat are far too slow to fire
+/// in a test: anything that arrives in time came from the state-change wake.
+async fn event_driven_harness(tag: &str) -> Harness {
+    let (ctx, rx, guard) = context(tag);
+    harness_tuned(ctx, rx, guard, Duration::from_secs(5), |app| {
+        app.fallback_interval = Some(Duration::from_secs(60));
+        app.heart_interval = Duration::from_secs(60);
+    })
+    .await
+}
+
+/// Reads chunks for `window` and returns the whole text.
+async fn read_sse_for(response: &mut reqwest::Response, window: Duration) -> String {
+    let mut text = String::new();
+    let deadline = Instant::now() + window;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(left, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            _ => break,
+        }
+    }
+    text
+}
+
+/// The `event:`/`data:` pairs in a stretch of SSE text.
+fn sse_events(text: &str) -> Vec<(String, String)> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let name = block.lines().find_map(|l| l.strip_prefix("event: "))?;
+            let data = block.lines().find_map(|l| l.strip_prefix("data: "))?;
+            Some((name.to_string(), data.to_string()))
+        })
+        .collect()
+}
+
+async fn open_page_events(harness: &Harness) -> reqwest::Response {
+    let cookie = pair(harness).await;
+    let mut response = client()
+        .get(harness.url("/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    read_sse_until(&mut response, "event: snapshot").await;
+    response
+}
+
+async fn open_api_stream(harness: &Harness) -> reqwest::Response {
+    let mut api = client()
+        .get(harness.url("/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    read_sse_until(&mut api, "event: status").await;
+    // Let the producer settle into its wait.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    api
+}
+
+/// A state change reaches the paged stream within 100 ms with every timer set
+/// to a minute: the push came from the wake, not a tick.
+#[tokio::test]
+async fn a_state_change_reaches_the_page_stream_without_waiting_for_a_timer() {
+    let harness = event_driven_harness("sse-wake").await;
+    let mut page = open_page_events(&harness).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    harness.ctx.set_lm_battery(77);
+    let patch = read_sse_until(&mut page, "event: patch").await;
+    let ms = started.elapsed();
+    assert!(patch.contains("77%"), "{patch}");
+    assert!(ms < Duration::from_millis(100), "page push took {ms:?}");
+    eprintln!("page push: {ms:?}");
+}
+
+/// A burst of setter calls becomes a few patches whose last value is the
+/// final one, never a hundred.
+#[tokio::test]
+async fn a_burst_of_changes_reaches_the_page_in_few_patches() {
+    let harness = event_driven_harness("sse-burst").await;
+    let mut page = open_page_events(&harness).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for pct in 1..=100u8 {
+        harness.ctx.set_lm_battery(pct);
+    }
+    let text = read_sse_for(&mut page, Duration::from_millis(400)).await;
+    let patches = text.matches("event: patch").count();
+    assert!(
+        (1..=5).contains(&patches),
+        "{patches} patches for one burst: {text}"
+    );
+    assert!(text.contains("100%"), "the final value arrives: {text}");
+}
+
+/// A value that did not change wakes nobody and sends nothing, on either
+/// stream.
+#[tokio::test]
+async fn an_unchanged_value_sends_nothing() {
+    let harness = event_driven_harness("sse-quiet").await;
+    harness.ctx.set_lm_battery(50);
+    harness.ctx.set_lm_rssi(-60);
+    let mut page = open_page_events(&harness).await;
+    let mut api = open_api_stream(&harness).await;
+    // The telemetry repeats the same numbers, as the unit does every second.
+    for _ in 0..20 {
+        harness.ctx.set_lm_battery(50);
+        harness.ctx.set_lm_rssi(-60);
+    }
+    let page_text = read_sse_for(&mut page, Duration::from_millis(300)).await;
+    assert!(!page_text.contains("event:"), "page sent: {page_text}");
+    let api_text = read_sse_for(&mut api, Duration::from_millis(100)).await;
+    assert!(!api_text.contains("event:"), "api sent: {api_text}");
+}
+
+/// The envelope's top-level keys, in order.
+const ENVELOPE_KEYS: [&str; 14] = [
+    "seq",
+    "time",
+    "event",
+    "shot",
+    "ready",
+    "arm",
+    "ball",
+    "battery",
+    "launchMonitor",
+    "simulator",
+    "link",
+    "putting",
+    "settings",
+    "resync",
+];
+
+/// The envelope for `event`/`section`, built the way the stream builds it.
+fn envelope_json(seq: u64, time: &str, event: &'static str, section: &str, data: &Value) -> String {
+    let mut envelope = super::status_api::Envelope::new(seq, event, section, data.clone());
+    envelope.time = time.to_string();
+    serde_json::to_string(&envelope).unwrap()
+}
+
+/// Every typed event is the same envelope: the same top-level keys in the
+/// same order, only its own section holding data, every other one `null`.
+#[test]
+fn every_typed_event_has_the_identical_top_level_keys_in_the_same_order() {
+    let (ctx, _rx, _guard) = context("envelope");
+    let parts = super::status_api::parts(&ctx);
+    let mut cases: Vec<(&'static str, &str, Value)> = parts.sections.clone();
+    cases.push(("resync", "resync", serde_json::json!({ "missed": 3 })));
+    assert_eq!(cases.len(), 11, "ten sections and the resync");
+    for (event, section, data) in cases {
+        let data = if data.is_null() {
+            serde_json::json!({ "number": 1 })
+        } else {
+            data
+        };
+        let text = envelope_json(7, "2026-01-01T00:00:00.000Z", event, section, &data);
+        // The expected text, key by key, in the documented order.
+        let own = section;
+        let mut expected = String::from("{");
+        for (n, key) in ENVELOPE_KEYS.iter().enumerate() {
+            if n > 0 {
+                expected.push(',');
+            }
+            let value = match *key {
+                "seq" => "7".to_string(),
+                "time" => "\"2026-01-01T00:00:00.000Z\"".to_string(),
+                "event" => format!("\"{event}\""),
+                k if k == own => serde_json::to_string(&data).unwrap(),
+                _ => "null".to_string(),
+            };
+            expected.push_str(&format!("\"{key}\":{value}"));
+        }
+        expected.push('}');
+        assert_eq!(text, expected, "event {event}");
+    }
+}
+
+/// The event names and the section each one fills: the documented list.
+#[test]
+fn the_typed_event_list_is_pinned() {
+    let (ctx, _rx, _guard) = context("event-list");
+    let list: Vec<(&str, &str)> = super::status_api::parts(&ctx)
+        .sections
+        .iter()
+        .map(|(e, s, _)| (*e, *s))
+        .collect();
+    assert_eq!(
+        list,
+        vec![
+            ("shot_event", "shot"),
+            ("ready", "ready"),
+            ("arm", "arm"),
+            ("ball", "ball"),
+            ("battery", "battery"),
+            ("launch_monitor", "launchMonitor"),
+            ("simulator", "simulator"),
+            ("link", "link"),
+            ("putting", "putting"),
+            ("settings", "settings"),
+        ]
+    );
+}
+
+/// Parses an envelope event and checks the whole contract: the fixed key
+/// list, the name, and only its own section non-null.
+fn check_envelope(name: &str, data: &str, own_section: &str) -> Value {
+    let value: Value = serde_json::from_str(data).unwrap();
+    let object = value.as_object().expect("an object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    let mut want = ENVELOPE_KEYS.to_vec();
+    keys.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(keys, want, "{name}: the key set");
+    assert_eq!(object["event"], name);
+    assert!(object["seq"].as_u64().unwrap() >= 1);
+    assert!(object["time"].as_str().unwrap().ends_with('Z'));
+    for key in ENVELOPE_KEYS.iter().skip(3) {
+        if *key == own_section {
+            assert!(!object[*key].is_null(), "{name}: {key} holds the data");
+        } else {
+            assert!(object[*key].is_null(), "{name}: {key} must be null");
+        }
+    }
+    value
+}
+
+/// Each mutation produces exactly its own typed event, with the full fixed
+/// key set, within 100 ms, with every timer a minute away.
+#[tokio::test]
+async fn each_state_mutation_produces_its_typed_event_at_once() {
+    use crate::launch_monitor::{BallState, BallWait, ChargeState};
+    let harness = event_driven_harness("sse-typed").await;
+    let ctx = harness.ctx.clone();
+    let mut api = open_api_stream(&harness).await;
+    type Mutation = Box<dyn Fn()>;
+    let cases: Vec<(&str, &str, Mutation)> = vec![
+        (
+            "battery",
+            "battery",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.set_lm_battery(81)
+            }),
+        ),
+        (
+            "launch_monitor",
+            "launchMonitor",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.set_lm_charging(ChargeState::Charging)
+            }),
+        ),
+        (
+            "arm",
+            "arm",
+            Box::new({
+                let ctx = ctx.clone();
+                move || {
+                    ctx.set_ball_wait(BallWait {
+                        armed: true,
+                        processing: false,
+                        ball: BallState::Unknown,
+                        spot: None,
+                    });
+                }
+            }),
+        ),
+        (
+            "ball",
+            "ball",
+            Box::new({
+                let ctx = ctx.clone();
+                move || {
+                    ctx.set_ball_wait(BallWait {
+                        armed: true,
+                        processing: false,
+                        ball: BallState::Locked,
+                        spot: None,
+                    });
+                }
+            }),
+        ),
+        (
+            "simulator",
+            "simulator",
+            Box::new({
+                let ctx = ctx.clone();
+                move || {
+                    ctx.set_simulator_link(crate::state::SimulatorLink {
+                        phase: crate::state::SimulatorPhase::Connecting,
+                        label: String::new(),
+                    })
+                }
+            }),
+        ),
+        (
+            "link",
+            "link",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.set_link_warning("usb", "The link is unstable.")
+            }),
+        ),
+        (
+            "putting",
+            "putting",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.set_putting_enabled(true)
+            }),
+        ),
+        (
+            "settings",
+            "settings",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.update_settings(|s| s.video.auto_load_shot_history = false)
+            }),
+        ),
+        (
+            "shot_event",
+            "shot",
+            Box::new({
+                let ctx = ctx.clone();
+                move || ctx.record_shot(shot_record(3))
+            }),
+        ),
+    ];
+    for (name, section, mutate) in cases {
+        let started = Instant::now();
+        mutate();
+        let mut text = String::new();
+        let found = loop {
+            let left = Duration::from_millis(100).saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break None;
+            }
+            match tokio::time::timeout(left, api.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                    if let Some((_, data)) = sse_events(&text).into_iter().find(|(n, _)| n == name)
+                    {
+                        break Some(data);
+                    }
+                }
+                _ => break None,
+            }
+        };
+        let data = found.unwrap_or_else(|| panic!("no {name} event in 100 ms: {text}"));
+        let elapsed = started.elapsed();
+        let value = check_envelope(name, &data, section);
+        eprintln!("{name}: {elapsed:?} {}", value[section]);
+        // The rest of this burst of events (the status document and friends).
+        text.push_str(&read_sse_for(&mut api, Duration::from_millis(60)).await);
+        let typed: Vec<String> = sse_events(&text)
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n != "status" && n != "shot")
+            .collect();
+        assert!(typed.contains(&name.to_string()), "{name}: {typed:?}");
+        // Exactly this mutation's own event(s): no other typed event than
+        // the ones it changes (a ball lock also moves `ready`).
+        let allowed: Vec<&str> = match name {
+            "arm" => vec!["arm", "ready", "ball"],
+            "ball" => vec!["ball", "ready"],
+            other => vec![other],
+        };
+        for event in &typed {
+            assert!(
+                allowed.contains(&event.as_str()),
+                "{name} also sent {event}"
+            );
+        }
+        assert_eq!(
+            typed.iter().filter(|n| *n == name).count(),
+            1,
+            "{name} must arrive once: {typed:?}"
+        );
+    }
+}
+
+/// A stream that fell behind is told so, then gets the full status and every
+/// typed section again.
+#[tokio::test]
+async fn a_lagging_stream_gets_a_resync_and_the_full_status() {
+    let (ctx, rx, guard) = context("sse-lag");
+    let harness = harness_tuned(ctx, rx, guard, Duration::from_secs(5), |app| {
+        app.fallback_interval = Some(Duration::from_secs(60));
+        app.heart_interval = Duration::from_secs(60);
+        app.api_pause = Duration::from_millis(400);
+    })
+    .await;
+    let ctx = harness.ctx.clone();
+    let mut api = open_api_stream(&harness).await;
+    // The first change keeps the producer resting for 400 ms; the next ones
+    // pile up past the channel's capacity.
+    ctx.set_lm_battery(1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for pct in 2..=200u8 {
+        ctx.set_lm_battery(pct);
+        // Other streams look at the state in the meantime (which re-opens
+        // the door for the next message), while this one is still resting.
+        let _ = super::status_api::parts(&ctx);
+    }
+    let text = read_sse_for(&mut api, Duration::from_millis(1200)).await;
+    let events = sse_events(&text);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    let at = names
+        .iter()
+        .position(|n| *n == "resync")
+        .unwrap_or_else(|| panic!("no resync: {names:?}"));
+    let value = check_envelope("resync", &events[at].1, "resync");
+    assert!(value["resync"]["missed"].as_u64().unwrap() >= 1);
+    let after = &names[at..];
+    assert!(
+        after.contains(&"status"),
+        "the full status follows: {names:?}"
+    );
+    for typed in [
+        "ready",
+        "arm",
+        "ball",
+        "battery",
+        "launch_monitor",
+        "simulator",
+        "link",
+        "putting",
+        "settings",
+    ] {
+        assert!(after.contains(&typed), "{typed} is sent again: {names:?}");
+    }
+    assert!(
+        text.contains("\"percent\":200"),
+        "the final battery: {names:?}"
+    );
+}
+
+/// The resync path itself, driven directly: tiny channel, producer not
+/// running.
+#[tokio::test]
+async fn the_broadcast_reports_lag_instead_of_blocking_the_sender() {
+    let (ctx, _rx, _guard) = context("sse-lag-direct");
+    let (mut rx, _listen) = ctx.subscribe_api_events();
+    let started = Instant::now();
+    for _ in 0..1000 {
+        ctx.set_lm_charging(crate::launch_monitor::ChargeState::Charging);
+        let _ = super::status_api::parts(&ctx);
+        ctx.set_lm_charging(crate::launch_monitor::ChargeState::NotCharging);
+        let _ = super::status_api::parts(&ctx);
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "senders never wait for a slow receiver"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+}
+
+/// The one example line per stream event that the summary document shows:
+/// a realistic session state, real serialization, fixed `seq` and `time`.
+fn summary_examples() -> Vec<(&'static str, String)> {
+    use crate::launch_monitor::{BallState, BallWait, ChargeState};
+    let (ctx, _rx, _guard) = context("summary-examples");
+    ctx.update_ui(|ui| {
+        ui.active_monitor = crate::launch_monitor::LaunchMonitorKind::Mlm2xPro;
+        ui.monitor_link = Some(MonitorLinkState::Connected);
+        ui.simulator_link = SimulatorLink {
+            phase: SimulatorPhase::Connected,
+            label: "GSPro".into(),
+        };
+        ui.simulator = Some(SimulatorTarget {
+            simulator: FoundSimulator::GsPro,
+            label: "GSPro".into(),
+            addr: "127.0.0.1".into(),
+            port: 921,
+            owner_pid: 0,
+        });
+    });
+    ctx.set_lm_battery(81);
+    ctx.set_lm_charging(ChargeState::NotCharging);
+    ctx.set_lm_rssi(-58);
+    ctx.set_putting_enabled(true);
+    ctx.set_ball_wait(BallWait {
+        armed: true,
+        processing: false,
+        ball: BallState::Locked,
+        spot: None,
+    });
+    ctx.record_shot(shot_record(14));
+    ctx.update_ui(|ui| {
+        if let Some(first) = std::sync::Arc::make_mut(&mut ui.shot_store).first_mut() {
+            first.created_at = 1_766_687_412;
+        }
+    });
+    let parts = super::status_api::parts(&ctx);
+    let mut out = Vec::new();
+    for (n, (event, section, mut data)) in parts.sections.into_iter().enumerate() {
+        // The link section is quiet in a healthy session: show the warning.
+        if event == "link" {
+            data = serde_json::json!({ "warning": true, "mode": "usb" });
+        }
+        out.push((
+            event,
+            envelope_json(
+                100 + n as u64,
+                "2025-12-25T18:30:12.345Z",
+                event,
+                section,
+                &data,
+            ),
+        ));
+    }
+    out.push((
+        "resync",
+        envelope_json(
+            120,
+            "2025-12-25T18:30:12.345Z",
+            "resync",
+            "resync",
+            &serde_json::json!({ "missed": 64 }),
+        ),
+    ));
+    out
+}
+
+/// The summary document shows the stream's real output: every example line
+/// in it is byte for byte what the stream serializes. Run with
+/// `MLM2PRO_PRINT_EXAMPLES=1 cargo test summary_examples -- --nocapture` to
+/// print the lines to paste.
+#[test]
+fn the_summary_document_shows_the_real_serialized_events() {
+    let examples = summary_examples();
+    if std::env::var("MLM2PRO_PRINT_EXAMPLES").is_ok() {
+        for (event, line) in &examples {
+            println!("EXAMPLE {event} {line}");
+        }
+    }
+    let doc = include_str!("../../docs/STATUS_API_EVENTS_SUMMARY.md");
+    for (event, line) in &examples {
+        assert!(
+            doc.contains(line.as_str()),
+            "docs/STATUS_API_EVENTS_SUMMARY.md has no real example for {event}: {line}"
+        );
+    }
 }
