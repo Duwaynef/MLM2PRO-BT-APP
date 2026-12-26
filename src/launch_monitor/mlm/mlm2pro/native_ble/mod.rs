@@ -182,6 +182,8 @@ pub struct NativeWifiManager {
     /// taken by [`Self::discover_and_connect`] for the one-shot BlueZ cache
     /// recovery.
     pub(super) discovery_timeout_mac: Arc<Mutex<Option<String>>>,
+    /// Tracks one-shot stale-BlueZ-cache recovery across discovery retries.
+    pub(super) stale_bond: Arc<Mutex<crate::ble::StaleBondRetry>>,
     /// Raised for an MLM2PRO on the V3 firmware: the driver runs its V3
     /// engine for it ([`mlm::v3::takeover`](crate::launch_monitor::mlm::v3::takeover)).
     pub(super) v3_takeover: Arc<crate::launch_monitor::mlm::v3::V3Takeover>,
@@ -230,6 +232,7 @@ impl NativeWifiManager {
             driver_mode: Arc::new(Mutex::new(driver_mode)),
             hotspot_undo: Arc::new(AsyncMutex::new(None)),
             discovery_timeout_mac: Arc::new(Mutex::new(None)),
+            stale_bond: Arc::new(Mutex::new(crate::ble::StaleBondRetry::new())),
             v3_takeover: Arc::default(),
         }
     }
@@ -470,6 +473,8 @@ impl NativeWifiManager {
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.cleaning_up.store(false, Ordering::SeqCst);
         self.user_disconnected.store(false, Ordering::SeqCst);
+        *self.stale_bond.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::ble::StaleBondRetry::new();
         self.ctx.set_lm_status("LOOKING FOR DEVICE");
 
         let _lifecycle = self.lifecycle_lock.lock().await;
@@ -540,9 +545,13 @@ impl NativeWifiManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let mut stale_bond = crate::ble::StaleBondRetry::new();
         if let Some(mac) = timed_out_mac {
-            if stale_bond.should_clear("Service discovery timed out")
+            let should_clear = self
+                .stale_bond
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_clear("Service discovery timed out");
+            if should_clear
                 && !self.is_cancelled_for(my_gen)
                 && !self.any_transport_connected()
             {

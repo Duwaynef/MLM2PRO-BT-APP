@@ -763,10 +763,6 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 this.leave_v3().await;
                 this.set_mode(new);
                 this.resume_connection(settings.launch_monitor.auto_start_launch_monitor);
-            } else if this.v3_active() {
-                // Ball, club, sleep: the V3 engine tells the unit itself.
-                this.v3.settings_changed().await;
-                this.release_alignment_if_gate_off(settings.video.alignment_gate_enabled);
             } else if direct_changed
                 && new == ConnectionMode::NativeWifi
                 // The Wi-Fi setup window connects right after saving.
@@ -778,7 +774,12 @@ impl LaunchMonitor for Mlm2ProMonitor {
                     .logger
                     .info(format!("Wi-Fi mode switched to {wifi_mode:?}"));
                 this.tear_down("Wi-Fi mode switched").await;
+                this.leave_v3().await;
                 this.resume_connection(settings.launch_monitor.auto_start_launch_monitor);
+            } else if this.v3_active() {
+                // Ball, club, sleep: the V3 engine tells the unit itself.
+                this.v3.settings_changed().await;
+                this.release_alignment_if_gate_off(settings.video.alignment_gate_enabled);
             } else if matches!(new, ConnectionMode::NativeWifi | ConnectionMode::Usb) {
                 // Right-handed until a simulator tells, as when the session
                 // starts. Without a hand, a new ball would not be sent.

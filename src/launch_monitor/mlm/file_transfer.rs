@@ -598,10 +598,15 @@ async fn download_file_with_seed(
     ports: TransferPorts,
     v3_seed: bool,
 ) -> Result<u64, TransferError> {
+    struct ShotDownloadGuard<'a>(&'a SharedContext);
+    impl Drop for ShotDownloadGuard<'_> {
+        fn drop(&mut self) {
+            self.0.shot_download_finished();
+        }
+    }
     ctx.shot_download_started();
-    let result = download_file_inner(ctx, log, ip, device_path, dest, ports, v3_seed).await;
-    ctx.shot_download_finished();
-    result
+    let _guard = ShotDownloadGuard(ctx);
+    download_file_inner(ctx, log, ip, device_path, dest, ports, v3_seed).await
 }
 
 async fn download_file_inner(

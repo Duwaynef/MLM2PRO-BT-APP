@@ -414,13 +414,13 @@ mod windows_impl {
     }
 
     /// The adapter's display name ("Ethernet 2") lives in the network store:
-    /// `Control\Network\{net class}\{NetCfgInstanceId}\Connection\ProfileName`.
+    /// `Control\Network\{net class}\{NetCfgInstanceId}\Connection\Name`.
     /// `if_addrs` hands over that name, the devnode hands over the GUID —
     /// compare the two; the name is never the GUID itself.
     fn profile_name_is(net_cfg_instance_id: &str, iface_name: &str) -> bool {
         unsafe {
             let path = to_wide(&format!(
-                "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Network\\{{4d36e972-e325-11ce-bfc1-08002be10318}}\\{net_cfg_instance_id}\\Connection"
+                "SYSTEM\\CurrentControlSet\\Control\\Network\\{{4d36e972-e325-11ce-bfc1-08002be10318}}\\{net_cfg_instance_id}\\Connection"
             ));
             let mut hkey: HKEY = 0;
             if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
@@ -429,7 +429,7 @@ mod windows_impl {
             let mut buf = [0u16; 128];
             let mut buf_bytes = (buf.len() * 2) as u32;
             let mut reg_type = 0u32;
-            let name = to_wide("ProfileName");
+            let name = to_wide("Name");
             let rc = RegQueryValueExW(
                 hkey,
                 name.as_ptr(),

@@ -64,7 +64,7 @@ impl WifiFields {
         edit: &mut SectionState<'_>,
     ) -> WifiFieldsOutcome {
         let mut outcome = WifiFieldsOutcome::default();
-        let (ssid, phrase) = {
+        let (mut ssid, phrase) = {
             let saved = &draft.monitors.mlm2pro.native_wifi;
             (saved.wifi_ssid.clone(), saved.wifi_phrase.clone())
         };
@@ -77,7 +77,10 @@ impl WifiFields {
                 if let Some(name) = this_computer.as_deref() {
                     let listed = spec.scan_results.iter().any(|(listed, _)| listed == name);
                     if listed || spec.scan_allowed.is_none() {
+                        draft.monitors.mlm2pro.native_wifi.wifi_ssid = name.to_string();
+                        ssid = name.to_string();
                         edit.edits.fill(SSID_FIELD, name);
+                        outcome.dirty = true;
                         self.pc_prefill = true;
                     }
                 }
@@ -96,7 +99,10 @@ impl WifiFields {
             outcome.scan_clicked = scan_clicked;
             match pick {
                 Pick::Selected(name) => {
+                    draft.monitors.mlm2pro.native_wifi.wifi_ssid = name.clone();
+                    ssid = name.clone();
                     edit.edits.fill(SSID_FIELD, &name);
+                    outcome.dirty = true;
                     self.other = false;
                 }
                 Pick::Other => self.other = true,

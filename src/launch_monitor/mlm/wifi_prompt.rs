@@ -110,12 +110,57 @@ pub fn frame(
     cx: &MonitorUiContext<'_>,
     condition_holds: bool,
 ) -> PromptFrame {
-    if !prompt.render(egui_ctx, cx) {
-        PromptFrame::Finished
-    } else if condition_holds {
+    if !condition_holds {
+        prompt.cancel(cx.ctx);
+        return PromptFrame::Stale;
+    }
+    if prompt.render(egui_ctx, cx) {
         PromptFrame::Open
     } else {
-        PromptFrame::Stale
+        PromptFrame::Finished
+    }
+}
+
+/// Run one frame of the open Wi-Fi prompt, clearing it on finish or stale and
+/// recording whether the saved settings now carry a configured network.
+pub fn drive_window(
+    slot: &mut Option<WifiPrompt>,
+    saved_flag: &mut bool,
+    egui_ctx: &egui::Context,
+    cx: &MonitorUiContext<'_>,
+    condition_holds: bool,
+) {
+    let Some(prompt) = slot else {
+        return;
+    };
+    match frame(prompt, egui_ctx, cx, condition_holds) {
+        PromptFrame::Open => {}
+        PromptFrame::Finished => {
+            *slot = None;
+            // Not after Cancel, which leaves the Settings page alone.
+            *saved_flag = cx
+                .ctx
+                .read_ui(|ui| ui.settings.monitors.mlm2pro.native_wifi.is_configured());
+        }
+        // Configured elsewhere or the mode changed: the stale prompt
+        // saved nothing and leaves the draft alone.
+        PromptFrame::Stale => *slot = None,
+    }
+}
+
+/// Copy the saved Wi-Fi credentials into the Settings draft once the prompt
+/// has saved them, so a later Save on the Settings page does not wipe them.
+pub fn sync_draft(
+    saved_flag: &mut bool,
+    draft: &mut crate::settings::AppSettings,
+    saved: &crate::settings::AppSettings,
+) {
+    if std::mem::take(saved_flag) {
+        draft
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .clone_from(&saved.monitors.mlm2pro.native_wifi);
     }
 }
 

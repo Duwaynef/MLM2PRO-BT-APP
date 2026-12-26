@@ -71,7 +71,7 @@ pub(super) fn render_alignment(
         .show_inside(ui, |ui| render_camera_tiles(ui, state, ui_state, layout));
 }
 
-/// Camera tabs (`IMPACT VISION` / `SHOT VISION`) with a 3pt `#C8102E`
+/// Camera tabs (`IMPACT VISION` / `SHOT VISION`) with a 3pt accent
 /// indicator under the active tab, and the Ball Placement toggle on the right.
 fn camera_bar(
     ui: &mut egui::Ui,
@@ -106,7 +106,7 @@ fn camera_bar(
                         egui::pos2(rect.max.x, rect.max.y + 5.0),
                     ),
                     0.0,
-                    rgb([0xC8, 0x10, 0x2E]),
+                    theme::Palette::of(ui.ctx()).accent,
                 );
             }
             let hover = match camera_id {

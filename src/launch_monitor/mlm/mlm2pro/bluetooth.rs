@@ -229,6 +229,8 @@ pub struct BluetoothManager {
     /// MAC of the unit whose last connect failed with a service discovery
     /// timeout or failure, cleared at the start of each [`Self::discover_and_connect`].
     discovery_timeout_mac: Arc<std::sync::Mutex<Option<String>>>,
+    /// Tracks one-shot stale-BlueZ-cache recovery across discovery retries.
+    stale_bond: Arc<std::sync::Mutex<crate::ble::StaleBondRetry>>,
 }
 
 impl BluetoothManager {
@@ -262,6 +264,7 @@ impl BluetoothManager {
             driver_mode: Arc::new(std::sync::Mutex::new(driver_mode)),
             v3_takeover: Arc::default(),
             discovery_timeout_mac: Arc::new(std::sync::Mutex::new(None)),
+            stale_bond: Arc::new(std::sync::Mutex::new(crate::ble::StaleBondRetry::new())),
         }
     }
 
@@ -497,6 +500,8 @@ impl BluetoothManager {
             return;
         }
         self.connection_attempts.store(0, Ordering::SeqCst);
+        *self.stale_bond.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::ble::StaleBondRetry::new();
         self.ctx.set_lm_status("LOOKING FOR DEVICE");
         self.discover_and_connect().await;
     }
@@ -532,9 +537,13 @@ impl BluetoothManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let mut stale_bond = crate::ble::StaleBondRetry::new();
         if let Some(mac) = timed_out_mac {
-            if stale_bond.should_clear("Service discovery timed out")
+            let should_clear = self
+                .stale_bond
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_clear("Service discovery timed out");
+            if should_clear
                 && !self.search_cancelled()
                 && !self.is_connected().await
             {
@@ -747,6 +756,8 @@ impl BluetoothManager {
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
         }
+        *self.stale_bond.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::ble::StaleBondRetry::new();
         self.ctx.set_lm_status("SETTING UP CONNECTION");
 
         if self.search_cancelled() {
@@ -811,6 +822,8 @@ impl BluetoothManager {
             "### DEVICE: HANDSHAKE Request ({}B, redacted)",
             handshake_bytes.len()
         ));
+        *self.stale_bond.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::ble::StaleBondRetry::new();
         self.ctx.set_lm_status("SETTING UP CONNECTION");
 
         let handshake_ok = if let Some(handshake_char) = &chars.handshake_request {
@@ -1509,20 +1522,44 @@ impl BluetoothManager {
     }
 
     pub async fn arm_device(&self) {
-        if self.write_command(&CMD_ARM).await {
-            // A fresh ARM starts a fresh wait for the ball.
-            self.shot_processing.store(false, Ordering::SeqCst);
-            // Only a change is awaited: arming an armed unit stays confirmed.
-            if !self.is_armed.swap(true, Ordering::SeqCst) {
-                self.arm_ack_pending.store(true, Ordering::SeqCst);
+        // Set expected state before writing so a fast EVENT 5/0 is not ignored
+        // and arm_ack_pending cannot stick; roll back if the write fails.
+        let prev_shot_processing = self.shot_processing.swap(false, Ordering::SeqCst);
+        let was_armed = self.is_armed.swap(true, Ordering::SeqCst);
+        let prev_ack_pending = if !was_armed {
+            self.arm_ack_pending.swap(true, Ordering::SeqCst)
+        } else {
+            false
+        };
+        if !self.write_command(&CMD_ARM).await {
+            self.is_armed.store(was_armed, Ordering::SeqCst);
+            self.shot_processing
+                .store(prev_shot_processing, Ordering::SeqCst);
+            if !was_armed {
+                self.arm_ack_pending
+                    .store(prev_ack_pending, Ordering::SeqCst);
             }
         }
     }
 
     pub async fn disarm_device(&self) {
-        if self.write_command(&CMD_DISARM).await && self.is_armed.swap(false, Ordering::SeqCst) {
-            self.shot_processing.store(false, Ordering::SeqCst);
-            self.arm_ack_pending.store(true, Ordering::SeqCst);
+        // Set expected state before writing so a fast EVENT 5/1 is not ignored
+        // and arm_ack_pending cannot stick; roll back if the write fails.
+        let was_armed = self.is_armed.swap(false, Ordering::SeqCst);
+        let (prev_shot_processing, prev_ack_pending) = if was_armed {
+            (
+                self.shot_processing.swap(false, Ordering::SeqCst),
+                self.arm_ack_pending.swap(true, Ordering::SeqCst),
+            )
+        } else {
+            (false, false)
+        };
+        if !self.write_command(&CMD_DISARM).await && was_armed {
+            self.is_armed.store(true, Ordering::SeqCst);
+            self.shot_processing
+                .store(prev_shot_processing, Ordering::SeqCst);
+            self.arm_ack_pending
+                .store(prev_ack_pending, Ordering::SeqCst);
         }
     }
 

@@ -342,11 +342,20 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
     // A detection's frame number to the video's frame index: the position
     // of that number in the sorted list. A number the zip does not hold
     // maps to nothing.
-    let video_index = |num: u64| numbers.iter().position(|&n| n == num as u32);
+    let video_index = |num: u64| {
+        u32::try_from(num)
+            .ok()
+            .and_then(|num| numbers.iter().position(|&n| n == num))
+    };
     // One detection result's frame number, when it carries one.
     let frame_of = |dr: &serde_json::Value| {
-        dr.get("frame")
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        dr.get("frame").and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f < u64::MAX as f64)
+                    .map(|f| f as u64)
+            })
+        })
     };
 
     let mut by_index: BTreeMap<u32, OverlayFrame> = BTreeMap::new();
@@ -518,8 +527,14 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
                             .collect();
                         if let Some(&first) = tss.first() {
                             frame0_ns = Some(first);
-                            gs_frame_ts_us =
-                                tss.iter().map(|t| ((t - first) / 1000) as i32).collect();
+                            gs_frame_ts_us = tss
+                                .iter()
+                                .map(|t| {
+                                    (t.saturating_sub(first) / 1000)
+                                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                        as i32
+                                })
+                                .collect();
                         }
                     }
                 } else {
@@ -569,7 +584,7 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
                 .filter(|t| *t > 0),
             frame0_ns,
         ) {
-            timing.ball_lost_ts_us = Some((ts - frame0) / 1000);
+            timing.ball_lost_ts_us = Some(ts.saturating_sub(frame0) / 1000);
         }
         timing.gs_frame_ts_us = gs_frame_ts_us;
         // The ball detections, in the frames the burst holds.
@@ -631,7 +646,7 @@ pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails
             let off = |key: &str| -> Option<i64> {
                 get_ci(&td, key)
                     .and_then(i_of)
-                    .map(|ts| (ts - frame0) / 1000)
+                    .map(|ts| ts.saturating_sub(frame0) / 1000)
             };
             pipeline.start_gs_cam = off("StartGSCamTime");
             pipeline.before_capture = off("BeforeCaptureTs");
