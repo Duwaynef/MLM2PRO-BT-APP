@@ -2534,7 +2534,7 @@ fn render_firewall_row(ui: &mut egui::Ui, port: u16, addresses: &[crate::web::Ad
         .unwrap_or(0);
     let host = match picked {
         0 => addresses.first(),
-        n => addresses.get(n - 1),
+        n => addresses.get(n - 1).or_else(|| addresses.first()),
     }
     .map(|a| a.host.as_str());
     let scope = host.and_then(crate::web::net::subnet_of);

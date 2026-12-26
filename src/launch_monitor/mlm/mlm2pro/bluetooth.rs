@@ -180,6 +180,7 @@ pub struct BluetoothManager {
     peripheral: Arc<AsyncMutex<Option<Peripheral>>>,
     chars: Arc<AsyncMutex<Option<DeviceChars>>>,
     lifecycle_lock: Arc<AsyncMutex<()>>,
+    arm_lock: Arc<AsyncMutex<()>>,
     connection_gen: Arc<AtomicU64>,
     /// DEF-05: connection generation whose detached handshake task is currently in
     /// flight (`HANDSHAKE_SLOT_IDLE` when none). Deduplicates repeated type-2
@@ -242,6 +243,7 @@ impl BluetoothManager {
             peripheral: Arc::new(AsyncMutex::new(None)),
             chars: Arc::new(AsyncMutex::new(None)),
             lifecycle_lock: Arc::new(AsyncMutex::new(())),
+            arm_lock: Arc::new(AsyncMutex::new(())),
             connection_gen: Arc::new(AtomicU64::new(0)),
             handshake_inflight_gen: Arc::new(AtomicU64::new(HANDSHAKE_SLOT_IDLE)),
             notif_abort: Arc::new(std::sync::Mutex::new(None)),
@@ -1522,8 +1524,11 @@ impl BluetoothManager {
     }
 
     pub async fn arm_device(&self) {
+        let _arm_guard = self.arm_lock.lock().await;
+        let conn_gen = self.connection_gen.load(Ordering::SeqCst);
         // Set expected state before writing so a fast EVENT 5/0 is not ignored
-        // and arm_ack_pending cannot stick; roll back if the write fails.
+        // and arm_ack_pending cannot stick; roll back if the write fails while
+        // this connection generation is still active.
         let prev_shot_processing = self.shot_processing.swap(false, Ordering::SeqCst);
         let was_armed = self.is_armed.swap(true, Ordering::SeqCst);
         let prev_ack_pending = if !was_armed {
@@ -1531,7 +1536,7 @@ impl BluetoothManager {
         } else {
             false
         };
-        if !self.write_command(&CMD_ARM).await {
+        if !self.write_command(&CMD_ARM).await && self.is_current_gen(conn_gen) {
             self.is_armed.store(was_armed, Ordering::SeqCst);
             self.shot_processing
                 .store(prev_shot_processing, Ordering::SeqCst);
@@ -1543,8 +1548,11 @@ impl BluetoothManager {
     }
 
     pub async fn disarm_device(&self) {
+        let _arm_guard = self.arm_lock.lock().await;
+        let conn_gen = self.connection_gen.load(Ordering::SeqCst);
         // Set expected state before writing so a fast EVENT 5/1 is not ignored
-        // and arm_ack_pending cannot stick; roll back if the write fails.
+        // and arm_ack_pending cannot stick; roll back if the write fails while
+        // this connection generation is still active.
         let was_armed = self.is_armed.swap(false, Ordering::SeqCst);
         let (prev_shot_processing, prev_ack_pending) = if was_armed {
             (
@@ -1554,7 +1562,7 @@ impl BluetoothManager {
         } else {
             (false, false)
         };
-        if !self.write_command(&CMD_DISARM).await && was_armed {
+        if !self.write_command(&CMD_DISARM).await && was_armed && self.is_current_gen(conn_gen) {
             self.is_armed.store(true, Ordering::SeqCst);
             self.shot_processing
                 .store(prev_shot_processing, Ordering::SeqCst);

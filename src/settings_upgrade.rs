@@ -79,16 +79,21 @@ fn migrate_mlm2xpro_wifi(document: &mut Document) {
         .is_some_and(|s| !s.is_empty());
     let xpro_ssid = xpro_ssid.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
     let xpro_pass = xpro_pass.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-    if !has_mlm2pro_ssid && (xpro_ssid.is_some() || xpro_pass.is_some()) {
-        let entry = monitors
-            .entry("Mlm2Pro".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(mlm2pro) = entry {
-            if let Some(ssid) = xpro_ssid {
+    if !has_mlm2pro_ssid {
+        if let Some(ssid) = xpro_ssid {
+            let entry = monitors
+                .entry("Mlm2Pro".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(mlm2pro) = entry {
                 mlm2pro.insert("WifiSsid".to_string(), ssid);
-            }
-            if let Some(pass) = xpro_pass {
-                mlm2pro.insert("WifiPassword".to_string(), pass);
+                match xpro_pass {
+                    Some(pass) => {
+                        mlm2pro.insert("WifiPassword".to_string(), pass);
+                    }
+                    None => {
+                        mlm2pro.remove("WifiPassword");
+                    }
+                }
             }
         }
     }
@@ -1229,6 +1234,50 @@ mod tests {
         upgrade(&mut d);
         assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiSsid"], "ExistingNet");
         assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiPassword"], "enc:1122");
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiSsid").is_none());
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiPassword").is_none());
+
+        // Open XPRO SSID (no password) clears any stale Mlm2Pro password.
+        let mut d = json!({
+            "SettingsVersion": 7,
+            "Monitors": {
+                "Mlm2Pro": {
+                    "WifiSsid": "",
+                    "WifiPassword": "enc:stale"
+                },
+                "Mlm2xPro": {
+                    "WifiSsid": "OpenClub"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        upgrade(&mut d);
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiSsid"], "OpenClub");
+        assert!(d["Monitors"]["Mlm2Pro"].get("WifiPassword").is_none());
+        assert!(d["Monitors"]["Mlm2xPro"].get("WifiSsid").is_none());
+
+        // Empty XPRO SSID with a password does not overwrite Mlm2Pro password.
+        let mut d = json!({
+            "SettingsVersion": 7,
+            "Monitors": {
+                "Mlm2Pro": {
+                    "WifiSsid": "",
+                    "WifiPassword": "enc:keep"
+                },
+                "Mlm2xPro": {
+                    "WifiSsid": "",
+                    "WifiPassword": "enc:drop"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        upgrade(&mut d);
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiSsid"], "");
+        assert_eq!(d["Monitors"]["Mlm2Pro"]["WifiPassword"], "enc:keep");
         assert!(d["Monitors"]["Mlm2xPro"].get("WifiSsid").is_none());
         assert!(d["Monitors"]["Mlm2xPro"].get("WifiPassword").is_none());
 

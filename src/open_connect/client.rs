@@ -525,15 +525,18 @@ fn spawn_spoof_keepalive(
     });
     handle.abort_handle()
 }
-/// Whether the chosen simulator is known to answer status messages 1:1
-/// (GSPro). For the others a status is not put in line, so a shot's 200 is
-/// never taken for a status answer.
+/// Whether the connected simulator is known to answer status messages 1:1
+/// (GSPro). For the others (including when unconnected or Auto connects to
+/// another simulator) a status is not put in line, so a shot's 200 is never
+/// taken for a status answer.
 fn simulator_acks_status(ctx: &SharedContext) -> bool {
-    use crate::settings::Simulator;
-    matches!(
-        ctx.get_settings().open_connect.simulator,
-        Simulator::Auto | Simulator::GsPro
-    )
+    use crate::open_connect::discovery::FoundSimulator;
+    ctx.read_ui(|ui| {
+        matches!(
+            ui.simulator.as_ref().map(|t| t.simulator),
+            Some(FoundSimulator::GsPro)
+        )
+    })
 }
 
 /// Records a status message on the gate (when its answer is expected).
@@ -5630,5 +5633,51 @@ mod tests {
             plain.to_json().unwrap(),
             "the new fields do not change the simulator's JSON"
         );
+    }
+
+    #[test]
+    fn simulator_acks_status_follows_connected_target_only() {
+        use crate::open_connect::discovery::{FoundSimulator, SimulatorTarget};
+        use crate::settings::Simulator;
+
+        let make_target = |simulator: FoundSimulator| SimulatorTarget {
+            simulator,
+            label: "test".into(),
+            addr: "127.0.0.1".into(),
+            port: 921,
+            owner_pid: 0,
+        };
+
+        let dir = crate::testdirs::TempDirGuard::new("oc-acks-status");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+
+        // Auto with no connected target does not ack status.
+        ctx.update_settings(|s| s.open_connect.simulator = Simulator::Auto);
+        assert!(!simulator_acks_status(&ctx));
+
+        // Auto connected to GSPro acks status.
+        ctx.set_simulator(Some(make_target(FoundSimulator::GsPro)));
+        assert!(simulator_acks_status(&ctx));
+
+        // Auto connected to any other simulator does not ack status.
+        for sim in [
+            FoundSimulator::InfiniteTees,
+            FoundSimulator::MuniGolf,
+            FoundSimulator::MaxBogey,
+            FoundSimulator::PureplayConnect,
+            FoundSimulator::PureplayOpenConnect,
+        ] {
+            ctx.set_simulator(Some(make_target(sim)));
+            assert!(
+                !simulator_acks_status(&ctx),
+                "{sim:?} must not enqueue InFlight::Status"
+            );
+        }
+
+        // Even with setting=GsPro, a non-GSPro connected target does not ack status.
+        ctx.update_settings(|s| s.open_connect.simulator = Simulator::GsPro);
+        ctx.set_simulator(Some(make_target(FoundSimulator::InfiniteTees)));
+        assert!(!simulator_acks_status(&ctx));
     }
 }

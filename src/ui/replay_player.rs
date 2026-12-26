@@ -1665,9 +1665,18 @@ impl ReplayPlayer {
         let dual = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
         let a_done = matches!(self.pump_a.status(), PumpStatus::Finished);
         let b_done = matches!(self.pump_b.status(), PumpStatus::Finished);
+        let pumps_done = if dual {
+            // A pump with no clip is stopped, never started (`start_pumps`
+            // stops it): `Stopped` is the "not present" status.
+            let a_present = !matches!(self.pump_a.status(), PumpStatus::Stopped);
+            let b_present = !matches!(self.pump_b.status(), PumpStatus::Stopped);
+            (a_present || b_present) && (!a_present || a_done) && (!b_present || b_done)
+        } else {
+            a_done
+        };
         self.reached_eof
             || self.timeline.position >= self.timeline.duration
-            || if dual { a_done && b_done } else { a_done }
+            || pumps_done
     }
 
     /// `true` while decoders are actively producing frames or waiting for a

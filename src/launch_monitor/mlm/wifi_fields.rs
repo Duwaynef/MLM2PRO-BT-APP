@@ -70,17 +70,16 @@ impl WifiFields {
         };
         if spec.enabled {
             let this_computer = super::wifi_current::cached();
-            // An empty box gets the computer's own network once: when the
-            // unit's scan lists it, or always for a unit that cannot scan.
+            // An empty box gets the computer's own network once in the edit
+            // buffer only: when the unit's scan lists it, or always for a
+            // unit that cannot scan. Committed to draft and marked dirty only
+            // on explicit selection, password save, or Send Wi-Fi.
             let shown = edit.edits.shown(SSID_FIELD, &ssid);
             if shown.is_empty() && !self.pc_prefill {
                 if let Some(name) = this_computer.as_deref() {
                     let listed = spec.scan_results.iter().any(|(listed, _)| listed == name);
                     if listed || spec.scan_allowed.is_none() {
-                        draft.monitors.mlm2pro.native_wifi.wifi_ssid = name.to_string();
-                        ssid = name.to_string();
                         edit.edits.fill(SSID_FIELD, name);
-                        outcome.dirty = true;
                         self.pc_prefill = true;
                     }
                 }
@@ -131,6 +130,7 @@ impl WifiFields {
             }
         }
         let show_phrase = &mut self.show_phrase;
+        let phrase_before = draft.monitors.mlm2pro.native_wifi.wifi_phrase.clone();
         edit.edits.field(
             ui,
             PHRASE_FIELD,
@@ -150,6 +150,15 @@ impl WifiFields {
             draft,
             &mut outcome.dirty,
         );
+        if draft.monitors.mlm2pro.native_wifi.wifi_phrase != phrase_before
+            && draft.monitors.mlm2pro.native_wifi.wifi_ssid.is_empty()
+        {
+            let shown = edit.edits.shown(SSID_FIELD, "");
+            if !shown.is_empty() {
+                draft.monitors.mlm2pro.native_wifi.wifi_ssid = shown;
+                outcome.dirty = true;
+            }
+        }
         outcome
     }
 }

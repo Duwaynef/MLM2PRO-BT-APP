@@ -111,6 +111,8 @@ pub fn frame(
     condition_holds: bool,
 ) -> PromptFrame {
     if !condition_holds {
+        // Still drop the scan-only link, but never one a camera link is up
+        // on (R3): `cancel` refuses while the camera link is connected.
         prompt.cancel(cx.ctx);
         return PromptFrame::Stale;
     }
@@ -413,9 +415,9 @@ impl WifiPrompt {
         ctx.send(MonitorCommand::Connect);
     }
 
-    /// Drop the Bluetooth link a scan has opened.
+    /// Drop the Bluetooth link a scan has opened, unless a camera link is up.
     fn cancel(&self, ctx: &SharedContext) {
-        if self.scanned {
+        if self.scanned && !ctx.read_ui(|ui| ui.mlm2pro().camera_link_connected()) {
             ctx.send(MonitorCommand::Disconnect);
         }
     }

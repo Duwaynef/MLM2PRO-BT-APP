@@ -133,6 +133,9 @@ fn store_plan(
     color: &ColorMeta,
     lossless: bool,
 ) -> Option<StorePlan> {
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
     let frames = (info.duration * info.fps as f64).ceil() + 1.0;
     let full_bytes = info.width as f64 * info.height as f64 * 3.0 * frames;
     let short = full_bytes <= SMALL_CLIP_BYTES;
@@ -1084,6 +1087,12 @@ fn load(
         if stalled {
             if silent {
                 crate::crash::log_warning("Video: a clip decoder started silent and was ended");
+                if hwaccel {
+                    hwaccel = false;
+                    was_retry = true;
+                    offset = seq as f64 / info.fps as f64;
+                    continue 'attempt;
+                }
                 break;
             }
             if stall_restarts < 2 {
@@ -1092,6 +1101,12 @@ fn load(
                 crate::crash::log_info(&format!(
                     "Video: a clip decoder went silent; restarted from {offset:.3}s (attempt {stall_restarts} of 2)"
                 ));
+                continue 'attempt;
+            }
+            if hwaccel {
+                hwaccel = false;
+                was_retry = true;
+                offset = seq as f64 / info.fps as f64;
                 continue 'attempt;
             }
             break;

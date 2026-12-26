@@ -219,17 +219,22 @@ pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: 
     }
     let cw = w / 2;
     let ch = h / 2;
-    let needed = w.checked_mul(h).and_then(|px| {
-        cw.checked_mul(ch)
-            .and_then(|c| c.checked_mul(2))
-            .map(|c| px + c)
-    });
+    let Some(px) = w.checked_mul(h) else {
+        return;
+    };
+    let Some(rgb_len) = px.checked_mul(3) else {
+        return;
+    };
+    let needed = cw
+        .checked_mul(ch)
+        .and_then(|c| c.checked_mul(2))
+        .and_then(|c| px.checked_add(c));
     match needed {
-        Some(needed) if yuv.len() >= needed && needed.checked_mul(2).is_some() => {}
+        Some(needed) if yuv.len() >= needed => {}
         _ => return,
     }
-    out.reserve(w * h * 3);
-    let (u_at, v_at) = (w * h, w * h + cw * ch);
+    out.reserve(rgb_len);
+    let (u_at, v_at) = (px, px + cw * ch);
     // Range scaling: studio keeps 16..235 luma and 16..240 chroma.
     let (yl, cl) = if color.full {
         (1.0_f32, 1.0_f32)
@@ -243,7 +248,7 @@ pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: 
     } else {
         (1.402_f32, 0.714136_f32, 0.344136_f32, 1.772_f32)
     };
-    out.resize(w * h * 3, 0);
+    out.resize(rgb_len, 0);
     for y in 0..h {
         // Bilinear chroma rows: sample (i, j) sits over pixel (2i, 2j).
         let cy = (y as f32) * 0.5;

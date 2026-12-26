@@ -230,33 +230,53 @@ jobs:
           # verification is skipped with a loud warning.
           $pinnedSha256 = "b63089a6e0f4f5d15f5e7f84b230277dedbe1d5db23f0ab0b21200589ce58237"
           $downloaded = $false
-          foreach ($url in @($pinned, $latest)) {
-            try {
-              Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
-              if ($url -eq $pinned) {
-                if ($pinnedSha256) {
-                  $actual = (Get-FileHash -Algorithm SHA256 ffmpeg-lgpl.zip).Hash.ToLower()
-                  if ($actual -ne $pinnedSha256) { throw "SHA-256 mismatch for the pinned FFmpeg archive: $actual" }
+          $allowUnpinned = ($env:ALLOW_UNPINNED_FFMPEG -eq "1")
+          $urls = if ($allowUnpinned) { @($pinned, $latest) } else { @($pinned) }
+          foreach ($url in $urls) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
+                if ($url -eq $pinned) {
+                  if ($pinnedSha256) {
+                    $actual = (Get-FileHash -Algorithm SHA256 ffmpeg-lgpl.zip).Hash.ToLower()
+                    if ($actual -ne $pinnedSha256) { throw "SHA-256 mismatch for the pinned FFmpeg archive: $actual" }
+                  } else {
+                    Write-Host "::warning::pinnedSha256 is not set: the pinned FFmpeg archive is NOT verified"
+                  }
                 } else {
-                  Write-Host "::warning::pinnedSha256 is not set: the pinned FFmpeg archive is NOT verified"
+                  Write-Host "::warning::floating FFmpeg archive used (no pinned hash): $url"
                 }
-              } else {
-                Write-Host "::warning::floating FFmpeg archive used (no pinned hash): $url"
+                $downloaded = $true
+                break
+              } catch {
+                if ("$_" -like "SHA-256 mismatch*") { throw }
+                Write-Host "FFmpeg download attempt $attempt of 3 failed for $url"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
               }
-              $downloaded = $true
-              break
-            } catch {
-              if ("$_" -like "SHA-256 mismatch*") { throw }
-              Write-Host "FFmpeg download failed for $url"
             }
+            if ($downloaded) { break }
           }
           if (-not $downloaded) {
+            if (-not $allowUnpinned) {
+              throw "Pinned FFmpeg download failed; refusing unpinned fallback unless ALLOW_UNPINNED_FFMPEG=1"
+            }
             $newest = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1"
             Write-Host "::warning::FFmpeg fallback to the newest release (unpinned, no hash)"
             $asset = $newest[0].assets | Where-Object { $_.name -like "*-win64-lgpl.zip" } | Select-Object -First 1
             if (-not $asset) { throw "the newest FFmpeg-Builds release has no win64 LGPL (non-shared) asset" }
             Write-Host "falling back to the newest release: $($newest[0].tag_name): $($asset.name)"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
+            $fallbackOk = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
+                $fallbackOk = $true
+                break
+              } catch {
+                Write-Host "FFmpeg fallback download attempt $attempt of 3 failed"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+              }
+            }
+            if (-not $fallbackOk) { throw "FFmpeg fallback download failed after 3 attempts" }
           }
           Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-lgpl -Force
           $ffmpeg = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
@@ -294,7 +314,13 @@ jobs:
           # verification is skipped with a loud warning.
           pinned_sha256="0b657db17dd40917b19e8cf79a5c8808f15f1d9c21150d731df4fd9bb6ecba8b"
           downloaded=""
-          for url in "$pinned" "$latest"; do
+          allow_unpinned="${ALLOW_UNPINNED_FFMPEG:-}"
+          if [ "$allow_unpinned" = "1" ]; then
+            urls=("$pinned" "$latest")
+          else
+            urls=("$pinned")
+          fi
+          for url in "${urls[@]}"; do
             if curl -fsSL --retry 3 -o ffmpeg-lgpl.tar.xz "$url"; then
               if [ "$url" = "$pinned" ]; then
                 if [ -n "$pinned_sha256" ]; then
@@ -311,6 +337,10 @@ jobs:
             echo "FFmpeg download failed for $url"
           done
           if [ -z "$downloaded" ]; then
+            if [ "$allow_unpinned" != "1" ]; then
+              echo "Pinned FFmpeg download failed; refusing unpinned fallback unless ALLOW_UNPINNED_FFMPEG=1" >&2
+              exit 1
+            fi
             echo "::warning::FFmpeg fallback to the newest release (unpinned, no hash)"
             newest=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1")
             tag=$(jq -r '.[0].tag_name' <<< "$newest")

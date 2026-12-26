@@ -2072,15 +2072,11 @@ impl eframe::App for AppShell {
                 egui_ctx,
             );
             if !still_open {
-                if self.inline_layout {
-                    // Closing the pop-out brings the content back to its
-                    // page; stop the camera if no putting view remains.
-                    self.show_putting_window = false;
-                    self.putting_popped_out = false;
-                    self.stop_putting_if_unused();
-                } else {
-                    self.close_putting();
-                }
+                // Stop the camera only if no putting view remains (inline page
+                // or video popup); in Classic too, a live popup keeps it open.
+                self.show_putting_window = false;
+                self.putting_popped_out = false;
+                self.stop_putting_if_unused();
             }
         }
 
@@ -6435,9 +6431,10 @@ mod tests {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
             });
             // The ball position video, as an armed unit waiting for a ball.
-            // The V3 LAN link stays down: with a camera link up the Wi-Fi
-            // prompt is stale (B), and the prompt window is what every window
-            // test draws.
+            // The V3 LAN link stays down here because BallVideo requires
+            // `v3_lan_connected` while the Wi-Fi prompt stays open only while
+            // that link is down; `ball_video_window_opens_with_v3_lan_connected`
+            // covers BallVideo in its own window-test pass.
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.fw6.show_ball_position_video = true;
             });
@@ -6557,6 +6554,42 @@ mod tests {
             let windows = windows.filter(|(id, _)| *id != egui::ViewportId::ROOT);
             windows.map(|(_, window)| window.builder.title).collect()
         }
+    }
+
+    /// Separate window-test pass for BallVideo, which requires
+    /// `v3_lan_connected = true` (kept down in `WindowTest::open_all` so the
+    /// Wi-Fi prompt stays open there).
+    #[test]
+    fn ball_video_window_opens_with_v3_lan_connected() {
+        use crate::launch_monitor::mlm2pro::Mlm2ProView;
+        let mut test = WindowTest::new("ball-video-v3");
+        test.ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+            s.monitors.mlm2pro.fw6.show_ball_position_video = true;
+        });
+        test.ctx.update_ui(|ui| {
+            ui.mlm2pro_mut().v3_lan_connected = true;
+            ui.ball_wait = crate::launch_monitor::BallWait {
+                armed: true,
+                processing: false,
+                ball: crate::launch_monitor::BallState::Missing,
+                spot: None,
+            };
+        });
+        let titles = test.draw();
+        assert!(
+            titles
+                .iter()
+                .flatten()
+                .any(|t| t.contains("Ball Position Video")),
+            "expected BallVideo viewport to open with v3_lan_connected=true, got {titles:?}"
+        );
+        assert_eq!(
+            test.failures.get(),
+            0,
+            "unexpected window failures: {}",
+            test.failures.get()
+        );
     }
 
     /// What the tests call the main window.

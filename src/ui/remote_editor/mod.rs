@@ -1176,11 +1176,15 @@ fn handle_drags(
             continue;
         }
         let body = ui.interact(visible, id, egui::Sense::click_and_drag());
-        let corner_hit = ui.interact(corner, id.with("corner"), egui::Sense::drag());
         if body.clicked() {
             state.card = Some(action.clone());
         }
-        if corner_hit.drag_started() {
+        let corner_drag_started = corner.width() > 0.0
+            && corner.height() > 0.0
+            && ui
+                .interact(corner, id.with("corner"), egui::Sense::drag())
+                .drag_started();
+        if corner_drag_started {
             state.drag = Some(Drag::Resize {
                 action: action.clone(),
                 start: pointer,

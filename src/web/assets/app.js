@@ -1736,10 +1736,13 @@ function settingRow(field) {
         const value = input.value;
         if (value) {
           confirmWrite(field, () =>
-            action({ action: "setSetting", id: field.id, value: { text: value } }),
+            action({ action: "setSetting", id: field.id, value: { text: value } }).then(() =>
+              refreshSettingsUI(false),
+            ),
           );
+        } else {
+          refreshSettingsUI(false);
         }
-        refreshSettingsUI(false);
       });
     });
     row.appendChild(wrap);

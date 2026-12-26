@@ -414,27 +414,29 @@ impl Worker {
         };
         match device.set(key, value) {
             Ok(sent) => {
-                let restart = sent && device.restarts_stream(key);
-                self.last_set = Some(key.to_string());
-                {
-                    let mut state = lock(&self.state);
-                    state.error = None;
-                    state.changed_at = Some(Instant::now());
-                    state.saved_to_camera = false;
-                    if restart {
-                        state.restart_requests += 1;
+                if sent {
+                    let restart = device.restarts_stream(key);
+                    self.last_set = Some(key.to_string());
+                    {
+                        let mut state = lock(&self.state);
+                        state.error = None;
+                        state.changed_at = Some(Instant::now());
+                        state.saved_to_camera = false;
+                        if restart {
+                            state.restart_requests += 1;
+                        }
                     }
+                    if restart {
+                        self.in_stream.1.insert(key.to_string(), value);
+                    }
+                    let then = if restart {
+                        ", restarting the stream"
+                    } else {
+                        ""
+                    };
+                    self.log(format!("Camera controls: set {key} = {value}{then}"));
                 }
-                if restart {
-                    self.in_stream.1.insert(key.to_string(), value);
-                }
-                let then = if restart {
-                    ", restarting the stream"
-                } else {
-                    ""
-                };
-                self.log(format!("Camera controls: set {key} = {value}{then}"));
-                true
+                sent
             }
             Err(e) => {
                 self.report(Some(key), e);

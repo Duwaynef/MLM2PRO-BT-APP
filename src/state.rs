@@ -809,6 +809,10 @@ pub struct SharedContext {
     /// and the backend share one controller; `None` until something needs
     /// it (and on a computer with no injection backend).
     remote_ctrl: Arc<Mutex<Option<Arc<crate::remote::RemoteController>>>>,
+    /// Serializes the first spawn of [`Self::remote_ctrl`] so concurrent
+    /// callers do not double-spawn while keeping readers of `remote_ctrl`
+    /// unblocked during the backend probe.
+    remote_init: Arc<Mutex<()>>,
     /// The one-run web override a phone-triggered update left behind: the
     /// port and connection the page ran on, served again after the restart
     /// even when the saved setting is off. Deleted as soon as it is read.
@@ -902,6 +906,7 @@ impl SharedContext {
             putting_camera_running: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             phone_update_pending: Arc::new(AtomicBool::new(false)),
             remote_ctrl: Arc::new(Mutex::new(None)),
+            remote_init: Arc::new(Mutex::new(())),
             web_override: Arc::new(Mutex::new(None)),
             update_restart: Arc::new(Mutex::new(Some(restart))),
         };
@@ -2550,24 +2555,23 @@ impl SharedContext {
         if let Some(ready) = self.remote_ctrl.lock().expect("remote lock").clone() {
             return Some(ready);
         }
-        // The spawn can block (the portal probe takes up to 5 s): it runs
-        // outside the lock, so readers of the controller are not held up. The
-        // result is stored only if nobody else stored one meanwhile; a spare
-        // controller is dropped.
-        let spawned = spawn().ok().map(Arc::new);
-        let fresh = {
-            let mut guard = self.remote_ctrl.lock().expect("remote lock");
-            if guard.is_none() && spawned.is_some() {
-                *guard = spawned;
-                true
-            } else {
-                false
-            }
-        };
-        if fresh {
-            self.remote_sync();
+        // Serialize the first spawn so concurrent callers cannot double-spawn;
+        // sync the fresh controller before storing it so no caller observes an
+        // unsynced controller. Readers of `remote_ctrl` stay unblocked while
+        // the spawn probe runs.
+        let _init = self.remote_init.lock().expect("remote init lock");
+        if let Some(ready) = self.remote_ctrl.lock().expect("remote lock").clone() {
+            return Some(ready);
         }
-        self.remote_ctrl.lock().expect("remote lock").clone()
+        let spawned = spawn().ok().map(Arc::new);
+        if let Some(ctrl) = &spawned {
+            self.remote_sync_controller(ctrl);
+        }
+        let mut guard = self.remote_ctrl.lock().expect("remote lock");
+        if guard.is_none() && spawned.is_some() {
+            *guard = spawned;
+        }
+        guard.clone()
     }
 
     /// Keep the engine's gates current: the Remote switches and the
@@ -2577,6 +2581,10 @@ impl SharedContext {
         let Some(ctrl) = self.remote_ctrl.lock().expect("remote lock").clone() else {
             return;
         };
+        self.remote_sync_controller(&ctrl);
+    }
+
+    fn remote_sync_controller(&self, ctrl: &crate::remote::RemoteController) {
         let settings = self.get_settings();
         let remote = settings.remote.clone();
         let connection = self.read_ui(|ui| {

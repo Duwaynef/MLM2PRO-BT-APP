@@ -457,7 +457,10 @@ pub(super) fn embedded_page(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSta
                     };
                     app.monitor_panel.embedded_bring_back(&cx);
                 }
-                None => app.putting_popped_out = false,
+                None => {
+                    app.putting_popped_out = false;
+                    app.show_putting_window = false;
+                }
             }
         }
         return;
