@@ -142,6 +142,9 @@ struct XproOpts {
     /// events - while the ZMTP handshake still runs. The 2026-12-20 tester's
     /// unit did exactly this.
     silent: bool,
+    /// Answer every client ZMTP PING with a sealed PONG (the real unit's
+    /// keep-alive answer); off, the client's PINGs go unanswered.
+    answer_pings: bool,
     /// Never answer `1003 DisconnectDevice` (the unit usually does not).
     no_disconnect_answer: bool,
     /// Serve a loopback CoAP `/cert` + `/dh` mock and let the client
@@ -332,6 +335,17 @@ async fn run_xpro_device(
                     let plain = unseal_server_message(&curve_box, &body, BOX_PREFIX_MSG_CLIENT);
                     if plain.first().is_some_and(|f| f & ZMTP_FLAG_COMMAND != 0) {
                         log.lock().unwrap().heartbeats += 1;
+                        if opts.answer_pings
+                            && plain[1..]
+                                .starts_with(crate::launch_monitor::mlm::curvezmq::zmtp::PING_NAME)
+                        {
+                            nonce += 1;
+                            let pong =
+                                crate::launch_monitor::mlm::curvezmq::zmtp::command_plaintext(
+                                    &crate::launch_monitor::mlm::curvezmq::zmtp::build_pong(b""),
+                                );
+                            send_message(&mut stream, &curve_box, nonce, &pong).await;
+                        }
                     } else if !plain.is_empty() {
                         let text = String::from_utf8_lossy(&plain[1..]).to_string();
                         if !text.is_empty() && !text.starts_with('{') {
@@ -1342,6 +1356,46 @@ async fn a_unit_without_authentication_carries_on() {
     // the trace before stopping, so the check is not a race.
     wait_until_text(&h, "continuing without it", 30).await;
     h.stop().await;
+}
+
+/// The link-health accumulator over the real LAN loop: the unit answers the
+/// client's keep-alive PINGs, so the run ends with PING round trips, frames
+/// and no missed PING in the totals it leaves for the end-of-session line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lan_run_leaves_link_health_totals_with_ping_round_trips() {
+    let mut h = Harness::start(
+        "link-health",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            answer_pings: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while h.log().heartbeats < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(h.log().heartbeats >= 3, "the client keeps pinging");
+    // Let the last PONG come back before the run ends.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.stop().await;
+    let summary = h
+        .shared
+        .take_health_summary()
+        .expect("the run left its totals");
+    assert!(summary.pings >= 3, "{summary:?}");
+    assert!(summary.rtt_median_us.is_some(), "{summary:?}");
+    assert!(summary.rtt_max_us.unwrap() < 5_000_000, "{summary:?}");
+    assert!(
+        summary.missed <= 1,
+        "at most the ping cut off by the stop: {summary:?}"
+    );
+    assert!(summary.frames > 0, "{summary:?}");
+    assert!(summary.line(0, 0).starts_with("Link health summary ("));
 }
 
 /// The multi-shot freeze over the LAN: the unit confirms the arm with

@@ -35,6 +35,7 @@
 //! `:53560` seed probe works on an MLM2XPRO.
 
 use super::files;
+use super::link_health::{LinkHealth, NetCounters, UnitLink};
 use super::monitor::Shared;
 use super::protocol::{self, Command};
 use super::session::{Desired, Output, Session};
@@ -1174,7 +1175,13 @@ impl LanConnection {
         trace: &Arc<TraceLog>,
     ) -> RunEnd {
         let trace = trace.with_tag(TAG_LAN);
-        let end = self.run_inner(commands, shared, &trace).await;
+        let (label, iface) = shared.link_health_context();
+        let mut health = LinkHealth::new(label, iface, Instant::now());
+        let end = self.run_inner(commands, shared, &trace, &mut health).await;
+        if let Some(dealer) = self.dealer.as_mut() {
+            health.on_ping_samples(dealer.take_ping_samples());
+        }
+        shared.set_health_summary(health.summary(Instant::now()));
         self.end_session_step();
         end
     }
@@ -1184,6 +1191,7 @@ impl LanConnection {
         mut commands: mpsc::UnboundedReceiver<super::link::LinkCommand>,
         shared: &Arc<Shared>,
         trace: &TraceLog,
+        health: &mut LinkHealth,
     ) -> RunEnd {
         shared.lan_session_changed(&self.session, self.signed_in());
         let opened_at = Instant::now();
@@ -1198,7 +1206,8 @@ impl LanConnection {
             // any inbound frame, then fed to the session.
             while !early.is_empty() {
                 let frame = early.remove(0);
-                self.trace_inbound(&frame, trace, &mut sent_at);
+                let note = self.trace_inbound(&frame, trace, &mut sent_at);
+                note.record(health);
                 if let Flow::Stop(end) = self.feed(frame, shared, trace).await {
                     return end;
                 }
@@ -1215,9 +1224,11 @@ impl LanConnection {
             match event {
                 Event::Frames(Ok(frames)) => {
                     let recv_at = Instant::now();
+                    health.on_frames(frames.len(), recv_at);
                     for frame in frames {
                         self.recv_at = recv_at;
-                        self.trace_inbound(&frame, trace, &mut sent_at);
+                        let note = self.trace_inbound(&frame, trace, &mut sent_at);
+                        note.record(health);
                         if let Flow::Stop(end) = self.feed(frame, shared, trace).await {
                             return end;
                         }
@@ -1252,6 +1263,21 @@ impl LanConnection {
                 }
                 Event::Tick => {
                     let now = Instant::now();
+                    if let Some(dealer) = self.dealer.as_mut() {
+                        health.on_ping_samples(dealer.take_ping_samples());
+                    }
+                    if health.window_due(now) {
+                        // Strings and sysfs reads only when Debug is on.
+                        let debug = shared.ctx.logger.is_enabled(LogLevel::Debug);
+                        let net = if debug {
+                            health.iface().and_then(NetCounters::read)
+                        } else {
+                            None
+                        };
+                        if let Some(line) = health.close_window(now, net, debug) {
+                            trace.log(LogLevel::Debug, &line);
+                        }
+                    }
                     if now.duration_since(last_ping) >= PING_INTERVAL {
                         last_ping = now;
                         if let Some(dealer) = self.dealer.as_mut() {
@@ -1412,8 +1438,8 @@ impl LanConnection {
         frame: &[u8],
         trace: &TraceLog,
         sent_at: &mut std::collections::HashMap<u32, Instant>,
-    ) {
-        trace_inbound_frame(frame, trace, sent_at);
+    ) -> InboundNote {
+        trace_inbound_frame(frame, trace, sent_at)
     }
 
     /// One session output: the auth retry and the provisioning replay live
@@ -2080,13 +2106,34 @@ fn trace_outbound(message: &[u8], trace: &TraceLog) -> u32 {
     seq
 }
 
+/// What the trace already decoded of an inbound frame, for the link-health
+/// log (nothing is parsed twice).
+#[derive(Debug, Default)]
+struct InboundNote {
+    /// How long the command this frame answers waited for it.
+    reply_ms: Option<u128>,
+    /// The unit's own link block, from a `2006` event.
+    unit_link: Option<UnitLink>,
+}
+
+impl InboundNote {
+    fn record(self, health: &mut LinkHealth) {
+        if let Some(ms) = self.reply_ms {
+            health.on_command_reply(ms);
+        }
+        if let Some(link) = self.unit_link {
+            health.on_unit_link(link);
+        }
+    }
+}
+
 /// Trace one inbound frame in the normal RX format, attaching `reply_ms` when
 /// it answers a command tracked in `sent_at`.
 fn trace_inbound_frame(
     frame: &[u8],
     trace: &TraceLog,
     sent_at: &mut std::collections::HashMap<u32, Instant>,
-) {
+) -> InboundNote {
     let decoded = serde_json::from_slice::<Value>(frame).ok();
     let id = decoded
         .as_ref()
@@ -2096,11 +2143,14 @@ fn trace_inbound_frame(
     match id {
         protocol::event::HEARTBEAT_SIGNAL => {
             trace.repeat("heartbeat", "");
-            return;
+            return InboundNote::default();
         }
         protocol::event::DEVICE_PARAMS => {
             trace.repeat("device params", "");
-            return;
+            return InboundNote {
+                reply_ms: None,
+                unit_link: decoded.as_ref().and_then(UnitLink::from_event),
+            };
         }
         _ => {}
     }
@@ -2133,6 +2183,10 @@ fn trace_inbound_frame(
         decoded: decoded.as_ref(),
         reply_ms,
     });
+    InboundNote {
+        reply_ms,
+        unit_link: None,
+    }
 }
 
 /// The command of an outbound message, for the trace.

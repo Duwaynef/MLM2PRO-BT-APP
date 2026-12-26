@@ -25,6 +25,55 @@ pub(super) const MAX_MULTIPART_FRAMES: usize = 64;
 /// Maximum aggregate payload bytes across all frames of one multipart message.
 pub(super) const MAX_MULTIPART_BYTES: usize = 4 * ZMTP_MAX_FRAME;
 
+/// Most PING round trips kept between two [`CurveDealer::take_ping_samples`]
+/// calls; older ones are dropped, never the newest.
+const MAX_PING_SAMPLES: usize = 64;
+
+/// What the keep-alive saw since the last [`CurveDealer::take_ping_samples`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PingSamples {
+    /// PINGs sent.
+    pub sent: u32,
+    /// PINGs that were still unanswered when the next one went out.
+    pub missed: u32,
+    /// Round trip of every PING whose PONG was matched.
+    pub rtts: Vec<Duration>,
+}
+
+/// Matches each PONG to the PING in flight. The PING carries no context, so
+/// a PONG can only be paired with the one outstanding PING; when a new PING
+/// replaces an unanswered one the older is counted as missed and a late PONG
+/// then pairs with the newer PING (a too-short sample, never a wrong long
+/// one). A PONG with no PING outstanding is dropped.
+#[derive(Debug, Default)]
+struct PingTracker {
+    pending: Option<tokio::time::Instant>,
+    samples: PingSamples,
+}
+
+impl PingTracker {
+    fn on_ping_sent(&mut self, now: tokio::time::Instant) {
+        self.samples.sent = self.samples.sent.saturating_add(1);
+        if self.pending.replace(now).is_some() {
+            self.samples.missed = self.samples.missed.saturating_add(1);
+        }
+    }
+
+    fn on_pong(&mut self, now: tokio::time::Instant) {
+        let Some(sent) = self.pending.take() else {
+            return;
+        };
+        if self.samples.rtts.len() >= MAX_PING_SAMPLES {
+            self.samples.rtts.remove(0);
+        }
+        self.samples.rtts.push(now.saturating_duration_since(sent));
+    }
+
+    fn take(&mut self) -> PingSamples {
+        std::mem::take(&mut self.samples)
+    }
+}
+
 /// A CURVE authenticated ZMTP DEALER peer speaking to a ROUTER.
 pub struct CurveDealer {
     pub(super) zmtp: ZmtpStream,
@@ -49,6 +98,8 @@ pub struct CurveDealer {
     pong_write_pos: usize,
     /// When the last frame of any kind arrived, heartbeats included.
     last_rx: tokio::time::Instant,
+    /// PING to PONG timing for the link-health log.
+    pings: PingTracker,
 }
 
 impl fmt::Debug for CurveDealer {
@@ -98,7 +149,13 @@ impl CurveDealer {
             pong_write_buf: Vec::new(),
             pong_write_pos: 0,
             last_rx: tokio::time::Instant::now(),
+            pings: PingTracker::default(),
         }
+    }
+
+    /// The PING round trips seen since the last call (and clears them).
+    pub fn take_ping_samples(&mut self) -> PingSamples {
+        self.pings.take()
     }
 
     /// How long nothing has arrived from the peer, not even a heartbeat.
@@ -156,6 +213,10 @@ impl CurveDealer {
                 let pong = encode_frame(ZMTP_FLAG_COMMAND, &build_pong(context));
                 self.pong_write_buf.extend_from_slice(&pong);
                 with_timeout(DEFAULT_WRITE_TIMEOUT, self.flush_pong_buf()).await??;
+                continue;
+            }
+            if frame.flags & ZMTP_FLAG_COMMAND != 0 && frame.body.starts_with(PONG_NAME) {
+                self.pings.on_pong(self.last_rx);
                 continue;
             }
             if !frame.body.starts_with(MESSAGE_NAME) {
@@ -217,6 +278,7 @@ impl CurveDealer {
         with_deadline(deadline, self.flush_pong_buf()).await??;
         let plain = command_plaintext(&build_ping(PING_TTL_DECISEC, &[]));
         with_deadline(deadline, self.write_message(&plain)).await??;
+        self.pings.on_ping_sent(tokio::time::Instant::now());
         Ok(())
     }
 
@@ -240,13 +302,15 @@ impl CurveDealer {
     }
 
     /// Answer an scrambled `PING` with a `PONG` queued through the cancel-safe
-    /// write buffer; `PONG` (and any other command) is ignored.
+    /// write buffer; a `PONG` only closes the PING round-trip sample.
     async fn handle_heartbeat(&mut self, payload: &[u8]) -> Result<(), CurveError> {
         if payload.starts_with(PING_NAME) && payload.len() >= PING_NAME.len() + 2 {
             let context = &payload[PING_NAME.len() + 2..];
             let frame = self.seal_message_frame(&command_plaintext(&build_pong(context)))?;
             self.pong_write_buf.extend_from_slice(&frame);
             with_timeout(DEFAULT_WRITE_TIMEOUT, self.flush_pong_buf()).await??;
+        } else if payload.starts_with(PONG_NAME) {
+            self.pings.on_pong(self.last_rx);
         }
         Ok(())
     }
@@ -300,5 +364,65 @@ impl CurveDealer {
             .map_err(curve_error)?;
         self.last_server_nonce = nonce;
         Ok(plain)
+    }
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    fn at(base: tokio::time::Instant, ms: u64) -> tokio::time::Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_pong_closes_the_ping_in_flight() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = PingTracker::default();
+        t.on_ping_sent(t0);
+        t.on_pong(at(t0, 4));
+        let s = t.take();
+        assert_eq!((s.sent, s.missed), (1, 0));
+        assert_eq!(s.rtts, vec![Duration::from_millis(4)]);
+        assert_eq!(t.take(), PingSamples::default(), "take clears");
+    }
+
+    #[test]
+    fn a_pong_without_a_ping_is_dropped() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = PingTracker::default();
+        t.on_pong(t0);
+        t.on_ping_sent(t0);
+        t.on_pong(at(t0, 2));
+        t.on_pong(at(t0, 3)); // a second PONG for one PING
+        assert_eq!(t.take().rtts, vec![Duration::from_millis(2)]);
+    }
+
+    #[test]
+    fn an_unanswered_ping_counts_as_missed_when_the_next_goes_out() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = PingTracker::default();
+        t.on_ping_sent(t0);
+        t.on_ping_sent(at(t0, 1000));
+        t.on_pong(at(t0, 1005));
+        let s = t.take();
+        assert_eq!((s.sent, s.missed), (2, 1));
+        assert_eq!(s.rtts, vec![Duration::from_millis(5)]);
+    }
+
+    #[test]
+    fn the_sample_list_is_bounded_and_keeps_the_newest() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = PingTracker::default();
+        for i in 0..(MAX_PING_SAMPLES as u64 + 5) {
+            t.on_ping_sent(at(t0, i * 10));
+            t.on_pong(at(t0, i * 10 + i));
+        }
+        let s = t.take();
+        assert_eq!(s.rtts.len(), MAX_PING_SAMPLES);
+        assert_eq!(
+            *s.rtts.last().unwrap(),
+            Duration::from_millis(MAX_PING_SAMPLES as u64 + 4)
+        );
     }
 }
