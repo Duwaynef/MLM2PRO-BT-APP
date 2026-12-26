@@ -160,6 +160,12 @@ pub struct ThemeDto {
     pub danger: String,
     /// The idle grey of a status bar, the desktop's `theme::idle`.
     pub idle: String,
+    /// Text on the idle grey and on the danger fill (black or white).
+    pub on_idle: String,
+    pub on_danger: String,
+    /// Category square fills `cat_<name>` and glyph inks `cat_<name>_ink`.
+    #[serde(flatten)]
+    pub tiles: std::collections::BTreeMap<String, String>,
 }
 
 /// One palette as the page paints it: every colour of the desktop's
@@ -206,6 +212,14 @@ pub struct PaletteDto {
     /// The idle grey of a status bar, the desktop's `theme::idle`.
     #[serde(rename = "idl")]
     pub idle: String,
+    /// The ten category-square fills as concatenated `rrggbb`, in
+    /// `theme::CATEGORY_TILES` order (kept compact: 126 palettes ship).
+    #[serde(rename = "tl")]
+    pub tile_fills: String,
+    /// Inks as one letter each, `w` white or `b` black: the ten category
+    /// glyphs, then the text on idle (`on_idle`), then on danger.
+    #[serde(rename = "ik")]
+    pub inks: String,
     #[serde(rename = "okt")]
     pub good_text: String,
     #[serde(rename = "wnt")]
@@ -1127,6 +1141,16 @@ pub(crate) fn palette_dto(p: &crate::ui::theme::Palette) -> PaletteDto {
         warning: hex(p.warning),
         error: hex(p.error),
         idle: hex(crate::ui::theme::idle(p)),
+        tile_fills: crate::ui::theme::category_tiles(p)
+            .iter()
+            .map(|(fill, _)| hex(*fill)[1..].to_string())
+            .collect(),
+        inks: crate::ui::theme::category_tiles(p)
+            .iter()
+            .map(|(_, ink)| *ink)
+            .chain([crate::ui::theme::on_idle(p), crate::ui::theme::on_danger(p)])
+            .map(|ink| if ink == egui::Color32::WHITE { 'w' } else { 'b' })
+            .collect(),
         good_text: hex(lift(p.good)),
         warning_text: hex(lift(p.warning)),
         error_text: hex(lift(p.error)),
@@ -1159,6 +1183,15 @@ fn theme_dto(settings: &AppSettings) -> ThemeDto {
         warn: hex(palette.warning),
         danger: hex(palette.error),
         idle: hex(crate::ui::theme::idle(&palette)),
+        on_idle: hex(crate::ui::theme::on_idle(&palette)),
+        on_danger: hex(crate::ui::theme::on_danger(&palette)),
+        tiles: crate::ui::theme::CATEGORY_TILES
+            .iter()
+            .zip(crate::ui::theme::category_tiles(&palette))
+            .flat_map(|(name, (fill, ink))| {
+                [(format!("cat_{name}"), hex(fill)), (format!("cat_{name}_ink"), hex(ink))]
+            })
+            .collect(),
     }
 }
 

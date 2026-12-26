@@ -358,7 +358,7 @@ impl Mlm2ProPanel {
                     if device.camera_link_connected() {
                         theme::pill(ui, "Wi-Fi Connected", theme::good(ui.ctx()));
                     } else {
-                        theme::pill(ui, "Wi-Fi Disconnected", theme::Palette::of(ui.ctx()).muted);
+                        theme::pill(ui, "Wi-Fi Disconnected", theme::idle(&theme::Palette::of(ui.ctx())));
                     }
                 });
             },
@@ -397,7 +397,7 @@ impl Mlm2ProPanel {
             if device.camera_link_connected() {
                 theme::pill(ui, "USB Connected", theme::good(ui.ctx()));
             } else {
-                theme::pill(ui, "USB Disconnected", theme::Palette::of(ui.ctx()).muted);
+                theme::pill(ui, "USB Disconnected", theme::idle(&theme::Palette::of(ui.ctx())));
             }
         });
         // macOS has no RNDIS driver: the link needs a bridge program, and the

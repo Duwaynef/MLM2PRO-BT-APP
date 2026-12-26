@@ -30,6 +30,21 @@
   --cat-storage: color-mix(in srgb, var(--accent) 65%, var(--muted));
   --cat-app: var(--muted);
   --cat-adv: color-mix(in srgb, var(--muted) 70%, var(--panel));
+  /* Glyph inks of the squares (pre-JS fallback; app.js overwrites every
+     --cat-* fill and ink with the contrast-floored values from theme.rs). */
+  --cat-device-ink: var(--on-accent);
+  --cat-monitor-ink: var(--on-accent);
+  --cat-sim-ink: var(--on-accent);
+  --cat-putt-ink: var(--on-accent);
+  --cat-replay-ink: var(--on-accent);
+  --cat-lastshot-ink: var(--on-accent);
+  --cat-home-ink: var(--on-accent);
+  --cat-storage-ink: var(--on-accent);
+  --cat-app-ink: var(--on-accent);
+  --cat-adv-ink: var(--on-accent);
+  /* Ink on the idle grey and on the danger fill (theme.rs on_idle/on_danger). */
+  --on-idle: var(--video-ink);
+  --on-danger: var(--video-ink);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -248,7 +263,7 @@ h2 { color: var(--strong); font-size: calc(18px * var(--font-scale)); line-heigh
   border-radius: 8px;
   padding: 8px 12px;
   margin-bottom: 8px;
-  color: var(--video-ink);
+  color: var(--on-idle);
   font-size: calc(17px * var(--font-scale));
   font-weight: 750;
   letter-spacing: 0.02em;
@@ -262,10 +277,10 @@ h2 { color: var(--strong); font-size: calc(18px * var(--font-scale)); line-heigh
 .status-banner.ok { background: var(--ok); color: var(--state-ink); }
 .status-banner.warn { background: var(--warn); color: var(--state-ink); }
 .status-banner.off { background: var(--warn); color: var(--state-ink); }
-.status-banner.danger { background: var(--danger); color: var(--on-accent); }
+.status-banner.danger { background: var(--danger); color: var(--on-danger); }
 /* Connecting keeps the desktop's own blue-grey, not the idle grey. */
-.status-banner.connecting { background: var(--idle); color: var(--video-ink); }
-.status-banner.idle { background: var(--idle); color: var(--video-ink); }
+.status-banner.connecting { background: var(--idle); color: var(--on-idle); }
+.status-banner.idle { background: var(--idle); color: var(--on-idle); }
 
 /* The static boot line and the lost banner: full-width rows at the top of
    the page. The boot line is visible without any JavaScript until the
@@ -578,7 +593,7 @@ input[type="checkbox"]:checked::after {
   z-index: 80;
   max-width: min(92vw, 560px);
   background: var(--danger);
-  color: var(--video-ink);
+  color: var(--on-danger);
   border-radius: 10px;
   padding: 10px 14px;
   font-size: calc(15px * var(--font-scale));
@@ -1528,17 +1543,17 @@ html[data-cards="dots"] .card-dots {
 }
 /* The category squares: coloured rounded tiles with the glyph in the
    theme's on-accent colour, as the mockup. */
-.set-icon svg { stroke: var(--on-accent); }
-.cat-phone { background: var(--cat-device); }
-.cat-radar { background: var(--cat-monitor); }
-.cat-sim { background: var(--cat-sim); }
-.cat-putt { background: var(--cat-putt); }
-.cat-play { background: var(--cat-replay); }
-.cat-chart { background: var(--cat-lastshot); }
-.cat-home { background: var(--cat-home); }
-.cat-folder { background: var(--cat-storage); }
-.cat-gear { background: var(--cat-app); }
-.cat-tool { background: var(--cat-adv); }
+.set-icon svg { stroke: var(--cat-ink, var(--on-accent)); }
+.cat-phone { background: var(--cat-device); --cat-ink: var(--cat-device-ink); }
+.cat-radar { background: var(--cat-monitor); --cat-ink: var(--cat-monitor-ink); }
+.cat-sim { background: var(--cat-sim); --cat-ink: var(--cat-sim-ink); }
+.cat-putt { background: var(--cat-putt); --cat-ink: var(--cat-putt-ink); }
+.cat-play { background: var(--cat-replay); --cat-ink: var(--cat-replay-ink); }
+.cat-chart { background: var(--cat-lastshot); --cat-ink: var(--cat-lastshot-ink); }
+.cat-home { background: var(--cat-home); --cat-ink: var(--cat-home-ink); }
+.cat-folder { background: var(--cat-storage); --cat-ink: var(--cat-storage-ink); }
+.cat-gear { background: var(--cat-app); --cat-ink: var(--cat-app-ink); }
+.cat-tool { background: var(--cat-adv); --cat-ink: var(--cat-adv-ink); }
 /* The high contrast level letterboxes in pure black, like the desktop. */
 html[data-level="high"] { --video-bg: black; }
 html[data-dark="0"] {

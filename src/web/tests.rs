@@ -1148,7 +1148,7 @@ async fn the_appearance_table_never_rides_a_shot_patch() {
         serde_json::to_string(&base).unwrap().len()
     );
     assert!(
-        table.len() < 48 * 1024,
+        table.len() < 56 * 1024,
         "the appearance table grew to {} bytes",
         table.len()
     );
@@ -6770,4 +6770,27 @@ fn web_idle_color_is_the_desktop_idle() {
     assert!(seen.len() > 1, "idle follows the theme");
     let js = include_str!("assets/app.js");
     assert!(js.contains("idle: \"--idle\"") && js.contains("idl: \"--idle\""));
+}
+
+/// The page's ink tokens (`oidl`/`on_idle`, `odg`/`on_danger`, category
+/// tiles) come from `theme.rs` in both palette shapes and app.js maps them.
+#[test]
+fn web_ink_and_tile_tokens_come_from_the_desktop_theme() {
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{self, ContrastLevel, Palette};
+    let hex = |c: eframe::egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let p = Palette::new(AppTheme::Default, true, ContrastLevel::High);
+    let dto = super::dto::palette_dto(&p);
+    let json = serde_json::to_value(&dto).unwrap();
+    let tiles = theme::category_tiles(&p);
+    let letter = |c: eframe::egui::Color32| if c == eframe::egui::Color32::WHITE { 'w' } else { 'b' };
+    assert_eq!(&json["tl"].as_str().unwrap()[18..24], &hex(tiles[3].0)[1..]);
+    let ik: Vec<char> = json["ik"].as_str().unwrap().chars().collect();
+    assert_eq!(ik[3], letter(tiles[3].1));
+    assert_eq!(ik[10], letter(theme::on_idle(&p)));
+    assert_eq!(ik[11], letter(theme::on_danger(&p)));
+    let js = include_str!("assets/app.js");
+    assert!(js.contains("on_idle: \"--on-idle\"") && js.contains("palette.ik") && js.contains("palette.tl"));
+    let css = include_str!("assets/app.css");
+    assert!(css.contains("color: var(--on-idle)") && css.contains("color: var(--on-danger)"));
 }

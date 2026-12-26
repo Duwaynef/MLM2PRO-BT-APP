@@ -524,7 +524,7 @@ pub fn monitor_card(
                         format!("Signal {} dBm", state.lm_rssi)
                     };
                     let rssi_bg = if state.lm_rssi.is_empty() {
-                        theme::Palette::of(ui.ctx()).muted
+                        theme::idle(&theme::Palette::of(ui.ctx()))
                     } else {
                         theme::rssi_color(ui.ctx(), &state.lm_rssi)
                     };
@@ -536,7 +536,7 @@ pub fn monitor_card(
                         format!("Batt {}", state.lm_battery)
                     };
                     let batt_bg = if state.lm_battery.is_empty() {
-                        theme::Palette::of(ui.ctx()).muted
+                        theme::idle(&theme::Palette::of(ui.ctx()))
                     } else {
                         theme::battery_color(ui.ctx(), &state.lm_battery)
                     };
@@ -645,11 +645,11 @@ pub fn putting_card(
                 // Enable Webcam Putting (the master switch) off: "Off", nothing
                 // else; with it on the pill shows whether putting is running.
                 let (label, color) = if !state.settings.putting.putting_enabled {
-                    ("Off", theme::Palette::of(ui.ctx()).muted)
+                    ("Off", theme::idle(&theme::Palette::of(ui.ctx())))
                 } else if state.putting_enabled {
                     ("Enabled", theme::good(ui.ctx()))
                 } else {
-                    ("Disabled", theme::Palette::of(ui.ctx()).muted)
+                    ("Disabled", theme::idle(&theme::Palette::of(ui.ctx())))
                 };
                 theme::pill(ui, label, color);
             });

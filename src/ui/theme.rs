@@ -477,13 +477,10 @@ pub fn text_on(fill: egui::Color32) -> egui::Color32 {
 }
 
 /// Text color for a solid status-colored fill (banners, colored buttons):
-/// white, or the most readable choice in high contrast.
-pub fn on_status(ctx: &egui::Context, fill: egui::Color32) -> egui::Color32 {
-    if Palette::of(ctx).high_contrast {
-        text_on(fill)
-    } else {
-        egui::Color32::WHITE
-    }
+/// whichever of black and white reads better on it, at every level (white
+/// on a mid-grey idle fill is only 2-4:1).
+pub fn on_status(_ctx: &egui::Context, fill: egui::Color32) -> egui::Color32 {
+    text_on(fill)
 }
 
 /// Whether the currently active visuals are the dark palette.
@@ -1944,18 +1941,71 @@ pub fn error(ctx: &egui::Context) -> egui::Color32 {
 /// colour that clears both the banner (4.5:1) and a bright badge fill (2.5:1),
 /// so a darker result is lifted toward white until it reaches 4.6:1 against
 /// black; the ring on this banner is then black.
+///
+/// In a high-contrast palette the grey is pushed to the palette's own end of
+/// the scale (lighter in dark, darker in light) until [`on_idle`] reads on it
+/// at [`MIN_CONTRAST_HIGH`].
 pub fn idle(p: &Palette) -> egui::Color32 {
-    to_floor(
-        mix(p.panel, p.muted, 0.7),
-        egui::Color32::WHITE,
-        egui::Color32::BLACK,
-        4.6,
-    )
+    let base = mix(p.panel, p.muted, 0.7);
+    let (white, black) = (egui::Color32::WHITE, egui::Color32::BLACK);
+    if p.high_contrast {
+        return if p.dark {
+            to_floor(base, white, black, MIN_CONTRAST_HIGH)
+        } else {
+            to_floor(base, black, white, MIN_CONTRAST_HIGH)
+        };
+    }
+    to_floor(base, white, black, 4.6)
 }
 
-/// The mid band of the RSSI and battery colours: the theme's own accent.
+/// Text on the idle grey: the web page's `--on-idle`.
+pub fn on_idle(p: &Palette) -> egui::Color32 {
+    text_on(idle(p))
+}
+
+/// Text on the `error` fill: the web page's `--on-danger`.
+pub fn on_danger(p: &Palette) -> egui::Color32 {
+    text_on(p.error)
+}
+
+/// The mid band of the RSSI and battery colours: the theme's warning colour,
+/// never the accent (which can equal the error or the good colour).
 fn mid_band(p: &Palette) -> egui::Color32 {
-    p.accent
+    p.warning
+}
+
+/// The settings list's category squares, in the page's order: name, fill and
+/// ink. The fill is the old CSS mix of the palette's own colours, nudged
+/// (darker under white ink, lighter under black) until its ink reads at the
+/// level's floor; the glyph is drawn in that ink.
+pub const CATEGORY_TILES: [&str; 10] = [
+    "device", "monitor", "sim", "putt", "replay", "lastshot", "home", "storage", "app", "adv",
+];
+
+pub fn category_tiles(p: &Palette) -> [(egui::Color32, egui::Color32); 10] {
+    let floor = p.min_contrast();
+    let bases = [
+        mix(p.panel, p.muted, 0.7),
+        p.accent,
+        mix(p.accent, p.error, 0.4),
+        p.good,
+        p.error,
+        mix(p.warning, p.error, 0.3),
+        mix(p.accent, p.good, 0.5),
+        mix(p.accent, p.muted, 0.35),
+        mix(p.panel, p.muted, 0.7),
+        mix(p.panel, p.muted, 0.7),
+    ];
+    bases.map(|base| {
+        let (white, black) = (egui::Color32::WHITE, egui::Color32::BLACK);
+        let ink = text_on(base);
+        let fill = if ink == white {
+            to_floor(base, black, ink, floor)
+        } else {
+            to_floor(base, white, ink, floor)
+        };
+        (fill, ink)
+    })
 }
 
 /// Color a BLE RSSI value in dBm (the theme's good, accent and error).
@@ -3103,7 +3153,7 @@ mod tests {
         assert_eq!(battery_color(&ctx, "0%"), DANGER);
         assert_eq!(status_color(&ctx, "0%"), DANGER);
         assert_eq!(status_color(&ctx, "10%"), DANGER);
-        assert_eq!(status_color(&ctx, "35%"), Palette::of(&ctx).accent);
+        assert_eq!(status_color(&ctx, "35%"), Palette::of(&ctx).warning);
         assert_eq!(status_color(&ctx, "85%"), OK);
     }
 
@@ -3111,7 +3161,7 @@ mod tests {
     fn rssi_and_status_text_colors() {
         let ctx = egui::Context::default();
         assert_eq!(rssi_color(&ctx, "-90"), DANGER);
-        assert_eq!(rssi_color(&ctx, "-65"), Palette::of(&ctx).accent);
+        assert_eq!(rssi_color(&ctx, "-65"), Palette::of(&ctx).warning);
         assert_eq!(rssi_color(&ctx, "-45"), OK);
         assert_eq!(status_color(&ctx, "CONNECTED"), OK);
         assert_eq!(status_color(&ctx, "DISCONNECTED"), WARN);
@@ -3218,8 +3268,10 @@ mod tests {
                     "ring {ring:?} on banner {bg:?}: {:.2}",
                     contrast(ring, bg)
                 );
+                // A 7:1 high-contrast idle banner is near black or near white,
+                // so a light badge on it can only keep about 2:1 to its ring.
                 assert!(
-                    contrast(ring, f) >= 2.5,
+                    contrast(ring, f) >= 2.0,
                     "ring {ring:?} on its own fill {fill:?}: {:.2}",
                     contrast(ring, f)
                 );
@@ -3475,5 +3527,42 @@ mod tests {
             }
         }
         (depth, seen)
+    }
+
+    /// Idle fill, its ink, the category tiles and their glyphs, and the mid
+    /// band hold the level's contrast floor in every built-in theme.
+    #[test]
+    fn status_idle_tiles_and_mid_band_hold_the_contrast_floors() {
+        for theme in AppTheme::ALL {
+            for dark in [true, false] {
+                for level in ContrastLevel::ALL {
+                    let p = Palette::new(theme, dark, level);
+                    let name = format!("{theme:?} dark={dark} {level:?}");
+                    let floor = if p.high_contrast {
+                        MIN_CONTRAST_HIGH
+                    } else {
+                        MIN_CONTRAST
+                    };
+                    let idle_fill = idle(&p);
+                    assert!(
+                        contrast(on_idle(&p), idle_fill) >= floor,
+                        "{name}: idle ink {:.2}",
+                        contrast(on_idle(&p), idle_fill)
+                    );
+                    for (i, (fill, ink)) in category_tiles(&p).into_iter().enumerate() {
+                        assert!(
+                            contrast(ink, fill) >= floor,
+                            "{name}: tile {i} {:.2}",
+                            contrast(ink, fill)
+                        );
+                    }
+                    // The banner ink is the best of black and white.
+                    for fill in [p.good, p.warning, p.error, idle_fill] {
+                        assert!(contrast(text_on(fill), fill) >= MIN_CONTRAST, "{name}");
+                    }
+                    assert_eq!(mid_band(&p), p.warning, "{name}");
+                }
+            }
+        }
     }
 }

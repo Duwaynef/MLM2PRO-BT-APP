@@ -56,7 +56,14 @@ const LONG_PALETTE_KEYS = {
   card: "--card", stripe: "--stripe", button: "--button", hover: "--hover",
   border: "--border", text: "--text", strong: "--strong", muted: "--muted",
   ok: "--ok", warn: "--warn", danger: "--danger", idle: "--idle",
+  on_idle: "--on-idle", on_danger: "--on-danger",
 };
+// Category squares: fill and glyph ink, computed in Rust (theme.rs).
+const CATEGORY_NAMES = ["device", "monitor", "sim", "putt", "replay", "lastshot", "home", "storage", "app", "adv"];
+CATEGORY_NAMES.forEach((name) => {
+  LONG_PALETTE_KEYS["cat_" + name] = "--cat-" + name;
+  LONG_PALETTE_KEYS["cat_" + name + "_ink"] = "--cat-" + name + "-ink";
+});
 const SHORT_PALETTE_KEYS = {
   ac: "--accent", oa: "--on-accent", su: "--surface", pa: "--panel",
   ca: "--card", st: "--stripe", bu: "--button", ho: "--hover",
@@ -69,6 +76,18 @@ function applyPalette(palette, short, dark) {
   const keys = short ? SHORT_PALETTE_KEYS : LONG_PALETTE_KEYS;
   for (const [key, cssName] of Object.entries(keys)) {
     if (palette[key]) document.documentElement.style.setProperty(cssName, palette[key]);
+  }
+  if (short && palette.tl && palette.ik) {
+    // Compact table form: `tl` = ten rrggbb fills, `ik` = a w/b ink letter
+    // for each of ten squares, then on-idle and on-danger.
+    const root = document.documentElement.style;
+    const ink = (i) => (palette.ik[i] === "w" ? "#ffffff" : "#000000");
+    CATEGORY_NAMES.forEach((name, i) => {
+      root.setProperty("--cat-" + name, "#" + palette.tl.slice(i * 6, i * 6 + 6));
+      root.setProperty("--cat-" + name + "-ink", ink(i));
+    });
+    root.setProperty("--on-idle", ink(10));
+    root.setProperty("--on-danger", ink(11));
   }
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
   applyGlassTokens(palette, short);
