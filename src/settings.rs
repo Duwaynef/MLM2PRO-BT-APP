@@ -4488,12 +4488,13 @@ mod tests {
         assert_eq!(parsed.open_connect.simulator, Simulator::Auto);
     }
 
-    /// The update channel: unset stays out of the file (a fresh file never
-    /// carries it), a pick round-trips as its name and overrides the build's
-    /// own channel, and a damaged value falls back to unset.
     #[test]
     fn auto_check_updates_is_on_by_default_and_round_trips() {
-        assert!(AppSettings::default().application_settings.auto_check_updates);
+        assert!(
+            AppSettings::default()
+                .application_settings
+                .auto_check_updates
+        );
         // An existing file without the key keeps the check on.
         let old = read(r#"{"ApplicationSettings": {"UiScalePercent": 120}}"#);
         assert!(old.application_settings.auto_check_updates);
@@ -4514,6 +4515,9 @@ mod tests {
         );
     }
 
+    /// The update channel: unset stays out of the file (a fresh file never
+    /// carries it), a pick round-trips as its name and overrides the build's
+    /// own channel, and a damaged value falls back to unset.
     #[test]
     fn update_channel_roundtrips_and_stays_out_of_the_file_unless_picked() {
         // Unset: no key in the document at all, and the channel in force is

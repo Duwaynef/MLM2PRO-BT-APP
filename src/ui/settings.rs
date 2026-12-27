@@ -1309,7 +1309,9 @@ fn render_updates_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             );
     });
     if auto_now != auto {
-        change_with_undo(app, |s| s.application_settings.auto_check_updates = auto_now);
+        change_with_undo(app, |s| {
+            s.application_settings.auto_check_updates = auto_now
+        });
     }
     restore_in(
         ui,

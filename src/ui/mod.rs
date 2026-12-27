@@ -11153,7 +11153,12 @@ mod tests {
         store_shots_with_carry(&mut test);
         test.ctx
             .update_settings(|s| s.application_settings.ui_layout = UiLayout::RangeHud);
-        for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1600.0, 900.0), (1880.0, 1000.0)] {
+        for (w, h) in [
+            (960.0, 560.0),
+            (1280.0, 720.0),
+            (1600.0, 900.0),
+            (1880.0, 1000.0),
+        ] {
             test.resize(w, h);
             test.frame(Vec::new());
             test.frame(Vec::new());

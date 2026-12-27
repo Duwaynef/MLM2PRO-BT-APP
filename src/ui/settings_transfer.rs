@@ -186,11 +186,18 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let some = |p: &std::path::Path| Some(p.to_path_buf());
-        assert_eq!(start_dir(some(&last), some(&docs), some(&home)), some(&last));
+        assert_eq!(
+            start_dir(some(&last), some(&docs), some(&home)),
+            some(&last)
+        );
         assert_eq!(start_dir(None, some(&docs), some(&home)), some(&docs));
         // A missing folder is skipped.
         assert_eq!(
-            start_dir(some(&base.join("gone")), some(&base.join("none")), some(&home)),
+            start_dir(
+                some(&base.join("gone")),
+                some(&base.join("none")),
+                some(&home)
+            ),
             some(&home)
         );
         assert_eq!(start_dir(None, None, None), None);
