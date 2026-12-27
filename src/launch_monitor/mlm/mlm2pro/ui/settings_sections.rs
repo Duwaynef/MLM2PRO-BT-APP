@@ -1,0 +1,537 @@
+//! The MLM2PRO's part of the Settings page. Functions that edit the draft
+//! return whether they changed it.
+
+use super::Mlm2ProPanel;
+use crate::launch_monitor::mlm::fw6;
+use crate::launch_monitor::mlm::v3::V3Identity;
+use crate::launch_monitor::mlm::wifi_fields::{WifiFieldsSpec, PHRASE_FIELD, SSID_FIELD};
+use crate::launch_monitor::mlm2pro::settings::{BallType, Mlm2ProSettings};
+use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView, WifiMode};
+use crate::launch_monitor::{
+    unit_is_up, ConnectionSlot, MonitorCommand, MonitorUiContext, SectionState, SwitchPick,
+    WifiJoinInput,
+};
+use crate::settings::{write_path, AppSettings};
+use crate::ui::form::{
+    self, check_row, combo, note, read_only_field, record_undo, restore_in, setting_row,
+    two_columns,
+};
+use crate::ui::theme;
+use chrono::{DateTime, Local};
+use eframe::egui;
+use serde_json::json;
+
+pub(super) fn connection_mode(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    draft: &mut Mlm2ProSettings,
+    edit: &mut SectionState<'_>,
+) -> bool {
+    // The Pro's own mode list (it offers Native Wi-Fi and USB with 3rd-party BLE).
+    let dirty = fw6::settings_ui::connection_mode_picker(
+        ui,
+        cx,
+        edit,
+        &fw6::settings_ui::ModeMenu {
+            id_salt: "lm_connection_mode",
+            switch_path: "/Monitors/Mlm2Pro/ConnectionMode",
+            all: &ConnectionMode::ALL,
+            label: ConnectionMode::label,
+        },
+        &mut draft.connection_mode,
+    );
+    if let Some(text) = crate::launch_monitor::mlm2pro::mode::fw6_ble_recommendation(
+        draft.connection_mode,
+        cx.state.mlm2pro().ble_fw6_identity,
+    ) {
+        note(ui, text);
+    }
+    dirty
+}
+
+pub(super) fn connection_options(
+    slot: ConnectionSlot,
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    draft: &mut AppSettings,
+    edit: &mut SectionState<'_>,
+) -> bool {
+    let mut dirty = false;
+    match slot {
+        ConnectionSlot::AfterAutoConnect => {
+            dirty |= fw6::settings_ui::send_club_row(ui, cx, V3Identity::Mlm2Pro, draft, edit);
+            dirty
+        }
+        ConnectionSlot::BeforeReconnectWait => {
+            // The ball menu on the right, above the device name.
+            dirty |= ball_selector(ui, cx, draft, edit);
+            ui.label("Device Name:");
+            let name = &mut draft.monitors.mlm2pro.bluetooth_device_name;
+            ui.add_enabled(false, theme::text_input(name).desired_width(f32::INFINITY));
+            dirty
+        }
+    }
+}
+
+/// The ball in play. Over Bluetooth it only reaches the unit at the next
+/// connection, which the note next to it says.
+/// The token check needs the 3rd-party Bluetooth link's user id, which only
+/// that connection mode's handshake provides: it is offered in Bluetooth Only
+/// (any firmware) and hidden in the Wi-Fi and USB modes, whose V3 paths never
+/// set it.
+pub(super) fn token_check_visible(mode: ConnectionMode) -> bool {
+    mode == ConnectionMode::ThirdPartyBle
+}
+
+fn ball_selector(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    draft: &mut AppSettings,
+    edit: &mut SectionState<'_>,
+) -> bool {
+    let mut dirty = false;
+    let before = draft.monitors.mlm2pro.ball_type;
+    let label = before.label().to_string();
+    let (_, slot) = setting_row(ui, "Ball:", |ui| {
+        combo(ui, "mlm2pro_ball_type", &label, form::MENU_WIDTH, |ui| {
+            for candidate in BallType::ALL {
+                ui.selectable_value(
+                    &mut draft.monitors.mlm2pro.ball_type,
+                    candidate,
+                    candidate.label(),
+                );
+            }
+        })
+    });
+    restore_in(
+        ui,
+        slot,
+        cx.ctx,
+        &cx.state.settings,
+        edit.json,
+        draft,
+        edit.undo,
+        &["/Monitors/Mlm2Pro/BallType"],
+        "",
+    );
+    if draft.monitors.mlm2pro.ball_type != before {
+        dirty = true;
+    }
+    if draft.monitors.mlm2pro.connection_mode == ConnectionMode::ThirdPartyBle {
+        note(ui, "Over Bluetooth: from the next connection");
+    }
+    dirty
+}
+
+/// Which network the MLM2PRO joins: the user's router, or its own hotspot.
+/// Switching it rebuilds the session like a transport switch does, so while
+/// the unit is up the shell asks first.
+fn wifi_mode_selector(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    mode: &mut WifiMode,
+    edit: &mut SectionState<'_>,
+) -> bool {
+    let before = *mode;
+    let mut selected = before;
+    let label = before.label().to_string();
+    let mut picked = false;
+    setting_row(ui, "Wi-Fi Mode:", |ui| {
+        combo(ui, "mlm2pro_wifi_mode", &label, form::MENU_WIDTH, |ui| {
+            for candidate in WifiMode::ALL {
+                if ui
+                    .selectable_value(&mut selected, candidate, candidate.label())
+                    .changed()
+                {
+                    picked = true;
+                }
+            }
+        });
+    });
+    let mut dirty = false;
+    if picked && selected != before {
+        if unit_is_up(cx.ctx) {
+            *edit.pending_switch = Some(SwitchPick {
+                path: "/Monitors/Mlm2Pro/WifiMode",
+                value: json!(selected),
+            });
+        } else {
+            *mode = selected;
+            dirty = true;
+        }
+    }
+    note(ui, before.hint());
+    dirty
+}
+
+impl Mlm2ProPanel {
+    pub(super) fn wifi_setup(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
+    ) -> bool {
+        // USB mode has no Wi-Fi join data: the link is the cable itself.
+        if draft.monitors.mlm2pro.connection_mode == ConnectionMode::Usb {
+            return self.usb_status(ui, cx);
+        }
+        let device = cx.state.mlm2pro();
+        // Direct Connect replaces the home-Wi-Fi flow: the unit runs its own
+        // hotspot, so the saved join data is neither needed nor sent.
+        let direct_ap = draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
+        let mut payload = (draft, edit);
+        let mut dirty_l = false;
+        let mut dirty_r = false;
+        two_columns(
+            ui,
+            &mut payload,
+            |left, p| {
+                let (draft, edit) = p;
+                dirty_l |= wifi_mode_selector(
+                    left,
+                    cx,
+                    &mut draft.monitors.mlm2pro.native_wifi.wifi_mode,
+                    edit,
+                );
+                let direct_ap = draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
+                if direct_ap {
+                    self.direct_ap_hotspot(left, cx);
+                }
+
+                // Left column: Wi-Fi join data & scan/provision actions. The
+                // fields are typed and saved with their own buttons; in Direct
+                // Connect they are greyed, the unit runs its own hotspot. The
+                // scan is a dropdown with the scan button beside it, and the
+                // name box only for a name the unit did not list.
+                let fields = self.wifi_fields.show(
+                    left,
+                    &WifiFieldsSpec {
+                        picker_id: "mlm2pro_wifi_settings_scan",
+                        unit: "MLM2PRO",
+                        scan_results: &device.wifi_scan_results,
+                        scanning: device.wifi_scanning,
+                        scan_allowed: Some(cx.state.monitor_capabilities.wifi_provisioning),
+                        enabled: !direct_ap,
+                    },
+                    draft,
+                    edit,
+                );
+                dirty_l |= fields.dirty;
+                if fields.scan_clicked {
+                    cx.ctx.send(MonitorCommand::ScanWifiNetworks);
+                }
+                if direct_ap {
+                    note(
+                        left,
+                        "Not needed for Direct Connect — the MLM2PRO runs its own hotspot, \
+                         so these are never sent.",
+                    );
+                } else {
+                    note(left, "From the next connection");
+                }
+
+                if !direct_ap {
+                    left.add_space(4.0);
+                    setting_row(left, "", |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if !cx.state.monitor_capabilities.wifi_provisioning {
+                                return;
+                            }
+                            if ui
+                            .button("Send Wi-Fi to MLM2PRO")
+                            .on_hover_text(
+                                "Send your Wi-Fi network name and password to the MLM2PRO over \
+                                 Bluetooth",
+                            )
+                            .clicked()
+                        {
+                            // What is shown is what is sent, typed text included.
+                            let ssid = self.wifi_fields.effective_ssid(
+                                edit.edits,
+                                &draft.monitors.mlm2pro.native_wifi.wifi_ssid,
+                            );
+                            let phrase = edit.edits.shown(
+                                PHRASE_FIELD,
+                                &draft.monitors.mlm2pro.native_wifi.wifi_phrase,
+                            );
+                            let before = cx.ctx.get_settings();
+                            cx.ctx.update_settings(|s| {
+                                let nw = &mut s.monitors.mlm2pro.native_wifi;
+                                nw.wifi_ssid = ssid.clone();
+                                nw.wifi_phrase = phrase.clone();
+                            });
+                            let after = cx.ctx.get_settings();
+                            record_undo(edit.undo, &before, &after);
+                            // The draft must not roll the sent values back.
+                            for (path, value) in [
+                                ("/Monitors/Mlm2Pro/WifiSsid", json!(ssid.clone())),
+                                ("/Monitors/Mlm2Pro/WifiPassword", json!(phrase.clone())),
+                            ] {
+                                if let Some(updated) = write_path(draft, path, &value) {
+                                    **draft = updated;
+                                }
+                            }
+                            edit.edits.clear(SSID_FIELD);
+                            edit.edits.clear(PHRASE_FIELD);
+                            cx.ctx.send(MonitorCommand::ProvisionWifi(WifiJoinInput {
+                                ssid,
+                                phrase,
+                            }));
+                        }
+                        });
+                    });
+                }
+            },
+            |right, p| {
+                let (draft, edit) = p;
+                // Right column: tracking mode, the auto-send flag, and live
+                // telemetry. Tracking Mode has no restore button on purpose.
+                if crate::launch_monitor::mlm::tracking_mode::tracking_mode_row(
+                    right,
+                    "native_algo_mode",
+                    crate::launch_monitor::mlm::v3::V3Identity::Mlm2Pro,
+                    draft,
+                ) {
+                    dirty_r = true;
+                }
+
+                let (_, slot) = check_row(right, |ui| {
+                    let mut provision = draft.monitors.mlm2pro.native_wifi.auto_provision_wifi;
+                    if ui
+                        .add_enabled(
+                            !direct_ap,
+                            egui::Checkbox::new(
+                                &mut provision,
+                                "Automatically Send Wi-Fi Settings on Connect",
+                            ),
+                        )
+                        .changed()
+                    {
+                        draft.monitors.mlm2pro.native_wifi.auto_provision_wifi = provision;
+                        dirty_r = true;
+                    }
+                });
+                restore_in(
+                    right,
+                    slot,
+                    cx.ctx,
+                    &cx.state.settings,
+                    edit.json,
+                    draft,
+                    edit.undo,
+                    &["/Monitors/Mlm2Pro/AutoProvisionWifi"],
+                    "",
+                );
+
+                right.add_space(4.0);
+                let fw_disp = if device.native_fw_version.is_empty() {
+                    "--"
+                } else {
+                    &device.native_fw_version
+                };
+                let ip_disp = if device.native_wifi_ip.is_empty() {
+                    "--"
+                } else {
+                    &device.native_wifi_ip
+                };
+                note(
+                    right,
+                    &format!("Firmware: {fw_disp} | IP Address: {ip_disp}"),
+                );
+                setting_row(right, "", |ui| {
+                    if device.camera_link_connected() {
+                        theme::pill(ui, "Wi-Fi Connected", theme::good(ui.ctx()));
+                    } else {
+                        theme::pill(
+                            ui,
+                            "Wi-Fi Disconnected",
+                            theme::idle(&theme::Palette::of(ui.ctx())),
+                        );
+                    }
+                });
+            },
+        );
+        let (_draft, _edit) = payload;
+        dirty_l || dirty_r
+    }
+
+    /// USB mode: no join data to edit — the link is the cable itself. Shows
+    /// the same telemetry the Wi-Fi section shows, over the USB link.
+    fn usb_status(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) -> bool {
+        let device = cx.state.mlm2pro();
+        ui.label(
+            egui::RichText::new(
+                "Plug the MLM2PRO into this computer with a data-capable USB-C cable \
+                 (the one that came with it, or any charge-and-sync cable). The app \
+                 talks to the unit over its USB network link; no Wi-Fi or Bluetooth \
+                 setup is needed.",
+            )
+            .weak()
+            .size(13.0),
+        );
+        ui.add_space(4.0);
+        let fw_disp = if device.native_fw_version.is_empty() {
+            "--"
+        } else {
+            &device.native_fw_version
+        };
+        let ip_disp = if device.native_wifi_ip.is_empty() {
+            "--"
+        } else {
+            &device.native_wifi_ip
+        };
+        ui.small(format!("Firmware: {fw_disp} | USB Link Address: {ip_disp}"));
+        ui.horizontal_wrapped(|ui| {
+            if device.camera_link_connected() {
+                theme::pill(ui, "USB Connected", theme::good(ui.ctx()));
+            } else {
+                theme::pill(
+                    ui,
+                    "USB Disconnected",
+                    theme::idle(&theme::Palette::of(ui.ctx())),
+                );
+            }
+        });
+        // macOS has no RNDIS driver: shared FW 6 bridge button.
+        self.usb_bridge.setup_button(ui);
+        false
+    }
+
+    /// The MLM2PRO's own hotspot in Direct Connect mode: what this computer has
+    /// to join, and the name and password to type in when it could not do so by
+    /// itself. The password is read from the unit over Bluetooth and is never
+    /// written to `Settings.json`.
+    fn direct_ap_hotspot(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
+        let state = cx.state.mlm2pro();
+        ui.label(egui::RichText::new("MLM2PRO Hotspot").strong());
+
+        // Also without a name: it says why there is none.
+        if !state.direct_ap_status.is_empty() {
+            ui.small(&state.direct_ap_status);
+        }
+        let Some(ssid) =
+            (!state.direct_ap_ssid.is_empty()).then_some(state.direct_ap_ssid.as_str())
+        else {
+            // Not read yet: the app asks the unit for it while connecting.
+            ui.label(
+                egui::RichText::new(
+                    "Set Wi-Fi Mode to Direct Connect, then connect: the app reads \
+                     the hotspot name and password from the MLM2PRO and joins it \
+                     for you.",
+                )
+                .weak()
+                .size(13.0),
+            );
+            return;
+        };
+
+        ui.label(
+            egui::RichText::new(
+                "Join this network on this computer. The app does it by itself; \
+                 these values are for joining by hand.",
+            )
+            .weak()
+            .size(13.0),
+        );
+        ui.add_space(2.0);
+        theme::copyable_field(ui, "Hotspot Name", ssid);
+        theme::copyable_field(ui, "Hotspot Password", &state.direct_ap_phrase);
+    }
+
+    pub(super) fn third_party_handshake(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
+        // WebApi (read-only telemetry from backend)
+        let web = &cx.state.settings.monitors.mlm2pro.web_api;
+        let formatted_date = if web.web_api_expire_date > 0 {
+            DateTime::from_timestamp(web.web_api_expire_date, 0)
+                .map(|dt| {
+                    dt.with_timezone(&Local)
+                        .format("%Y-%m-%d %I:%M:%S %p")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Invalid timestamp".to_string())
+        } else {
+            "Not set".to_string()
+        };
+
+        let toggle_label = if self.show_web_api_details {
+            "Hide Connection Details"
+        } else {
+            "Show Connection Details"
+        };
+        let payload = &mut self.show_web_api_details;
+        two_columns(
+            ui,
+            payload,
+            |left, _p| {
+                left.label("Authorization Expires:");
+                left.label(egui::RichText::new(formatted_date).strong());
+                // The bare epoch number only when there is a date behind it.
+                if web.web_api_expire_date > 0 {
+                    note(left, &web.web_api_expire_date.to_string());
+                }
+            },
+            |right, p| {
+                let show = p;
+                setting_row(right, "", |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if ui.button(toggle_label).clicked() {
+                            *show = !*show;
+                        }
+                    });
+                });
+                if token_check_visible(cx.state.settings.monitors.mlm2pro.connection_mode) {
+                    setting_row(right, "", |ui| {
+                        if ui
+                            .button("Check Token")
+                            .on_hover_text(
+                                "Check that your 3rd party token from the Rapsodo app still \
+                                 works, and how long is left on it",
+                            )
+                            .clicked()
+                        {
+                            cx.ctx
+                                .send(MonitorCommand::from(Mlm2ProCommand::TestWebApi));
+                        }
+                    });
+                }
+                note(right, "Read-only; updated automatically on connect.");
+            },
+        );
+
+        if self.show_web_api_details {
+            ui.add_space(6.0);
+            let mut url = web.web_api_url.clone();
+            let mut code = web.web_api_code.clone();
+            let mut user_id = web.web_api_user_id.to_string();
+            let mut device_id = web.web_api_device_id.to_string();
+
+            two_columns(
+                ui,
+                &mut (),
+                |left, _p| {
+                    read_only_field(left, "Server URL", &mut url);
+                    read_only_field(left, "Auth Token", &mut code);
+                },
+                |right, _p| {
+                    read_only_field(right, "User ID", &mut user_id);
+                    read_only_field(right, "Device ID", &mut device_id);
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_check_tests {
+    use super::*;
+
+    /// The token check is offered in Bluetooth Only mode, whatever the
+    /// firmware, and hidden where only the V3 Wi-Fi and USB paths run.
+    #[test]
+    fn the_token_check_shows_in_bluetooth_only_mode_alone() {
+        assert!(token_check_visible(ConnectionMode::ThirdPartyBle));
+        assert!(!token_check_visible(ConnectionMode::NativeWifi));
+        assert!(!token_check_visible(ConnectionMode::Usb));
+    }
+}

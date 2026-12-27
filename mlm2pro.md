@@ -478,8 +478,8 @@ So with that the first byte is always 0x01
 
 There don't seem to be a byte to tell the device the units of measurement that is done via the rapsodo app.
 
-Second byte seems to be The type of ball, 0x00 is range ball, 0x01 is premium ball, 0x02 is rapsodo ball
-and i am curious if this will be 0x03/04 for pro v1/v1x balls.
+Second byte seems to be The type of ball, 0x00 is premium ball, 0x01 is range ball, 0x02 is rapsodo ball
+and according to the app's ball list 0x03/0x04 are the Pro V1/V1x balls.
 
 This byte seems to be indoor vs outdoor flight, 0x00 is indoor, 0x01 is outdoor.
 
@@ -578,14 +578,11 @@ From there we know the tokens expiry time in UNIX time, and the token required t
 It is possible to bypass this authorization token on the device. but this connector is not designed to do that.
 
 I personally like what rapsodo is doing with the MLM2PRO and I believe we should support them in their efforts
-by maintaining a subscription to their service, and going this route ensures the user has a subscription to use this connector.
+by using the official authorization route instead of bypassing it, which is what this connector does.
 
-How to get the API secret.
+About the API secret.
 
-There are many methods some easier than others. but it is not hard to obtain. you can decompile any of the applications that support
-direct bluetooth connection to the device and look for it there.
-
-Easiest method is to download Fiddler Classic free open it and enable HTTPS packet inspection, download Awesome golf simulator for pc and connect your device.
+The secret is issued by Rapsodo for authorised connectors. This project does not document how to obtain it from other software.
 
 ## Support my work
 If you like my work and want to support me, you can donate to me via ko-fi. I would be very grateful for your support.

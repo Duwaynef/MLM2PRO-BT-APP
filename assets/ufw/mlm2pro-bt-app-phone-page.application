@@ -1,0 +1,4 @@
+[MLM2PRO-BT-APP Phone Page]
+title=MLM2PRO-BT-APP Phone Page
+description=Phone and tablet control page for the MLM2PRO-BT-APP golf simulator connector
+ports=8099/tcp

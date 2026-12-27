@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MLM2PRO Bluetooth Connector
+Comment=Connect a Rapsodo MLM2PRO launch monitor to golf simulator software
+Exec=mlm2pro-bt-app
+Icon=mlm2pro-bt-app
+StartupWMClass=mlm2pro-bt-app
+Terminal=false
+Categories=Game;SportsGame;
+Keywords=golf;launch monitor;simulator;GSPro;
