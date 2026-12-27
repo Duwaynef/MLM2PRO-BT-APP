@@ -771,30 +771,6 @@ impl BluetoothManager {
             return false;
         }
 
-        // Routing, before anything is written: an MLM2PRO on the V3 firmware
-        // (FW 6) keeps the 3rd-party characteristics but is driven only over
-        // V3, so the shared V3 engine takes it; every other table, FW 4.x
-        // included, stays on the legacy path below, unchanged.
-        let discovered: Vec<_> = p.characteristics().into_iter().map(|c| c.uuid).collect();
-        let (engine, why) = crate::launch_monitor::mlm::v3::choose_ble_engine(&name, &discovered);
-        self.ctx.logger.info(format!(
-            "Bluetooth: engine {} ({why})",
-            match engine {
-                crate::launch_monitor::mlm::v3::BleEngine::V3 => "V3",
-                crate::launch_monitor::mlm::v3::BleEngine::Legacy => "legacy 3rd-party BLE",
-            }
-        ));
-        if engine == crate::launch_monitor::mlm::v3::BleEngine::V3
-            && crate::launch_monitor::mlm::v3::adopt_v3_unit(
-                &self.ctx,
-                &discovered,
-                &self.v3_takeover,
-            )
-        {
-            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
-            return true;
-        }
-
         let chars = extract_characteristics(&p);
         let missing = third_party_ble_filter(&self.ctx.get_settings().monitors.mlm2pro)
             .missing_characteristics(p.characteristics().into_iter().map(|c| c.uuid));
@@ -804,8 +780,9 @@ impl BluetoothManager {
             ));
         }
         if chars.write_response.is_none() || chars.handshake_request.is_none() {
-            // Table without the 3rd-party characteristics (as before): a V3
-            // unit is still handed to the V3 engine.
+            // An MLM2PRO on the V3 firmware: nothing was written; this
+            // driver runs its V3 engine for it.
+            let discovered: Vec<_> = p.characteristics().into_iter().map(|c| c.uuid).collect();
             if crate::launch_monitor::mlm::v3::adopt_v3_unit(
                 &self.ctx,
                 &discovered,

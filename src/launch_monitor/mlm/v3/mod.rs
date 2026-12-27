@@ -66,4 +66,4 @@ mod e2e_tests;
 
 pub use identity::V3Identity;
 pub use monitor::V3Monitor;
-pub use takeover::{adopt_v3_unit, adopt_v3_usb_unit, choose_ble_engine, BleEngine, V3Takeover};
+pub use takeover::{adopt_v3_unit, adopt_v3_usb_unit, V3Takeover};
