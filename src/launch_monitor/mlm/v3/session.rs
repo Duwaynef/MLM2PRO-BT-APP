@@ -98,7 +98,7 @@ pub enum Output {
     /// send that command; the LAN task may retry with other key material,
     /// and the Bluetooth link walks its own form list ([`Session::set_auth_walk`]):
     /// a refusal or a no-answer puts the next form at the front, and the
-    /// last form's ends the walk with [`BLE_AUTH_NOTICE`].
+    /// last form's ends the walk logged-only ([`Output::Lost`], no popup).
     AuthFinished(bool, i32, Option<String>),
     /// `APIAuthenticate` got no answer within its wait.
     AuthTimedOut,
@@ -153,12 +153,8 @@ const CODE_KEY_REJECTED: i32 = 14;
 pub const ACTIVATION_NOTICE: &str =
     "This MLM2XPRO must be activated by Rapsodo first, which this app cannot do yet.";
 
-/// What the user reads when the Bluetooth authentication walk ends without
-/// the unit taking any form: Bluetooth has no CoAP re-provisioning, so the
-/// keys can only be refreshed over a LAN connection.
-pub const BLE_AUTH_NOTICE: &str = "This launch monitor only signs in over Bluetooth with keys a Wi-Fi or USB connection saved. Connect once over USB or Wi-Fi so the unit's keys can be refreshed, then try Bluetooth again.";
-
-/// Why the Bluetooth attempt ends with [`BLE_AUTH_NOTICE`]: the link task
+/// Why the Bluetooth attempt ends when no auth form was taken (logged only,
+/// no popup — the owner did not want one): the link task
 /// closes the connection and the driver's reconnect takes over, the way the
 /// LAN ends an attempt whose last auth form was refused (`Flow::Stop`).
 pub const BLE_AUTH_ENDED: &str = "the Bluetooth sign-in ended without the unit taking a form";
@@ -302,11 +298,13 @@ pub struct Session {
     /// The Bluetooth authentication ended without the unit taking any form
     /// (every form refused or unanswered, or none prepared): the session
     /// setup and the arm commands would only be refused with code 2, so
-    /// nothing more goes out and [`BLE_AUTH_NOTICE`] tells the user why.
+    /// nothing more goes out and the ended attempt stays logged-only, with
+    /// no popup.
     auth_failed: bool,
-    /// [`BLE_AUTH_NOTICE`] waits for the first tick: [`Session::set_auth_walk`]
-    /// can stop the auth before the link task runs, and the notice goes out
-    /// through the output stream like every other.
+    /// The ended-attempt line waits for the first tick:
+    /// [`Session::set_auth_walk`] can stop the auth before the link task
+    /// runs, and the line goes out through the output stream like every
+    /// other (logged only, no popup).
     auth_notice_pending: bool,
     /// The last command the unit refused, with its code; the trace's
     /// session-setup failure line names it. The authentication refusal is
@@ -894,8 +892,8 @@ impl Session {
     /// puts the next one at the front, and the last form's ends the walk.
     /// With no forms there is nothing to authenticate with — Bluetooth has
     /// no CoAP re-provisioning — so the session stops its auth at once with
-    /// [`BLE_AUTH_NOTICE`] instead of sending an arm command the unit would
-    /// only refuse with code 2.
+    /// [`Output::Lost`] instead of sending an arm command the unit would
+    /// only refuse with code 2 — logged-only, no popup.
     pub fn set_auth_walk(&mut self, forms: Vec<AuthForm>) {
         if forms.is_empty() {
             self.stop_auth();
@@ -910,9 +908,9 @@ impl Session {
 
     /// Authentication is over for good without the unit taking a form: the
     /// session setup and the arm commands would only be refused (code 2),
-    /// so nothing more goes out. [`BLE_AUTH_NOTICE`] goes out with the next
-    /// tick ([`auth_notice_pending`](Self::auth_notice_pending)) or with the
-    /// caller's own outputs.
+    /// so nothing more goes out. The ended-attempt line goes out with the
+    /// next tick ([`auth_notice_pending`](Self::auth_notice_pending)) or with
+    /// the caller's own outputs, logged-only with no popup.
     fn stop_auth(&mut self) {
         self.auth_walk = None;
         self.auth_failed = true;
@@ -947,9 +945,8 @@ impl Session {
                 "the Bluetooth authentication walk: {why}, and the unit took no \
                  other form; the session stops here"
             )));
-            out.push(notice(BLE_AUTH_NOTICE));
-            // The attempt ends with the notice, as on the LAN: the link
-            // task closes it and the driver's reconnect takes over.
+            // The attempt ends, as on the LAN: the link task closes it and
+            // the driver's reconnect takes over. No popup, only the log.
             out.push(Output::Lost(BLE_AUTH_ENDED));
         }
     }
@@ -1634,10 +1631,8 @@ impl Session {
             }
         }
         // The Bluetooth auth stopped before the link task ran (no forms
-        // prepared): the notice goes out through the stream like every other,
-        // and the attempt ends with it.
+        // prepared): the attempt ends (logged only, no popup).
         if std::mem::take(&mut self.auth_notice_pending) {
-            out.push(notice(BLE_AUTH_NOTICE));
             out.push(Output::Lost(BLE_AUTH_ENDED));
         }
         if self
@@ -2631,8 +2626,8 @@ mod tests {
         assert!(
             outputs
                 .iter()
-                .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
-            "the user is told why: {outputs:?}"
+                .all(|o| !matches!(o, Output::Notice(_))),
+            "no popup: {outputs:?}"
         );
         // The attempt ends with the notice, as on the LAN.
         assert!(
@@ -2711,8 +2706,8 @@ mod tests {
         assert!(
             outputs
                 .iter()
-                .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
-            "the notice goes out through the stream: {outputs:?}"
+                .all(|o| !matches!(o, Output::Notice(_))),
+            "no popup: {outputs:?}"
         );
         // The attempt ends with the notice, as on the LAN.
         assert!(

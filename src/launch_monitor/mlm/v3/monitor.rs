@@ -178,7 +178,7 @@ fn cached_profile(
 /// factory null licence's forms stand in for them: a unit still on its
 /// factory keys signs in with those, and the session stops only when every
 /// form has been refused (or, if the factory licence itself cannot be
-/// decoded, at once with [`super::session::BLE_AUTH_NOTICE`]).
+/// decoded, at once, logged-only with no popup).
 fn ble_auth_forms(
     link_cache: &BTreeMap<String, crate::launch_monitor::mlm::profile::LinkProfile>,
     serial: Option<&str>,
