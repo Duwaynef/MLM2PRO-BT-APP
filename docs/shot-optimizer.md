@@ -1,13 +1,14 @@
 # Shot Optimizer
 
 The Last Shot window can show, next to your numbers, where each one sits
-against the ranges good ball-strikers land in. It is **off by default**: turn it
-on with the "Shot Optimizer" checkbox — at the top of the Last Shot window's
-*Customize* panel, or in Settings → Video — and pick which area of the window
-shows it (the Phone & Tablet Page has the same switch and the area places).
+against the ranges good ball-strikers land in. There is no on/off checkbox:
+the optimizer is one of the window's areas, and it shows when your window
+layout gives it a place. The default layout does. To move it or take it away,
+open **Customize** in the Last Shot window's header and change **Where each area
+goes** (see [Shot History](shot-history.md)).
 Nothing leaves your computer; the tables are built into the app. When the
-optimizer is on but the window has no room for it, one small line at the bottom
-says to make the window larger rather than showing nothing.
+optimizer has a place but the window has no room for it, one small line at the
+bottom says to make the window larger rather than showing nothing.
 
 ## The five rows
 

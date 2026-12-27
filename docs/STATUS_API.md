@@ -6,7 +6,7 @@ whatever wants to know what the session is doing, without pairing and without
 an account.
 
 It is **off when the page is off** (the page's setting is the only door) and
-can be switched off on its own in **Settings -> Phone & Tablet Page -> Status
+can be switched off on its own in **Settings -> Phone & Tablet -> Status
 API (no login)** (on by default). With the switch off, its addresses answer
 `404` like any address the page does not know.
 

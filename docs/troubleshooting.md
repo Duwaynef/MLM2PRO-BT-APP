@@ -109,7 +109,7 @@ The message under **Enable Connector Relay** explains why. On **Linux**, ports b
 **Putts are detected but do not reach the simulator**
 
 - Putts are only sent when the **putter is selected** in the simulator (**CLUB: PT** on the **Simulator Software** card). For testing, turn on **Allow Test Putts Without Putter**.
-- Make sure **Enable Webcam Putting** is ticked in **Settings** -> **Putting** and the **Webcam Putting** card says **Enabled**. If not, click **Connect** on that card.
+- Make sure **Enable Webcam Putting** is ticked in **Settings** -> **Webcam Putting** and the **Webcam Putting** card says **Enabled**. If not, click **Connect** on that card.
 
 **Putts go the wrong way, or too short / long**
 
@@ -136,7 +136,7 @@ Video only works in **Wi-Fi + Bluetooth (Full Features)** mode. In **Bluetooth O
 
 **Video is stalled or choppy**
 
-Close and reopen the **Alignment** window, turn on **Reduce Live Video Quality (Slow Computers)** in **Settings** -> **Video & Alignment**, and improve your Wi-Fi signal.
+Close and reopen the **Alignment** window, turn on **Reduce Live Video Quality (Slow Computers)** in **Settings** -> **Replay & Videos**, and improve your Wi-Fi signal.
 
 ## macOS: "App is damaged" or "cannot be opened"
 
@@ -157,7 +157,7 @@ the usual cause: distributions such as CachyOS ship **ufw** active with
 incoming connections denied, so the page's port (8099 by default) is dropped
 silently and the page loads forever.
 
-On Linux, **Settings -> Phone & Tablet Page** detects ufw and firewalld and,
+On Linux, **Settings -> Phone & Tablet** detects ufw and firewalld and,
 when a rule for the port is missing, offers an **Allow on Firewall…** button
 and the exact command. It asks for the administrator password, and the rule it
 adds allows **only your home network** (the chosen address's subnet) on that
@@ -174,7 +174,7 @@ On **Windows**, if a phone (including **Android Chrome**) cannot connect:
   Windows default route).
 - If the phone warns about the self-signed certificate, choose **Advanced** →
   **Proceed** (on Android Chrome, or the matching option in your browser), or
-  switch to **HTTP** in **Settings -> Phone & Tablet Page**.
+  switch to **HTTP** in **Settings -> Phone & Tablet**.
 
 Manually, the same rule is:
 
@@ -201,7 +201,7 @@ The app reads **Settings.json** from the folder where the app itself (the **.exe
 
 ## Getting Help and Sharing Logs
 
-1. Open **Settings** -> **Debug** and click **Open Debug Console** to see the live log.
+1. Open **Settings** -> **Diagnostics** and click **Open Debug Console** to see the live log.
 2. To share a log file, find **appLog.log** in the app's data folder (see [Shot History & Your Files](shot-history.md)).
 3. Passwords and sensitive tokens are automatically hidden in the log, but take a quick look before posting it anywhere.
 4. Open an issue on the [GitHub Issues page](https://github.com/Duwaynef/MLM2PRO-BT-APP/issues) describing what you expected, what happened, your operating system, and your connection mode, and attach the log.

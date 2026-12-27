@@ -12,11 +12,11 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 
 - **Sends every shot to your simulator.** Ball speed, launch angles, spin, and club speed go straight to GSPro, Infinite Tees, Muni Golf, MaxBogey, Pureplay, or a custom OpenConnect simulator.
 - **Finds your simulator by itself.** With **Auto**, the app looks for a running simulator on this computer and connects when it finds one; if more than one is found, you pick from a list. **Tournament Mode** turns test shots off.
-- **Two ways to connect your MLM2PRO.** Use simple **Bluetooth Only (3rd-Party)** mode, or **Wi-Fi + Bluetooth (Full Features)** mode for the alignment camera and shot videos.
+- **Three ways to connect your MLM2PRO.** Use simple **Bluetooth Only (3rd-Party)** mode, or **Wi-Fi + Bluetooth (Full Features)** or **USB Cable (Full Features)** mode for the alignment camera and shot videos.
 - **Square Golf support (experimental).** Square Golf **Home** and **Omni** units can be used instead of an MLM2PRO. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
-- **Rapsodo MLM2XPRO support (experimental).** Bluetooth only, and not yet tried with a unit. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
+- **Rapsodo MLM2XPRO support (experimental).** Bluetooth, Wi-Fi (experimental) and USB cable (experimental). The Wi-Fi and USB modes have not been tried with a unit yet. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
 - **Webcam putting.** A built-in putting tracker turns any webcam into a putting sensor. No extra program needed.
-- **Logs for support.** *Export Logs for Support* in the Debug settings saves the log files (and, if you choose, your settings) as one zip file.
+- **Logs for support.** *Export Logs for Support* in **Settings** -> **Diagnostics** (**Tools** card) saves the log files (and, if you choose, your settings) as one zip file.
 - **Shot history.** Every shot is saved, can be replayed with video, and can be exported to a CSV file.
 - **Connector Relay.** Lets other connector apps reach your simulator through this app.
 - **Tablet page (optional).** Turn on a simple home-network web page to watch status, shots and videos and run a session from a tablet or phone. Off by default. See [Phone & Tablet Page](docs/tablet-page.md).
@@ -26,7 +26,7 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 ## Quick Start
 
 1. **Download** the right file for your computer from the [Releases page](https://github.com/Duwaynef/MLM2PRO-BT-APP/releases). See the install guide for your system below.
-2. **Open the app.** Your settings file is created for you automatically.
+2. **Open the app.** Your settings file is created for you automatically. On the first start a **First-Time Setup** window opens and asks which launch monitor you use and how it connects. You can close it and change that later in **Settings** -> **Launch Monitor**.
 3. **Pick how to connect your MLM2PRO** in **Settings** -> **Launch Monitor** -> **Connection Mode** — it saves as soon as you pick it. Not sure which one? Read [Connecting Your Launch Monitor](docs/launch-monitor.md).
 4. **Pick your simulator.** In **Settings** -> **Simulator**, pick **GSPro**, **Infinite Tees**, **Muni Golf** or **MaxBogey** in the **Simulator** menu; it saves at once.
 5. **Start your simulator**, then click **Connect** on the **Simulator Software** card on the **Home** page.
@@ -55,6 +55,7 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 - [Shot History, CSV Export & Your Files](docs/shot-history.md)
 - [Phone & Tablet Page](docs/tablet-page.md) (optional home-network control page)
 - [Update from the Phone](docs/update-from-phone.md) (ask the computer to update itself)
+- [Status API](docs/STATUS_API.md) (read-only feed for other apps on your network)
 - [Shot Optimizer](docs/shot-optimizer.md) (where your numbers sit against the references)
 
 **Reference**

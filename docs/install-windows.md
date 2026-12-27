@@ -45,6 +45,10 @@ Inside you will find:
 
 You only need to do this the first time. If your antivirus quarantines the file, restore it and add an exception for the app folder.
 
+## First-Time Setup Window
+
+On the first start the app opens a **First-Time Setup** window. Pick your launch monitor brand, model and (for Rapsodo) connection mode, then **Save**. Closing the window with the X changes nothing. You can change all of this later in **Settings** -> **Launch Monitor**.
+
 ## Step 4: Get Bluetooth Ready
 
 1. Open **Settings** -> **Bluetooth & devices** and make sure **Bluetooth** is **On**.
@@ -109,4 +113,4 @@ If you see version information, you are set.
 
 When a new version is released, a red **Update Available** button appears in the top bar. Click it, and the app downloads the new version, installs it, and restarts. If it cannot update itself (for example in a folder it may not write to, like **Program Files**), download the new zip and extract it **over your existing folder** (replace the old **MLM2PRO-BT-APP.exe**). Your **Settings.json** and saved shots stay where they are.
 
-This also works for the older Windows-only version (1.x). Your settings are converted to the new format the first time you start the app, and the old file is kept as **Settings.json.before-upgrade-...**. If you put the new version in another folder, use **Import Settings** under **Settings** -> **Application** and pick your old **Settings.json**.
+This also works for the older Windows-only version (1.x). Your settings are converted to the new format the first time you start the app, and the old file is kept as **Settings.json.before-upgrade-...**. If you put the new version in another folder, use **Import Settings** under **Settings** -> **General** (**Settings file** card) and pick your old **Settings.json**.

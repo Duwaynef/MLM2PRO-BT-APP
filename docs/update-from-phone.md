@@ -3,15 +3,20 @@
 The Settings page of the Phone & Tablet Page can ask the computer to update
 itself, so you do not have to walk back to it.
 
+The computer also checks for a new version by itself each time the app starts.
+That is the **Check for updates automatically** switch (on by default) in
+**Settings** -> **General** -> **Updates**. The manual check still works when
+it is off.
+
 ## Using it
 
-1. Open the page on your phone or tablet (Settings → Phone & Tablet Page gives
+1. Open the page on your phone or tablet (Settings → Phone & Tablet gives
    the code and the address; the page is HTTPS).
 2. Open **Settings → App update**. It shows the version running now.
 3. **Check for updates** asks the computer to look; when something is newer,
    its version and the release notes appear, as plain text. What counts as
    newer is the **Update channel** row of the page's settings
-   (Settings → Application → Update channel): **Preview** offers preview and
+   (Settings → General → **Updates** card → Update channel): **Preview** offers preview and
    test builds as well, **Stable** offers full releases only. Until a pick is
    made the channel follows the build — a preview build offers previews, a
    full release only full releases — and the row shows the channel in force.

@@ -10,7 +10,7 @@ and does no web work.
 
 ## Turning It On
 
-1. Open **Settings** -> **Phone & Tablet Page**.
+1. Open **Settings** -> **Phone & Tablet**.
 2. Tick **Enable Phone & Tablet Page**.
 3. Set the **Port** if you need one other than `8099`, then click **Save**.
 
@@ -56,7 +56,7 @@ sudo ufw allow in from 192.168.1.0/24 to any port 8099 proto tcp comment 'MLM2PR
 
 The page pairs one device at a time with a one-time code:
 
-1. On the **Phone & Tablet Page** settings section, keep it open while you pair.
+1. On the **Phone & Tablet** settings page, keep it open while you pair.
    The code lasts **5 minutes** and works **once**; reopening the section makes a
    new one.
 2. On the phone or tablet, either scan the QR code or open
@@ -136,6 +136,17 @@ colours each dot from the same tone.
 Changes made on the tablet save at once, and the desktop app sees them. A setting
 you are mid-way through editing on the desktop is not clobbered by a tablet
 change to a different setting.
+
+## The Remote Tab
+
+The page has a **Remote** tab that presses your simulator's own keyboard shortcuts (mulligan, green reading, aim, hide the interface and so on). It is **off by default**. Turn it on with **Enable Remote Hotkeys** on **Settings** -> **Phone & Tablet**, or with **Enabled** in **Remote layouts...**. While it is off, the tab only says so.
+
+- **Layout selector (top left):** by default the layout follows the simulator you are connected to; tap it to pick another built-in layout (**General golf**, **Putting**, **Minimal**) or one of your own. Buttons the connected simulator has no key for are shown greyed out.
+- **Edit:** change the order and size of cards, rename layouts, pick icons and set the key a card sends. **+ Add** makes a new layout from the current one (up to 8 of your own). The page keeps a separate version for phone and tablet, upright and sideways.
+- **Remote layouts...** on the desktop opens the same editor on the computer.
+- Keys are only sent when the simulator runs **on this computer**. The app can bring the simulator window to the front before sending (**Bring simulator to front** in the Remote layouts editor, on by default).
+
+The remote can only press keys from a fixed safe list and releases every key when the simulator disconnects or the app closes.
 
 ## This Device's Own Look
 

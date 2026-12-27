@@ -397,7 +397,7 @@ jobs:
              docs/launch-monitor.md docs/simulator-setup.md docs/putting-setup.md \
              docs/api-relay.md docs/video-and-alignment.md docs/shot-history.md \
              docs/tablet-page.md docs/fair-play.md docs/troubleshooting.md \
-             docs/shot-optimizer.md docs/update-from-phone.md docs/contrast.md \
+             docs/shot-optimizer.md docs/update-from-phone.md docs/STATUS_API.md docs/contrast.md \
              dist/${{ matrix.artifact_name }}/docs/
           cp assets/mlm2pro-bt-app.png assets/mlm2pro-bt-app.desktop dist/${{ matrix.artifact_name }}/
           cp assets/ufw/mlm2pro-bt-app-phone-page.application dist/${{ matrix.artifact_name }}/
@@ -417,7 +417,7 @@ jobs:
           Copy-Item licenses/FFMPEG-LICENSE.txt, licenses/THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES dist/${{ matrix.artifact_name }}/licenses/
           # The raw help files, exactly the ones the in-app Help shows.
           New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact_name }}/docs | Out-Null
-          Copy-Item docs/install-windows.md, docs/install-macos.md, docs/install-linux.md, docs/launch-monitor.md, docs/simulator-setup.md, docs/putting-setup.md, docs/api-relay.md, docs/video-and-alignment.md, docs/shot-history.md, docs/tablet-page.md, docs/fair-play.md, docs/troubleshooting.md, docs/shot-optimizer.md, docs/update-from-phone.md, docs/contrast.md dist/${{ matrix.artifact_name }}/docs/
+          Copy-Item docs/install-windows.md, docs/install-macos.md, docs/install-linux.md, docs/launch-monitor.md, docs/simulator-setup.md, docs/putting-setup.md, docs/api-relay.md, docs/video-and-alignment.md, docs/shot-history.md, docs/tablet-page.md, docs/fair-play.md, docs/troubleshooting.md, docs/shot-optimizer.md, docs/update-from-phone.md, docs/STATUS_API.md, docs/contrast.md dist/${{ matrix.artifact_name }}/docs/
           Copy-Item dist/ffmpeg-bundle/ffmpeg.exe dist/${{ matrix.artifact_name }}/
           Copy-Item dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/licenses/
 
@@ -516,7 +516,7 @@ jobs:
                docs/launch-monitor.md docs/simulator-setup.md docs/putting-setup.md \
                docs/api-relay.md docs/video-and-alignment.md docs/shot-history.md \
                docs/tablet-page.md docs/fair-play.md docs/troubleshooting.md \
-               docs/shot-optimizer.md docs/update-from-phone.md docs/contrast.md "${stage}/docs/"
+               docs/shot-optimizer.md docs/update-from-phone.md docs/STATUS_API.md docs/contrast.md "${stage}/docs/"
             COPYFILE_DISABLE=1 tar -czvf "${artifact}.tar.gz" -C "${stage}" MLM2PRO-BT-APP.app README.md LICENSE.txt docs
             local verify_dir="dist/verify-${artifact}"
             rm -rf "${verify_dir}"

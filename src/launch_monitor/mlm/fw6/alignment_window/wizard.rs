@@ -341,7 +341,7 @@ fn session_controls(
                  When unchecked, alignment is skipped, including a session that is\n\
                  waiting now. Either way the launch monitor stays disarmed until you\n\
                  press ARM or your simulator asks for it.\n\
-                 Same setting as Settings > Video & Alignment.",
+                 Same setting as Settings > Replay & Videos.",
             )
             .changed()
         {

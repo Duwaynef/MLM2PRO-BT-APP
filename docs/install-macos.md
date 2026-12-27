@@ -83,7 +83,11 @@ The first time the app uses them, macOS asks for permission:
 3. Click **Camera** and turn the switch **on** for **MLM2PRO-BT-APP** (for putting).
 4. **Quit and reopen** the app so the change takes effect.
 
-> **Note:** Bluetooth pairing in macOS System Settings is **not** needed. The app finds the MLM2PRO by itself in both connection modes.
+> **Note:** Bluetooth pairing in macOS System Settings is **not** needed in **Wi-Fi + Bluetooth (Full Features)** mode, where the app finds the MLM2PRO by itself. In **Bluetooth Only (3rd-Party)** mode, pair the unit once in macOS Bluetooth settings (see [Connecting Your Launch Monitor](launch-monitor.md)).
+
+## First-Time Setup Window
+
+On the first start the app opens a **First-Time Setup** window. Pick your launch monitor brand, model and (for Rapsodo) connection mode, then **Save**. Closing the window with the X changes nothing. You can change all of this later in **Settings** -> **Launch Monitor**.
 
 ## Step 6: FFmpeg for Video (comes with the app)
 

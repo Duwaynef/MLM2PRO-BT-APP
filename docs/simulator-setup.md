@@ -106,7 +106,7 @@ Over Native Wi-Fi, the MLM2PRO reports the club data (angle of attack, club path
 - **Off:** no second packet goes out. Whether the shot itself waits for the club data is the **Wait for Club Path** switch's call (below): off, the shot goes to the simulator immediately and club data that arrives later updates the app's record only.
 - **Infinite Tees, Muni Golf, MaxBogey and Pureplay (OpenConnect)** have their own switches, stored together and all off by default: their docs never mention a club-only second packet, so splitting for them is untested. With **Auto** or **Custom**, the app does not know yet which simulator it will find, so the group shows one row per simulator; a chosen simulator shows one row for its own value. Pureplay Connect has no row of its own — its protocol always takes both packets.
 
-Splitting is confirmed on GSPro and Pureplay Connect. A simulator that ignores the second packet loses the club data — if club data goes missing for your simulator, turn its switch off. The shot list, the replay window and the CSV files show the club data either way. While **Pretend SquareGolf** is on, the split rows are greyed out: SGO-format packets always claim to contain both.
+Splitting is confirmed on GSPro and Pureplay Connect. A simulator that ignores the second packet loses the club data — if club data goes missing for your simulator, turn its switch off. The shot list, the replay window and the CSV files show the club data either way. While **Pretend to be SquareGolf** is on, the split rows are greyed out: SGO-format packets always claim to contain both.
 
 **Wait for Club Path** (off by default) decides what happens for a simulator that does not split: off, the shot goes to the simulator immediately and club path and attack angle that arrive later update the app's record only; on, the shot waits up to 3.5 seconds for them. The row is greyed out when the chosen simulator definitely splits — split packets send the club data separately anyway.
 
@@ -124,7 +124,7 @@ Click **Send Test Shot** on the **Simulator Software** card to send a random tes
 
 ### Testing Without a Simulator
 
-**Open OpenConnect Tester** in **Settings** -> **Debug** opens a stand-in for the simulator in its own window. Click **Connect App** there, then:
+**Open OpenConnect Tester** in **Settings** -> **Diagnostics** (**Tools** card) opens a stand-in for the simulator in its own window. Click **Connect App** there, then:
 
 - Pick a club to see how the app reacts, for example the putter to try putting.
 - Every shot the app sends appears in the table. Click one to see the exact message, or open **Raw Wire Log** for all traffic.

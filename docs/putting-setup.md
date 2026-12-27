@@ -37,7 +37,7 @@ Whichever you pick, the **Webcam Putting** card on the **Home** page reads **Usi
 
 **Step 1: Turn putting on**
 
-1. Open **Settings** -> **Putting**.
+1. Open **Settings** -> **Webcam Putting**.
 2. Tick **Enable Webcam Putting** — it saves as soon as you tick it. With it off nothing putting-related runs (no camera, no window, no program).
 3. Make sure **Use Built-in Putting** is ticked.
 
@@ -127,7 +127,7 @@ Use **Hide Settings >>** to make the camera picture bigger once everything works
 
 ## Opening and Closing With the Putter
 
-With **Auto Close: On** (the button on the **Webcam Putting** card of the **Home** page, or **Open and Close Putting Window With the Putter** in **Settings** -> **Putting**), the putting window opens with its camera as soon as your simulator selects the putter, and closes for every other club. Putting must be enabled.
+With **Auto Close: On** (the button on the **Webcam Putting** card of the **Home** page, or **Open and Close Putting Window With the Putter** in **Settings** -> **Webcam Putting**), the putting window opens with its camera as soon as your simulator selects the putter, and closes for every other club. Putting must be enabled.
 
 You can still open or close the window yourself; it follows the club again at the next change. With **Auto Close: Off** it only opens and closes when you do it.
 
@@ -142,7 +142,7 @@ You can still open or close the window yourself; it follows the club again at th
 Use this only if you already rely on the standalone tracker.
 
 1. Download **ball_tracking** from the [cam-putting-py releases](https://github.com/alleexx/cam-putting-py/releases) and unzip it. By default the app looks for `./ball_tracking/ball_tracking.exe` (a **ball_tracking** folder next to this app).
-2. In **Settings** -> **Putting**, tick **Enable Webcam Putting** and **untick Use Built-in Putting**. The **External Putting App** options appear.
+2. In **Settings** -> **Webcam Putting**, tick **Enable Webcam Putting** and **untick Use Built-in Putting**. The **External Putting App** options appear.
 3. Set **External Putting App Path** to your **ball_tracking.exe** if it is somewhere else.
 4. Set **Camera Number** (0 is usually the first webcam), **Ball Color** (for example `white`, `yellow`, or `orange`), and **Camera Preview Width**.
 5. Optional settings:

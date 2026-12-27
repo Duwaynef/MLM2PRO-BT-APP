@@ -1,10 +1,12 @@
 # Connecting Your Launch Monitor
 
-This page explains the two ways MLM2PRO-BT-APP can talk to your Rapsodo MLM2PRO, how to set each one up step by step, and how to keep the connection rock solid.
+This page explains the ways MLM2PRO-BT-APP can talk to your Rapsodo MLM2PRO (Bluetooth, Wi-Fi + Bluetooth, or a USB cable), how to set each one up step by step, and how to keep the connection rock solid.
 
 You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**. It is saved as soon as you pick it. While the unit is connected or connecting, the app first asks **Switch now?** because the switch disconnects it; while it is not, the switch happens at once.
 
-## The Two Modes in Plain English
+## The Modes in Plain English
+
+There are three modes. The table compares the two wireless ones; **USB Cable (Full Features)** gives you the same full features as Wi-Fi over a cable (see **Option 3** below).
 
 | | Bluetooth Only (3rd-Party) | Wi-Fi + Bluetooth (Full Features) |
 | --- | --- | --- |
@@ -20,7 +22,7 @@ You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**
 **Which should I pick?**
 
 - Pick **Bluetooth Only (3rd-Party)** if you just want shots in your simulator with the least setup, or you play somewhere without Wi-Fi.
-- Pick **Wi-Fi + Bluetooth (Full Features)** if you want the alignment camera, the level readout, and video replays of your shots, and your MLM2PRO runs firmware 3.x or 4.x. Inside it, **Wi-Fi Mode** decides whether the unit joins your router (**Home Wi-Fi**) or runs its own hotspot that your computer joins (**Direct Connect**).
+- Pick **Wi-Fi + Bluetooth (Full Features)** if you want the alignment camera, the level readout, and video replays of your shots, and your MLM2PRO runs firmware 3.x, 4.x or 6. Inside it, **Wi-Fi Mode** decides whether the unit joins your router (**Home Wi-Fi**) or runs its own hotspot that your computer joins (**Direct Connect**).
 
 ## Do I Need to Sign In to a Rapsodo Account?
 
@@ -97,9 +99,17 @@ If you see **WI-FI SETUP NEEDED, OPEN SETTINGS**, the app reached the unit by Bl
 
 **Step 4: Align (optional) and play**
 
-- As long as **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**; it is by default), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready: the unit stays disarmed until you press **ARM** or your simulator asks for it (a simulator ready that arrived while the window waited is honoured at Start Session). See [Video Replays & Alignment](video-and-alignment.md).
+- As long as **Require Alignment Before Session** is on (**Settings** -> **Replay & Videos**; it is by default), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready: the unit stays disarmed until you press **ARM** or your simulator asks for it (a simulator ready that arrived while the window waited is honoured at Start Session). See [Video Replays & Alignment](video-and-alignment.md).
 - The unit connects **disarmed**. It gets ready when your simulator asks for it (as soon as you are in a round) or when you click **ARM**.
 - The card's status always follows the unit's confirmed state: it reads **READY** when the unit confirms an ARM — whether that confirmation arrives as the unit's own ack or as its periodic status broadcast, if the ack is ever lost — and back to **DISARMED** when the unit disarms. Pressing **ARM** while the Alignment window waits ends its *align* status at once, instead of leaving it until the ack.
+
+## Option 3: USB Cable (Full Features)
+
+Plug a **data-capable USB-C cable** from the unit's USB-C port to your computer, pick **USB Cable (Full Features)** as the **Connection Mode**, and connect. The unit serves a network link over the cable, so there is no Bluetooth pairing and no Wi-Fi setup. You get the same features as Wi-Fi mode: alignment camera, level readout and shot video replays (these need FFmpeg).
+
+## Firmware 6
+
+On firmware 6 the app opens an **Alignment** window of its own and a ball video popup. Both cameras can be used while the unit is armed (for example to place the ball). Alignment never arms the unit. Firmware 3.x and 4.x behave differently: no video while the unit is armed.
 
 ## Direct Connect (MLM2PRO Hotspot)
 
@@ -164,9 +174,9 @@ After you click **Disconnect**, the app leaves the unit alone until you click **
 | **Show Ball Position While Placing the Ball** | Keeps a small window open while the unit waits for the ball. It shows which way to move the ball, and closes a few seconds after the ball is ready. |
 | **Ignore Full Shots Without Spin** | A full shot without spin is usually a misread and flies far too long. Off by default. Putts are always sent. |
 
-The Home does not send club speed, so it is shown as 0. Club path, face angle, angle of attack and loft need a mark on the club: the club marker on the Home, the shaft sticker on the Omni. With **Putting** enabled, putts come from the putting camera and the unit's own putt readings are ignored.
+The Home does not send club speed, so it is shown as 0. Club path, face angle, angle of attack and loft need a mark on the club: the club marker on the Home, the shaft sticker on the Omni. With **Enable Webcam Putting** on, putts come from the putting camera and the unit's own putt readings are ignored.
 
-**Reporting a problem:** set **Settings** -> **Debug** -> **Log Level** to **Trace**, repeat the problem, and attach **appLog.log** to your report. It then contains every message exchanged with the unit.
+**Reporting a problem:** set **Settings** -> **Diagnostics** -> **Log file** card -> **Log Level** to **Trace**, repeat the problem, and attach **appLog.log** to your report. It then contains every message exchanged with the unit.
 
 ## Rapsodo MLM2XPRO (Experimental)
 
@@ -216,7 +226,7 @@ A unit that asks for Rapsodo's online activation cannot be used yet. Compare the
 
 Nobody here has an MLM2XPRO, so the trace log is how the modes get debugged remotely. Please do this:
 
-1. Set **Settings** -> **Debug** -> **Log Level** to **Trace**. Everything below happens at this level. While Trace is on, restarting the app keeps the previous log (it is backed up under `logs/` and included in the export), so a crash or a restart does not lose the evidence.
+1. Set **Settings** -> **Diagnostics** -> **Log file** card -> **Log Level** to **Trace**. Everything below happens at this level. While Trace is on, restarting the app keeps the previous log (it is backed up under `logs/` and included in the export), so a crash or a restart does not lose the evidence.
 2. Connect, hit **3 shots**, and if a video is announced, let it download.
 3. Use the app's **log export** (the zip it offers) and send it. It contains `appLog.log` and, if you ticked it, `Settings.json` — the settings in there hold only coded values; the log holds no Wi-Fi name or password, keys, tokens, full serials, MAC addresses or home addresses (a home address keeps its last number only; the unit's USB-link address and `192.168.35.1` are logged in full).
 4. For **USB mode** also send:

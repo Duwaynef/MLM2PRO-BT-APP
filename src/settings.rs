@@ -260,8 +260,8 @@ impl<'de> Deserialize<'de> for DesignStyle {
     }
 }
 
-/// How the desktop's pages are arranged. Only `Classic` is drawn so far; the
-/// others are stored and offered so the layouts can arrive one at a time.
+/// How the desktop's pages are arranged: Classic, Cockpit Command, Canvas
+/// Studio or Range HUD (all four are drawn).
 /// Unknown values load as the default.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq, Hash)]
 pub enum UiLayout {

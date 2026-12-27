@@ -864,7 +864,7 @@ const FFMPEG_NOTICES: [&str; 2] = ["FFMPEG-LICENSE.txt", "FFMPEG-COPYING.txt"];
 /// folder's. Known names only, so an update never deletes or touches
 /// anything else in the folder.
 const HELP_TOP: [&str; 2] = ["README.md", "LICENSE.txt"];
-const HELP_DOCS: [&str; 15] = [
+const HELP_DOCS: [&str; 16] = [
     "install-windows.md",
     "install-macos.md",
     "install-linux.md",
@@ -879,6 +879,7 @@ const HELP_DOCS: [&str; 15] = [
     "troubleshooting.md",
     "shot-optimizer.md",
     "update-from-phone.md",
+    "STATUS_API.md",
     "contrast.md",
 ];
 
@@ -1243,7 +1244,7 @@ mod tests {
             "the Help window shows {:?}, HELP_DOCS refreshes {:?}",
             help, HELP_DOCS
         );
-        assert_eq!(shipped.len(), 15, "the release ships fifteen docs");
+        assert_eq!(shipped.len(), 16, "the release ships sixteen docs");
     }
 
     fn release(tag: &str) -> GitHubRelease {

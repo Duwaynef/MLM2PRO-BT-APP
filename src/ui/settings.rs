@@ -1199,13 +1199,18 @@ fn render_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         "",
     );
     let mut layout = live_app.ui_layout;
-    let (_, slot) = setting_row(ui, "Layout:", |ui| {
+    let (layout_row, slot) = setting_row(ui, "Layout:", |ui| {
         combo(ui, "ui_layout", layout.label(), form::MENU_WIDTH, |ui| {
             for option in crate::settings::UiLayout::ALL {
                 ui.selectable_value(&mut layout, option, option.label());
             }
-        });
+        })
     });
+    layout_row.on_hover_text(
+        "How the main window is arranged: Classic, Cockpit Command, Canvas Studio \
+         or Range HUD. In Classic, Alignment, Shot Replays and Putting Cam open \
+         as popup windows; in the others they are pages with a pop-out button.",
+    );
     if layout != live_app.ui_layout {
         change_with_undo(app, |s| {
             s.application_settings.ui_layout = layout;
@@ -2033,7 +2038,8 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 "A read-only feed for other apps on your network: the state of \
                  the simulator, the launch monitor and putting, and the last \
                  shot. No pairing, no login and nothing personal in it. Only \
-                 served while the page itself is on.",
+                 served while the page itself is on. The addresses and fields \
+                 are described in the Help page \"Status API\".",
             )
             .changed()
         {

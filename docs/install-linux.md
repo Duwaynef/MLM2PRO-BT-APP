@@ -111,6 +111,10 @@ chmod +x mlm2pro-bt-app
 
 Running from a terminal is also a great way to see messages if something goes wrong.
 
+## First-Time Setup Window
+
+On the first start the app opens a **First-Time Setup** window. Pick your launch monitor brand, model and (for Rapsodo) connection mode, then **Save**. Closing the window with the X changes nothing. You can change all of this later in **Settings** -> **Launch Monitor**.
+
 ## Step 6: Add a Menu Entry and Icon (Optional)
 
 This gives you a proper app-menu entry and the correct taskbar icon on Wayland.

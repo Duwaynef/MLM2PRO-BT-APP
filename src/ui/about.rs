@@ -43,6 +43,7 @@ pub enum HelpPage {
     Tablet,
     ShotOptimizer,
     UpdateFromPhone,
+    StatusApi,
     Contrast,
     FairPlay,
     Troubleshooting,
@@ -61,7 +62,7 @@ struct DocPage {
     source: &'static str,
 }
 
-const DOCS: [DocPage; 17] = [
+const DOCS: [DocPage; 18] = [
     DocPage {
         page: HelpPage::Overview,
         label: "Overview",
@@ -141,6 +142,12 @@ const DOCS: [DocPage; 17] = [
         source: include_str!("../../docs/update-from-phone.md"),
     },
     DocPage {
+        page: HelpPage::StatusApi,
+        label: "Status API",
+        path: "docs/STATUS_API.md",
+        source: include_str!("../../docs/STATUS_API.md"),
+    },
+    DocPage {
         page: HelpPage::Contrast,
         label: "Contrast",
         path: "docs/contrast.md",
@@ -194,6 +201,7 @@ const NAV_GROUPS: [(&str, &[HelpPage]); 5] = [
             HelpPage::Tablet,
             HelpPage::ShotOptimizer,
             HelpPage::UpdateFromPhone,
+            HelpPage::StatusApi,
             HelpPage::Contrast,
         ],
     ),
