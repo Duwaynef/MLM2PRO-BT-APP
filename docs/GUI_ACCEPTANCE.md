@@ -11,7 +11,7 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 - The main bar (top or side) of every layout shows LM, SIM and Webcam Putting as name + coloured status, the same look as Classic's main bar. Clicking one opens the same card popup as Classic, with all its commands. Nothing covers or hides the name or status.
 - When a layout collapses its bar or rail, the LM and SIM status icons stay visible.
 - Settings opens the Settings page (never a menu); Help is reachable from the bar. Layout options live on the Settings page, never in a separate popup settings window.
-- Shot Replays, Alignment and Putting Cam open inside the main window as tabs, each with a pop-out button (the pop-out shows the same content). Settings and Help look like part of the app.
+- Shot Replays, Alignment and Putting Cam open inside the main window as tabs, each with a pop-out button (the pop-out shows the same content), in every layout except Classic. Classic opens them as their own popup windows by design (src/ui/mod.rs `inline_layout`). Settings and Help look like part of the app.
 - Home is customizable from the same layouts and cards as the full-size Last Shot window; one card list serves every layout.
 
 ## Window chrome
