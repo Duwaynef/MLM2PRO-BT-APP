@@ -8,6 +8,7 @@ mod ble;
 mod crash;
 mod external;
 mod flight_path;
+mod headless_camera;
 mod impact_overlay;
 mod launch_monitor;
 mod log_export;
@@ -73,6 +74,8 @@ struct CliOptions {
     disconnect_only: bool,
     arm: bool,
     disarm: bool,
+    /// `--camera <0|1>` (test option): camera ids to start during a headless run.
+    cameras: Vec<u8>,
     timeout_secs: u64,
     /// Scripted live-test sequence (`--sequence`).
     sequence: Option<sequence::SequencePlan>,
@@ -119,6 +122,11 @@ Headless flags:
                          (default: 35, or 1200 with --sequence)
   --arm                  Send the same ARM command as the GUI button once connected
   --disarm               Send the same DISARM command 10s after ARM (implies --arm)
+  --camera <0|1>         TEST OPTION: start camera stream 0 (RS) and/or 1 (GS), also a
+                         list \"0,1\" or repeated. Starts once disarmed; with --arm
+                         again once armed, with --disarm again after the disarm;
+                         logs started WxH@fps or the refusal, then stops it. FW 4.x:
+                         camera 1 is skipped while armed (9034). Nothing is recorded.
   --disconnect-only      Just disconnect cleanly and exit (resets stale sessions)
   --sequence <plan>      Run scripted mode/step live tests in one process
                          Plan: \"mode:step,step,...;mode:...\"
@@ -201,6 +209,7 @@ where
         disconnect_only: false,
         arm: false,
         disarm: false,
+        cameras: Vec::new(),
         timeout_secs: DEFAULT_HEADLESS_TIMEOUT_SECS,
         sequence: None,
         step_timeout_secs: None,
@@ -255,6 +264,12 @@ where
                 ble::bond_policy::BondPolicy::parse(value.as_ref())
                     .map_err(|e| format!("--ble-bond-policy: {e}"))?;
                 opts.ble_bond_policy = Some(value.as_ref().to_string());
+            }
+            "--camera" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--camera requires 0, 1 or a list like 0,1".to_string())?;
+                headless_camera::parse_camera_ids(value.as_ref(), &mut opts.cameras)?;
             }
             "--disarm" => {
                 opts.arm = true;
@@ -388,8 +403,14 @@ where
         }
     }
 
-    if !opts.headless && (opts.arm || opts.disarm || timeout_specified) {
-        return Err("headless flags (--arm, --disarm, --timeout) require --headless".to_string());
+    if !opts.headless && (opts.arm || opts.disarm || timeout_specified || !opts.cameras.is_empty())
+    {
+        return Err(
+            "headless flags (--arm, --disarm, --camera, --timeout) require --headless".to_string(),
+        );
+    }
+    if opts.sequence.is_some() && !opts.cameras.is_empty() {
+        return Err("--camera cannot be combined with --sequence".to_string());
     }
     if opts.step_timeout_secs.is_some() && opts.sequence.is_none() {
         return Err("--step-timeout requires --sequence".to_string());
@@ -570,9 +591,11 @@ fn run_headless(
             return !cancelled && sequence::all_passed(&records) && shutdown_ok;
         }
 
+        let opts_cameras_empty = opts.cameras.is_empty();
         ctx.send(MonitorCommand::Connect);
 
         let driver_ctx = ctx.clone();
+        let (opt_arm, opt_timeout) = (opts.arm, opts.timeout_secs);
         let driver = tokio::spawn(async move {
             while driver_ctx
                 .monitor_status()
@@ -583,7 +606,9 @@ fn run_headless(
             driver_ctx.logger.info("HEADLESS: link up");
             tokio::time::sleep(HEADLESS_POST_CONNECT_SETTLE).await;
 
-            if opts.arm {
+            if !opts.cameras.is_empty() {
+                run_camera_steps(&driver_ctx, &opts).await;
+            } else if opts.arm {
                 driver_ctx.send(MonitorCommand::Arm(ArmIntent::User));
                 driver_ctx.logger.info("HEADLESS: ARM sent");
                 if opts.disarm {
@@ -602,24 +627,26 @@ fn run_headless(
         });
         let driver_abort = driver.abort_handle();
 
-        let driver_ok =
-            match tokio::time::timeout(Duration::from_secs(opts.timeout_secs), driver).await {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => {
-                    ctx.logger
-                        .error(format!("HEADLESS: driver task failed: {e}"));
-                    false
-                }
-                Err(_) => {
-                    // Abort the driver so it cannot send Arm/Disarm after Shutdown.
-                    driver_abort.abort();
-                    ctx.logger
-                        .info(format!("HEADLESS: {}s timeout reached", opts.timeout_secs));
-                    // Timeout is expected when idling without --arm.
-                    !opts.arm
-                }
-            };
+        let driver_ok = match tokio::time::timeout(Duration::from_secs(opt_timeout), driver).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                ctx.logger
+                    .error(format!("HEADLESS: driver task failed: {e}"));
+                false
+            }
+            Err(_) => {
+                // Abort the driver so it cannot send Arm/Disarm after Shutdown.
+                driver_abort.abort();
+                ctx.logger
+                    .info(format!("HEADLESS: {}s timeout reached", opt_timeout));
+                // Timeout is expected when idling without --arm.
+                !opt_arm
+            }
+        };
 
+        if !opts_cameras_empty {
+            ctx.send(MonitorCommand::StopAllCameraStreams);
+        }
         ctx.send(BackendCommand::Shutdown);
         let shutdown_ok = join_backend_shutdown(&ctx, backend_handle, "HEADLESS").await;
         driver_ok && shutdown_ok
@@ -631,6 +658,40 @@ fn run_headless(
     } else {
         1
     }
+}
+
+/// The `--camera` run: camera probes between the arm steps, in the order
+/// `headless_camera::plan` gives. Armed probes wait for the unit's confirmation.
+async fn run_camera_steps(ctx: &SharedContext, opts: &CliOptions) {
+    use headless_camera::{Phase, Step};
+    for step in headless_camera::plan(opts.arm, opts.disarm) {
+        match step {
+            Step::Probe(phase) => {
+                if phase == Phase::Armed {
+                    for _ in 0..40 {
+                        let armed = ctx
+                            .monitor_status()
+                            .is_some_and(|s| s.armed && !s.arm_unconfirmed);
+                        if armed {
+                            break;
+                        }
+                        tokio::time::sleep(HEADLESS_POLL_INTERVAL).await;
+                    }
+                }
+                headless_camera::probe(ctx, &opts.cameras, phase).await;
+            }
+            Step::Arm => {
+                ctx.send(MonitorCommand::Arm(ArmIntent::User));
+                ctx.logger.info("HEADLESS: ARM sent");
+            }
+            Step::Disarm => {
+                ctx.send(MonitorCommand::Disarm);
+                ctx.logger.info("HEADLESS: DISARM sent");
+                tokio::time::sleep(HEADLESS_POST_DISARM_SETTLE).await;
+            }
+        }
+    }
+    ctx.send(MonitorCommand::StopAllCameraStreams);
 }
 
 /// Await the backend task's ordered shutdown within `SHUTDOWN_JOIN_TIMEOUT`,
@@ -1001,6 +1062,13 @@ mod tests {
         let disc = parse_cli_args_from(["--disconnect-only"]).unwrap().unwrap();
         assert!(disc.headless && disc.disconnect_only);
 
+        let cam = parse_cli_args_from(["--headless", "--camera", "0,1", "--camera", "1", "--arm"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cam.cameras, [0, 1]);
+        assert!(parse_cli_args_from(["--camera", "0"]).is_err());
+        assert!(parse_cli_args_from(["--headless", "--camera", "3"]).is_err());
+        assert!(parse_cli_args_from(["--headless", "--camera"]).is_err());
         let seq = parse_cli_args_from(["--sequence", "ble:connect,arm,disarm,disconnect"])
             .unwrap()
             .unwrap();
