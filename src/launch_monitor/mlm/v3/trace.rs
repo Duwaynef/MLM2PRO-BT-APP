@@ -1600,6 +1600,35 @@ mod tests {
             .contains("M2X00E2ETEST01"));
     }
 
+    /// The 2026-12-27 log showed the real incident token in the raw RX
+    /// FileReady line while the step line showed a pseudonym. Both lines go
+    /// through the one funnel and carry the same pseudonym.
+    #[test]
+    fn the_file_ready_token_has_one_pseudonym_in_the_rx_and_step_lines() {
+        let (logger, path, _guard) = file_logger("filetoken");
+        let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
+        let file = "/userdata/incident/23122026_062519/MLM2_2c853156_23122026_062519_sentry.zip";
+        let value = serde_json::json!({"Data":{"Data":{},"DeviceFilePath":file,
+            "FileType":4,"ShotNumber":0,"evtID":9055},"DeviceID":0,"EventID":9055});
+        let payload = serde_json::to_vec(&value).unwrap();
+        trace.message(&Message {
+            direction: "RX",
+            id: 9055,
+            name: "APIEvent::FileReady",
+            seq: 0,
+            payload: &payload,
+            decoded: Some(&value),
+            reply_ms: None,
+        });
+        trace
+            .with_tag(TAG_FILE)
+            .log(LogLevel::Trace, &format!("step 11: OK ({file} (unknown type))"));
+        let text = read(&logger, &path);
+        assert!(!text.contains("2c853156"), "the token leaked: {text}");
+        let pseudo = pseudonym("2c853156");
+        assert_eq!(text.matches(&pseudo).count(), 2, "{text}");
+    }
+
     #[test]
     fn a_long_payload_is_checked_before_the_display_cut() {
         let (logger, path, _guard) = file_logger("cut");
