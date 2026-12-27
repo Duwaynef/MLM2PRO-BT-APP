@@ -6603,6 +6603,39 @@ mod tests {
         );
     }
 
+    /// Separate window-test pass for the first-time setup window: the other
+    /// window tests run with `FirstRunSetupDone` set, because the window's
+    /// backdrop takes every click behind it. This pass opens it the way a
+    /// fresh install does and draws it at every size the resize tests use,
+    /// so nothing of it is cut off at any size (TC-GUI11).
+    #[test]
+    fn first_run_setup_window_opens_with_fresh_settings() {
+        let mut test = WindowTest::new("first-run-window");
+        test.open_first_run_setup();
+        for (width, height) in SIZES {
+            test.resize(width, height);
+            let (size, texts) = test.window(MAIN);
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for needle in [first_run_setup::TITLE, "Save", "×"] {
+                let drawn = texts
+                    .iter()
+                    .find(|d| d.text == needle)
+                    .unwrap_or_else(|| panic!("{needle:?} is drawn at {width}x{height}"));
+                assert!(
+                    window.contains_rect(drawn.rect),
+                    "{needle:?} at {width}x{height}: {:?} in {window:?}",
+                    drawn.rect
+                );
+            }
+        }
+        assert_eq!(
+            test.failures.get(),
+            0,
+            "unexpected window failures: {}",
+            test.failures.get()
+        );
+    }
+
     /// What the tests call the main window.
     const MAIN: &str = "main";
 
@@ -6726,6 +6759,20 @@ mod tests {
             for _ in 0..6 {
                 self.draw();
             }
+        }
+
+        /// Opens the first-time setup window the way a fresh install leaves
+        /// it: `FirstRunSetupDone` false, so the window opens at startup.
+        /// The other window tests run with the flag set (`new`), because the
+        /// window's backdrop takes every click on the page behind it; the
+        /// tests that need it open it here instead.
+        fn open_first_run_setup(&mut self) {
+            self.ctx.update_settings(|s| {
+                s.application_settings.first_run_setup_done = false;
+            });
+            self.app.first_run_setup =
+                first_run_setup::FirstRunSetup::for_settings(&self.ctx.get_settings());
+            assert!(self.app.first_run_setup.open, "the flag opens the window");
         }
 
         /// One more frame at the given input time and with these events.
@@ -9492,7 +9539,8 @@ mod tests {
     /// Nothing may be cut off at the sides of any window, whatever its size:
     /// with every setting changed (every restore button visible), in every
     /// connection mode and on every monitor, with the questions and the text
-    /// fields' Save and Cancel buttons shown.
+    /// fields' Save and Cancel buttons shown, and with the first-time setup
+    /// window open over the page.
     #[test]
     fn every_window_fits_its_content_at_any_size() {
         let mut test = WindowTest::with_shots("fits");
@@ -9507,6 +9555,11 @@ mod tests {
             s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
             s.application_settings.ui_scale_percent = 100;
         });
+        // The first-time setup window, as a fresh install leaves it open, so
+        // the resize check covers it too: it is a modal inside the main
+        // window, not a sub-window of its own, and it stays open over every
+        // page, monitor and mode below.
+        test.open_first_run_setup();
         let mut problems = Vec::new();
         for page in [ActivePage::Home, ActivePage::Settings, ActivePage::Help] {
             test.app.page = page;
