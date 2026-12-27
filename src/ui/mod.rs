@@ -1520,14 +1520,13 @@ impl eframe::App for AppShell {
         // has worked, and its evidence files go.
         self.ctx.finish_update_restart();
         let ui_state = self.ctx.snapshot();
-        // An update installation or a requested exit is never held up by
-        // unsaved text: it is discarded.
+        // A requested exit (also the one an installed update sets) is never
+        // held up by unsaved text: it is discarded. A running download or
+        // installation is no exit: closing then would end the install task
+        // before the new version is in place, and nothing would restart.
         self.sync_tray(egui_ctx, &ui_state);
         let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
-        let forced_exit = ui_state.should_exit
-            || ui_state.update_install_state.is_installing()
-            || tray_quit
-            || self.power_off_requested;
+        let forced_exit = ui_state.should_exit || tray_quit || self.power_off_requested;
         let hides = tray::hides_to_tray(
             &ui_state.settings.application_settings,
             self.tray.as_ref().is_some_and(|t| t.is_active()),
@@ -11758,7 +11757,24 @@ mod tests {
             root.commands.contains(&egui::ViewportCommand::Close)
         };
         assert!(!closes());
-        ctx.update_ui(|ui| ui.should_exit = true);
+        // Downloading, checking and installing keep the window: the install
+        // task has to finish before the app may go.
+        for state in [
+            UpdateInstallState::Downloading {
+                downloaded: 1,
+                total: Some(10),
+            },
+            UpdateInstallState::Verifying,
+            UpdateInstallState::Installing,
+        ] {
+            ctx.update_ui(|ui| ui.update_install_state = state.clone());
+            assert!(!closes(), "closed while {state:?}");
+        }
+        // The installed update sets Restarting and the exit together.
+        ctx.update_ui(|ui| {
+            ui.update_install_state = UpdateInstallState::Restarting;
+            ui.should_exit = true;
+        });
         assert!(closes());
     }
 
