@@ -156,6 +156,10 @@ struct XproOpts {
     /// Arm itself again (`2007`, no `10004`) right after every disarm, the
     /// way the FW 6.0.9 unit did in the 2026-12-24 live loop.
     rearm_after_disarm: bool,
+    /// Toggle itself at session start, the way the FW 6.0.9 unit did in the
+    /// 2026-12-26 live Wi-Fi run: 2008, 2008, 2007, 2008, 2008, 2008 right
+    /// after `StartSession`, with no Arm/Disarm sent.
+    self_arm_at_start: bool,
 }
 
 /// What the scripted unit records.
@@ -432,6 +436,15 @@ async fn run_xpro_device(
                                 )),
                                 10002 | 10003 => {
                                     out_events.push(result(number, 0, Value::Null));
+                                    if id == 10002 && opts.self_arm_at_start {
+                                        for (code, name) in [
+                                            (2008, "APIEvent::DeviceDisarmed"),
+                                            (2008, "APIEvent::DeviceDisarmed"),
+                                            (2007, "APIEvent::DeviceArmed"),
+                                        ] {
+                                            out_events.push(event(code, name, Value::Null));
+                                        }
+                                    }
                                 }
                                 1003 if opts.unsupported_disconnect => {
                                     out_events.push(event(
@@ -1457,11 +1470,12 @@ async fn after_the_post_shot_2008_the_lan_session_arms_again_for_shot_2() {
     h.stop().await;
 }
 
-/// The 2026-12-24 live loop: a unit that arms itself again after every
-/// disarm. One intent, one DisarmDevice: the session never repeats it, and
-/// says once (rate-limited) that the unit armed itself.
+/// The 2026-12-24 live loop, with the 2026-12-26 FW 6 self-arm rule: a unit
+/// that arms itself again after every disarm gets a rate-limited Disarm
+/// (one per 5 s, five in a row at most), never one per event. (Before, the
+/// session sent exactly one and only logged; the app state was wrong.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_unit_that_rearms_itself_gets_exactly_one_disarm() {
+async fn a_unit_that_rearms_itself_gets_a_rate_limited_disarm_never_a_loop() {
     let mut h = Harness::start(
         "rearm-loop",
         XproOpts {
@@ -1479,18 +1493,48 @@ async fn a_unit_that_rearms_itself_gets_exactly_one_disarm() {
     wait_until_command(&h, 10004, 15).await;
     h.shared.set_armed(false);
     wait_until_command(&h, 10005, 15).await;
-    wait_until_text(&h, "armed itself (not requested); leaving it as is", 15).await;
-    // Long enough for the old loop to have disarmed several times.
+    wait_until_text(&h, "armed itself (not requested); disarming", 15).await;
+    // Long enough for the old loop to have disarmed several times: the
+    // gap allows one more within 8 s, never a storm.
     tokio::time::sleep(Duration::from_secs(8)).await;
-    assert_eq!(h.log().count(10005), 1, "{:?}", h.log().ids());
+    let disarms = h.log().count(10005);
+    assert!((1..=3).contains(&disarms), "{disarms} {:?}", h.log().ids());
     assert_eq!(h.log().count(10004), 1, "{:?}", h.log().ids());
-    let text = h.log_text();
-    assert_eq!(
-        text.matches("Disarm sent by the session (desired: disarmed)")
-            .count(),
-        1,
-        "{text}"
-    );
+    h.stop().await;
+}
+
+/// The 2026-12-26 live Wi-Fi run (FW 6.0.9): the unit toggles itself at
+/// session start (2008, 2008, 2007, 2008 ...), no ARM was sent and disarmed
+/// is wanted: exactly one Disarm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unit_that_arms_itself_at_session_start_gets_one_disarm() {
+    let mut h = Harness::start(
+        "self-arm-start",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            self_arm_at_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10007, 15).await;
+    // The alignment window's camera opens the session (StartSession), with
+    // no ARM: that is where the unit toggles itself.
+    let commands = h.commands.clone().expect("a running connection");
+    commands
+        .send(super::link::LinkCommand::Camera {
+            start: true,
+            camera_id: 0,
+        })
+        .unwrap();
+    wait_until_command(&h, 10002, 15).await;
+    wait_until_command(&h, 10005, 15).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(h.log().count(10005), 1, "{:?}", h.log().ids());
+    assert_eq!(h.log().count(10004), 0, "{:?}", h.log().ids());
     h.stop().await;
 }
 

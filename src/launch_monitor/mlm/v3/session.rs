@@ -9,6 +9,7 @@ use super::protocol::{
     self, event, BallAlignment, BallPosition, ClubParameters, Command, CommandResult, DeviceInfo,
     DeviceParams, ShotParameters, Tilt,
 };
+use crate::launch_monitor::mlm::self_arm::{self, SelfArmAction, SelfArmGuard};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -259,6 +260,12 @@ pub struct Session {
     intent: Option<ArmIntent>,
     /// When the "unit did it by itself" line was last written.
     last_self_note: Option<Instant>,
+    /// The rate limit for disarming a unit that arms itself while disarmed
+    /// is wanted ([`crate::launch_monitor::mlm::self_arm`]).
+    self_arm: SelfArmGuard,
+    /// The unit armed itself inside the gap: ask again when it has passed,
+    /// if it is still armed.
+    self_arm_recheck: bool,
     /// The unit told us it went to sleep (event 2010) or is switching off
     /// (2011). Cleared by any command it accepts, by `2007`/`2001` showing
     /// it up, and when the wake goes out.
@@ -399,6 +406,8 @@ impl Session {
                 phase: IntentPhase::Todo { attempt: 1 },
             }),
             last_self_note: None,
+            self_arm: SelfArmGuard::default(),
+            self_arm_recheck: false,
             sleeping: false,
             query_sleep: false,
             sleep_queried: false,
@@ -521,6 +530,9 @@ impl Session {
     /// unit's own doing: logged (at most every [`SELF_NOTE_GAP`]) and left
     /// as it is.
     fn unit_changed(&mut self, armed: bool, after_shot: bool, now: Instant) {
+        if !armed {
+            self.self_arm.unit_disarmed(now);
+        }
         if self.confirm_intent(armed) {
             return;
         }
@@ -537,6 +549,12 @@ impl Session {
         }) {
             return;
         }
+        // A FW 6 unit that arms itself while disarmed is wanted gets a
+        // rate-limited Disarm; a user/simulator ARM (`desired.armed`) wins.
+        if armed && !self.desired.armed {
+            self.decide_self_arm(now);
+            return;
+        }
         if self
             .last_self_note
             .is_some_and(|at| now.saturating_duration_since(at) < SELF_NOTE_GAP)
@@ -548,6 +566,24 @@ impl Session {
             "unit {} itself (not requested); leaving it as is",
             if armed { "armed" } else { "disarmed" }
         ));
+    }
+
+    /// The unit is armed and disarmed is wanted: Disarm now, wait for the gap
+    /// (the unit sends no periodic state here, so [`Self::tick`] asks again),
+    /// or give up after the cap.
+    fn decide_self_arm(&mut self, now: Instant) {
+        self.self_arm_recheck = false;
+        match self.self_arm.unit_armed_itself(now) {
+            SelfArmAction::Disarm => {
+                self.note("unit armed itself (not requested); disarming");
+                self.start_intent(false);
+            }
+            SelfArmAction::Wait => self.self_arm_recheck = true,
+            SelfArmAction::GiveUp => self
+                .notes
+                .push((true, self_arm::GIVE_UP_WARNING.to_string())),
+            SelfArmAction::Quiet => {}
+        }
     }
 
     /// The intent's command was refused for good: no retry.
@@ -587,6 +623,10 @@ impl Session {
             want,
             phase: IntentPhase::Sent { at: now, attempt },
         });
+        if !want && attempt == 1 {
+            // Every Disarm counts against the self-arm cap and gap.
+            self.self_arm.note_sent(now);
+        }
         if attempt == 1 {
             self.note(if want {
                 "Arm sent by the session (desired: armed)"
@@ -800,6 +840,9 @@ impl Session {
             self.held = false;
         }
         let changed = asked_again || desired.armed != self.desired.armed;
+        if changed {
+            self.self_arm.reset();
+        }
         let want = desired.armed;
         self.desired = desired;
         // One command per intent: only a change of what is wanted (or the
@@ -1566,6 +1609,30 @@ impl Session {
             })
             .collect();
         self.intent_timeout(now, &mut out);
+        if self.self_arm_recheck {
+            if self.armed && !self.desired.armed {
+                // Only once nothing of ours is on its way.
+                if self
+                    .intent
+                    .is_none_or(|i| matches!(i.phase, IntentPhase::Done | IntentPhase::Stopped))
+                {
+                    self.decide_self_arm(now);
+                    out.extend(
+                        std::mem::take(&mut self.notes)
+                            .into_iter()
+                            .map(|(warn, text)| {
+                                if warn {
+                                    Output::Warn(text)
+                                } else {
+                                    Output::Info(text)
+                                }
+                            }),
+                    );
+                }
+            } else {
+                self.self_arm_recheck = false;
+            }
+        }
         // The Bluetooth auth stopped before the link task ran (no forms
         // prepared): the notice goes out through the stream like every other,
         // and the attempt ends with it.
@@ -3263,11 +3330,13 @@ mod tests {
         );
     }
 
-    /// (b) The 2026-12-24 loop: after the one Disarm the unit re-arms itself
-    /// every 270 ms for 60 s of session time; there is exactly one
-    /// DisarmDevice, and the "armed itself" line is rate-limited.
+    /// (b) The 2026-12-24 loop: the unit re-arms itself every 270 ms for 60 s
+    /// of session time. FW 6 self-arm rule (2026-12-26): a rate-limited
+    /// Disarm each time (at most one per 5 s), at most five in a row, then
+    /// one warning and nothing more. Before this the session sent exactly
+    /// one and only logged; the unit's real state was wrong in the UI.
     #[test]
-    fn a_unit_that_rearms_itself_after_a_disarm_gets_exactly_one_disarm() {
+    fn a_unit_that_rearms_itself_after_a_disarm_is_disarmed_rate_limited_then_left() {
         let mut talk = Talk::new(desired());
         talk.run();
         let mut wanted = desired();
@@ -3277,37 +3346,62 @@ mod tests {
         assert!(talk.session.is_armed());
         wanted.armed = false;
         talk.session.set_desired(wanted);
-        let mut disarms = 0;
+        let mut disarm_at: Vec<u64> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
-        for _ in 0..(60_000 / 270) {
+        for i in 0..(60_000 / 270) {
             if let Some(command) = talk.sent() {
                 if command["CommandID"] == 10005 {
-                    disarms += 1;
+                    disarm_at.push(i * 270);
                     talk.answer(&command, 0, Value::Null);
                     talk.receive(&fixtures::event(2008, Value::Null));
+                    // The unit arms itself again right after every disarm.
+                    talk.receive(&fixtures::event(2007, Value::Null));
                 }
             }
-            talk.receive(&fixtures::event(2007, Value::Null));
             notes.extend(lines(&talk.wait(270)));
-            // The unit disarms and re-arms itself again and again.
+            // ... and again by itself, in between.
             talk.receive(&fixtures::event(2008, Value::Null));
+            talk.receive(&fixtures::event(2007, Value::Null));
         }
-        assert_eq!(disarms, 1, "one command for the one intent");
-        let armed_itself = notes
-            .iter()
-            .filter(|t| t.as_str() == "unit armed itself (not requested); leaving it as is")
-            .count();
+        assert_eq!(
+            disarm_at.len(),
+            usize::from(self_arm::MAX_IN_A_ROW),
+            "{disarm_at:?} {notes:?}"
+        );
         assert!(
-            (1..=7).contains(&armed_itself),
-            "rate-limited to one per 10 s: {armed_itself} {notes:?}"
+            disarm_at.windows(2).all(|w| w[1] - w[0] >= 5_000),
+            "at most one Disarm per 5 s: {disarm_at:?}"
         );
         assert_eq!(
             notes
                 .iter()
-                .filter(|t| t.as_str() == "Disarm sent by the session (desired: disarmed)")
+                .filter(|t| t.as_str() == self_arm::GIVE_UP_WARNING)
                 .count(),
-            1
+            1,
+            "{notes:?}"
         );
+    }
+
+    /// A user ARM always wins: a unit that is armed while armed is wanted
+    /// never gets a Disarm, however often it reports itself armed.
+    #[test]
+    fn a_unit_armed_while_armed_is_wanted_never_gets_a_disarm() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.run();
+        for _ in 0..30 {
+            talk.receive(&fixtures::event(2008, Value::Null));
+            talk.receive(&fixtures::event(2007, Value::Null));
+            talk.wait(1_000);
+            while let Some(command) = talk.sent() {
+                assert_ne!(
+                    command["CommandID"], 10005,
+                    "no Disarm while armed is wanted"
+                );
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
     }
 
     /// (c) No confirmation within 10 s: up to three attempts in all, then a
@@ -3533,10 +3627,10 @@ mod tests {
     }
 
     /// A unit already armed when the session starts, the app wanting it
-    /// disarmed: one DisarmDevice, then nothing, even when the unit arms
-    /// itself again or reports its state again.
+    /// disarmed: one DisarmDevice at once; when the unit arms itself again
+    /// the FW 6 self-arm rule applies (one per 5 s, five in a row).
     #[test]
-    fn a_unit_armed_at_session_start_is_disarmed_once() {
+    fn a_unit_armed_at_session_start_is_disarmed_first_then_rate_limited() {
         let mut talk = Talk::new(desired());
         talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
         let (ids, notes) = run_logged(&mut talk);
@@ -3547,15 +3641,23 @@ mod tests {
         );
         assert!(notes.contains(&"Disarm sent by the session (desired: disarmed)".to_string()));
         talk.receive(&fixtures::event(2008, Value::Null));
+        // The unit arms itself again every second for 20 s (and the same
+        // session reports its state again): the FW 6 self-arm rule allows
+        // one Disarm per 5 s, so at most four more, never one per event.
+        let mut more = 0;
         for _ in 0..20 {
             talk.receive(&fixtures::event(2007, Value::Null));
-            // The same session reports its state again (a reconnect of the
-            // link): no second disarm.
             talk.receive(&params_event(protocol::DEVICE_STATE_ARMED));
             talk.wait(1_000);
-            assert!(talk.sent().is_none(), "never repeated");
+            while let Some(command) = talk.sent() {
+                if command["CommandID"] == 10005 {
+                    more += 1;
+                }
+                talk.answer(&command, 0, Value::Null);
+            }
             talk.receive(&fixtures::event(2008, Value::Null));
         }
+        assert!((1..=4).contains(&more), "rate-limited: {more}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod mlm2pro;
 pub mod mlm2xpro;
 pub mod native_format;
 pub mod profile;
+pub mod self_arm;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 pub mod tracking_mode;
