@@ -28,7 +28,7 @@ pub(super) fn connection_mode(
     edit: &mut SectionState<'_>,
 ) -> bool {
     // The Pro's own mode list (it offers Native Wi-Fi and USB with 3rd-party BLE).
-    fw6::settings_ui::connection_mode_picker(
+    let dirty = fw6::settings_ui::connection_mode_picker(
         ui,
         cx,
         edit,
@@ -39,7 +39,14 @@ pub(super) fn connection_mode(
             label: ConnectionMode::label,
         },
         &mut draft.connection_mode,
-    )
+    );
+    if let Some(text) = crate::launch_monitor::mlm2pro::mode::fw6_ble_recommendation(
+        draft.connection_mode,
+        cx.state.mlm2pro().ble_fw6_identity,
+    ) {
+        note(ui, text);
+    }
+    dirty
 }
 
 pub(super) fn connection_options(

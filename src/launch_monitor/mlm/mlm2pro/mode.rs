@@ -131,9 +131,41 @@ impl<'de> Deserialize<'de> for WifiMode {
     }
 }
 
+/// Owner-approved recommendation (2026-12-26), shown as a weak note under
+/// the Connection Mode row — never a popup, never a snackbar.
+pub const FW6_BLE_RECOMMENDATION: &str = "For an MLM2PRO on FW 6, Wi-Fi or USB is \
+     recommended. Over Bluetooth the unit cannot be disarmed from the app.";
+
+/// Whether [`FW6_BLE_RECOMMENDATION`] shows: 3rd-party BLE mode AND the
+/// known/last FW 6 identity. With the firmware unknown (no 3rd-party BLE
+/// connect yet, or an FW 4.x unit) it shows nothing.
+pub fn fw6_ble_recommendation(
+    mode: ConnectionMode,
+    fw6_identity: bool,
+) -> Option<&'static str> {
+    (mode == ConnectionMode::ThirdPartyBle && fw6_identity).then_some(FW6_BLE_RECOMMENDATION)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fw6_ble_recommendation_shows_only_on_ble_with_a_known_fw6() {
+        assert_eq!(
+            fw6_ble_recommendation(ConnectionMode::ThirdPartyBle, true),
+            Some(FW6_BLE_RECOMMENDATION)
+        );
+        assert_eq!(
+            fw6_ble_recommendation(ConnectionMode::ThirdPartyBle, false),
+            None
+        );
+        assert_eq!(
+            fw6_ble_recommendation(ConnectionMode::NativeWifi, true),
+            None
+        );
+        assert_eq!(fw6_ble_recommendation(ConnectionMode::Usb, true), None);
+    }
 
     #[test]
     fn connection_mode_roundtrips_through_its_variant_name() {

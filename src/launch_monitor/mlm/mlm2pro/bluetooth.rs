@@ -12,6 +12,7 @@ use crate::launch_monitor::mlm2pro::packets::{
 use crate::launch_monitor::mlm2pro::settings::BallType;
 use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
 use crate::launch_monitor::mlm2pro::ConnectionMode;
+use crate::launch_monitor::mlm2pro::state::Mlm2ProContext;
 use crate::logger::{redact_value, LogLevel};
 use crate::measurement::{parse_measurement_bytes, ParsedMeasurement};
 use crate::open_connect::{
@@ -797,6 +798,19 @@ impl BluetoothManager {
             crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
+        }
+
+        // FW 6 identity on this link, read-only: the V3 characteristics
+        // next to the 3rd-party ones. The legacy path stays the path; the
+        // flag only drives the Settings note recommending Wi-Fi or USB.
+        let discovered: Vec<_> = p.characteristics().into_iter().map(|c| c.uuid).collect();
+        let fw6 = crate::launch_monitor::mlm::auto::is_v3_only(&discovered);
+        self.ctx.set_ble_fw6_identity(fw6);
+        if fw6 {
+            self.ctx.logger.debug(
+                "BluetoothManager: FW 6 identity over 3rd-party BLE (V3 characteristics); \
+                 Wi-Fi or USB recommended",
+            );
         }
 
         *self.peripheral.lock().await = Some(p.clone());

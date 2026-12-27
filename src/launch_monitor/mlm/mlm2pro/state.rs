@@ -26,6 +26,10 @@ pub struct Mlm2ProState {
     /// desired state is disarmed, or it gave up disarming a unit that keeps
     /// arming itself). Never set on FW 4.x.
     pub v3_popup_blocked: bool,
+    /// The FW 6 identity (V3 characteristics next to the 3rd-party ones)
+    /// known from the last 3rd-party BLE connect. Read-only: it only drives
+    /// the Settings note recommending Wi-Fi or USB for FW 6.
+    pub ble_fw6_identity: bool,
     /// Device ARM state per the FW 4.x RDC confirmations (2007 / 2008 /
     /// `DeviceParams.State`).
     pub native_armed: bool,
@@ -74,6 +78,7 @@ impl Mlm2ProState {
             native_rhost_connected: false,
             v3_lan_connected: false,
             v3_popup_blocked: false,
+            ble_fw6_identity: false,
             native_armed: false,
             native_processing: false,
             simulator_ready_dropped: false,
@@ -165,6 +170,8 @@ pub trait Mlm2ProContext {
     /// RHost session's end does.
     fn set_v3_lan_connected(&self, connected: bool);
     fn set_v3_popup_blocked(&self, blocked: bool);
+    /// Mirror the FW 6 identity read from a 3rd-party BLE connect's GATT.
+    fn set_ble_fw6_identity(&self, fw6: bool);
     /// Mark a user-initiated disarm so automatic tilt-stream re-arm stays
     /// suppressed until the user explicitly arms or reconnects.
     fn mark_user_disarmed(&self);
@@ -262,6 +269,10 @@ impl Mlm2ProContext for SharedContext {
 
     fn set_v3_popup_blocked(&self, blocked: bool) {
         self.update_ui(|ui| ui.mlm2pro_mut().v3_popup_blocked = blocked);
+    }
+
+    fn set_ble_fw6_identity(&self, fw6: bool) {
+        self.update_ui(|ui| ui.mlm2pro_mut().ble_fw6_identity = fw6);
     }
 
     fn set_v3_lan_connected(&self, connected: bool) {

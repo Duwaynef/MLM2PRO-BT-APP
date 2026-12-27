@@ -28,6 +28,7 @@ There are three modes. The table compares the two wireless ones; **USB Cable (Fu
 
 **No sign-in happens inside this app.** It works like this instead:
 
+- For an MLM2PRO on FW 6, Wi-Fi or USB is recommended. Over Bluetooth the unit cannot be disarmed from the app.
 - **Bluetooth Only mode** uses the third-party authorization you set up in the **Rapsodo MLM2PRO mobile app**. The app reads that authorization automatically when it connects (you can see its expiry date in **Settings** -> **Third-Party Authorization**). Your computer needs an internet connection for this check.
 - **Wi-Fi + Bluetooth mode** does not use the third-party authorization at all. The first time it connects to a unit, your computer needs internet access so the app can fetch that unit's security keys. After that they are stored (encrypted) in your **Settings.json**.
 
