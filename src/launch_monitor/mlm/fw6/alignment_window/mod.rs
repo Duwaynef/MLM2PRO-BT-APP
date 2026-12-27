@@ -302,7 +302,15 @@ impl AlignmentWindowState {
     /// in the main window). A started session left `session_released` set,
     /// which keeps the cameras off; a reopened page wants its video, so the
     /// camera request is made again (once, for the shown tile).
-    pub fn prepare_open(&mut self) {
+    ///
+    /// FW 6 only (`fw6`: [`Mlm2ProState::camera_while_armed_ok`]). FW 4.x
+    /// behaves exactly as before: nothing restarts on reopen, because an
+    /// Impact request while armed makes the RDC worker disarm the unit
+    /// (`DisarmThenStart`); only the explicit "Re-align" click starts it.
+    pub fn prepare_open(&mut self, fw6: bool) {
+        if !fw6 {
+            return;
+        }
         if self.session_released {
             self.realign();
         }

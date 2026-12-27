@@ -9,6 +9,7 @@ use super::alignment_window::{
     self, set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome,
 };
 use crate::launch_monitor::mlm::fw6;
+use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView as _;
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::{EmbeddedNav, EmbeddedPage, MonitorUiContext, SectionState};
 use crate::settings::AppSettings;
@@ -121,7 +122,8 @@ impl AlignmentPanel {
         } else {
             self.alignment.show_tab(tab);
             if tab == VideoTab::Alignment {
-                self.alignment.prepare_open();
+                let fw6 = shared.read_ui(|ui| ui.mlm2pro().camera_while_armed_ok());
+                self.alignment.prepare_open(fw6);
             }
             self.open_alignment(egui_ctx);
         }
@@ -256,7 +258,8 @@ impl AlignmentPanel {
             self.leave_inline(cx.ctx);
             self.alignment.show_tab(tab);
             if tab == VideoTab::Alignment {
-                self.alignment.prepare_open();
+                self.alignment
+                    .prepare_open(cx.state.mlm2pro().camera_while_armed_ok());
             }
             if tab == VideoTab::Replay {
                 let shot = self.alignment.selected_replay().map(str::to_string);

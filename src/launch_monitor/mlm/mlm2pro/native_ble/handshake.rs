@@ -566,9 +566,10 @@ impl NativeWifiManager {
         let resolved_serial = handshake_serial.or(name_serial);
         if let Some(s) = resolved_serial {
             self.lock_session().connected_serial = Some(s.clone());
-            self.ctx
-                .logger
-                .debug(format!("Native BLE: resolved device serial {s}"));
+            self.ctx.logger.debug(format!(
+                "Native BLE: resolved device serial {}",
+                crate::launch_monitor::mlm::v3::trace::pseudonym(&s)
+            ));
         } else {
             self.diag_log(|| {
                 "Native BLE [diag]: Could not resolve device serial (handshake and BLE name both unusable)"
@@ -720,7 +721,8 @@ impl NativeWifiManager {
                         // Avoid probing :53560 before handover — a bare TCP
                         // connect/drop can jam FW 4.x's CurveZMQ key server.
                         self.ctx.logger.info(format!(
-                            "Native BLE: Reconnecting without reboot via cached LAN IP {ip} (serial {serial})"
+                            "Native BLE: Reconnecting without reboot via cached LAN IP {ip} (serial {})",
+                            crate::launch_monitor::mlm::v3::trace::pseudonym(&serial)
                         ));
                         if self
                             .handover_with_timeout_keep_ble(ip.clone(), session_seed)
@@ -745,7 +747,8 @@ impl NativeWifiManager {
                     ReconnectRoute::ManualSetup => {
                         self.diag_log(|| {
                             format!(
-                                "Native BLE [diag]: No cached LAN IP for {serial} and auto-provisioning is disabled; trying mDNS"
+                                "Native BLE [diag]: No cached LAN IP for {} and auto-provisioning is disabled; trying mDNS",
+                                crate::launch_monitor::mlm::v3::trace::pseudonym(&serial)
                             )
                         });
                     }

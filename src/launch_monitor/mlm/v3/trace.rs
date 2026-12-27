@@ -1478,8 +1478,15 @@ mod tests {
                 include_str!("../mlm2pro/native_ble/handshake.rs"),
             ),
             ("bluetooth.rs", include_str!("../mlm2pro/bluetooth.rs")),
+            (
+                "native_ble/handover.rs",
+                include_str!("../mlm2pro/native_ble/handover.rs"),
+            ),
         ] {
             for bad in [
+                "serial {s}",
+                "(serial {serial})",
+                "for {serial}",
                 "device: {name}",
                 "CONNECTING: {name}",
                 "CONNECTING: {display_name}",

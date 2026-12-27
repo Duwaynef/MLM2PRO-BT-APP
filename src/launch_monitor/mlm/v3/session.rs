@@ -121,9 +121,10 @@ pub enum Output {
     AlignmentFeed(Value),
 }
 
-/// The camera id whose stream needs the unit armed (Shot Vision).
+/// The camera id of Shot Vision (RS). Any arm state may start it on FW 6.
 pub const CAMERA_ARMED: u8 = 0;
-/// The camera id whose stream needs the unit disarmed (Impact Vision).
+/// The camera id of Impact Vision (GS). Any arm state may start it on FW 6
+/// (armed proven on MLM2PRO 6.0.9 and MLM2XPRO).
 pub const CAMERA_DISARMED: u8 = 1;
 
 /// Whether a camera stream command may go out in the unit's arm state. On

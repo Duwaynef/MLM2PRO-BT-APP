@@ -512,6 +512,31 @@ fn on_fw6_neither_view_stops_while_armed() {
     assert!(!ui_state.mlm2pro().camera_while_armed_ok());
 }
 
+/// FW 4.x behaves as before this branch: reopening the window after Start
+/// Session, while ARMED, sends no camera start (which would make the RDC
+/// worker disarm the unit) and no disarm. Only "Re-align" starts it.
+#[test]
+fn fw4_reopen_while_armed_sends_no_camera_start_and_no_disarm() {
+    let mut w = Window::prompted("reopen-fw4");
+    w.frame(vec![]);
+    w.sent();
+    w.ctx.set_tilt(level());
+    assert_eq!(w.click("Start Session"), WindowOutcome::SessionStarted);
+    close(&w.ctx, &mut w.state, true);
+    w.ctx.set_native_armed(true);
+    w.sent();
+    w.state
+        .prepare_open(w.ctx.snapshot().mlm2pro().camera_while_armed_ok());
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    assert!(
+        w.state.session_released,
+        "still released: nothing restarted"
+    );
+    assert_eq!(w.sent(), Vec::<String>::new(), "no start, no disarm");
+}
+
 /// The 2026-12-27 log: Start Session closed the window, and the reopened
 /// window sent no StartCameraStream. Reopening restarts the shown tile's
 /// stream, with no arm or disarm.
@@ -525,7 +550,7 @@ fn reopening_after_start_session_requests_the_camera_again() {
     close(&w.ctx, &mut w.state, true);
     w.sent();
     // Closed: the unit's stream is gone; the user reopens the window.
-    w.state.prepare_open();
+    w.state.prepare_open(true);
     w.frame(vec![]);
     assert_eq!(
         w.sent(),
