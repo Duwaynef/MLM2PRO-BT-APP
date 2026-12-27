@@ -100,6 +100,13 @@ impl Mlm2ProState {
     pub fn camera_link_connected(&self) -> bool {
         self.native_rhost_connected || self.v3_lan_connected
     }
+
+    /// FW 6 (V3 over LAN): both cameras may run while the unit is armed and
+    /// the Alignment window never arms or disarms. FW 4.x (RHost) cannot
+    /// stream video while armed (9034), so it keeps the pause-while-armed rule.
+    pub fn camera_while_armed_ok(&self) -> bool {
+        self.v3_lan_connected && !self.native_rhost_connected
+    }
 }
 
 impl Default for Mlm2ProState {

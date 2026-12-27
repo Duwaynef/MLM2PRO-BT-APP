@@ -1073,6 +1073,15 @@ impl Shared {
         true
     }
 
+    /// Whether a start is still wanted for this camera.
+    fn camera_wanted(&self, camera: u8) -> bool {
+        self.camera_retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(usize::from(camera))
+            .is_some_and(|s| s.wanted)
+    }
+
     /// Note that a start (`true`) or stop is wanted for this camera.
     fn want_camera(&self, camera: u8, wanted: bool) {
         let mut state = self.camera_retry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1137,9 +1146,8 @@ impl Shared {
             return;
         }
         // A window's camera request never arms or disarms the unit on V3:
-        // Shot Vision streams in either state, and Impact Vision waits (held
-        // in the session) until the unit is disarmed. The ball position
-        // video is the one path that streams the impact camera while armed.
+        // both cameras stream in either state (FW 6; camera 0 armed is
+        // untested, the user accepted the risk).
         let _ = commands.send(LinkCommand::Camera { start, camera_id });
     }
 
@@ -2673,9 +2681,15 @@ impl LiveVideoSource for V3Monitor {
         self.shared.request_camera(false, camera_id);
     }
 
+    /// Stops only the cameras that run or are still wanted: a window closing
+    /// with one view open sends one `10010`, not one per camera (the
+    /// 2026-12-27 log showed a stop for a stream that never ran).
     fn stop_all_streams(&self) {
         for camera in &CAMERAS {
-            self.stop_stream(camera.id);
+            if self.shared.ctx.has_camera_stream(camera.id) || self.shared.camera_wanted(camera.id)
+            {
+                self.stop_stream(camera.id);
+            }
         }
     }
 }
@@ -2728,6 +2742,32 @@ mod tests {
             None,
             "a real refusal is not retried"
         );
+    }
+
+    /// Closing the Alignment window with one view open stops that view only:
+    /// no `10010` for a stream that never ran (2026-12-27 log).
+    #[test]
+    fn stop_all_streams_stops_only_cameras_that_run() {
+        let f = Fixture::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        f.monitor.shared.set_commands(Some(tx));
+        f.ctx.update_ui(|ui| {
+            ui.mlm2pro_mut().camera_streams[0] =
+                Some(crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+                    camera_id: 0,
+                    fps: 20,
+                    width: 768,
+                    height: 720,
+                    url: "rtsp://192.0.2.44:554/live".to_string(),
+                });
+        });
+        f.monitor.stop_all_streams();
+        let mut stops = Vec::new();
+        while let Ok(LinkCommand::Camera { start, camera_id }) = rx.try_recv() {
+            assert!(!start);
+            stops.push(camera_id);
+        }
+        assert_eq!(stops, [0], "only the running camera is stopped");
     }
 
     /// Over USB the serial is unknown until the device identity step: the

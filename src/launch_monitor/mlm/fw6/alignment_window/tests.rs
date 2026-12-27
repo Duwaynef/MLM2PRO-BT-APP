@@ -485,6 +485,56 @@ fn only_the_gs_view_stops_while_armed_and_rs_keeps_streaming() {
     );
 }
 
+/// FW 6 (V3 over LAN) allows both cameras while the unit is armed: neither
+/// view is paused by the arm state. FW 4.x keeps its pause (test above).
+#[test]
+fn on_fw6_neither_view_stops_while_armed() {
+    let _ffmpeg = crate::video::lock_for_tests();
+    let mut ui_state = UiState::new(crate::settings::AppSettings::default());
+    ui_state.mlm2pro_mut().camera_streams[CAMERA_GS as usize] = Some(
+        crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+            camera_id: CAMERA_GS,
+            fps: 5,
+            width: 640,
+            height: 480,
+            url: "rtsp://192.0.2.44:554/impact".to_string(),
+        },
+    );
+    ui_state.mlm2pro_mut().v3_lan_connected = true;
+    ui_state.mlm2pro_mut().native_armed = true;
+    let mut state = AlignmentWindowState::default();
+    pumps::sync_live_pumps(&mut state, &ui_state);
+    assert_eq!(state.paused_armed, [false, false]);
+    assert!(ui_state.mlm2pro().camera_while_armed_ok());
+    // FW 4.x (RHost link): the rule is unchanged.
+    ui_state.mlm2pro_mut().v3_lan_connected = false;
+    ui_state.mlm2pro_mut().native_rhost_connected = true;
+    assert!(!ui_state.mlm2pro().camera_while_armed_ok());
+}
+
+/// The 2026-12-27 log: Start Session closed the window, and the reopened
+/// window sent no StartCameraStream. Reopening restarts the shown tile's
+/// stream, with no arm or disarm.
+#[test]
+fn reopening_after_start_session_requests_the_camera_again() {
+    let mut w = Window::prompted("reopen");
+    w.frame(vec![]);
+    assert_eq!(w.sent(), ["Monitor(StartCameraStream { camera_id: 1 })"]);
+    w.ctx.set_tilt(level());
+    assert_eq!(w.click("Start Session"), WindowOutcome::SessionStarted);
+    close(&w.ctx, &mut w.state, true);
+    w.sent();
+    // Closed: the unit's stream is gone; the user reopens the window.
+    w.state.prepare_open();
+    w.frame(vec![]);
+    assert_eq!(
+        w.sent(),
+        ["Monitor(StartCameraStream { camera_id: 1 })"],
+        "the reopened window asks for its stream"
+    );
+    assert!(!w.state.session_released);
+}
+
 /// The replay window's top bar never clips or overlaps: at the window's
 /// minimum size (640x560) and wider, on both tabs, every button is fully
 /// inside the window and none is painted over another (TC-GUI11).

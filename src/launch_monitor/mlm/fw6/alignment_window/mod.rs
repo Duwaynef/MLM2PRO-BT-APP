@@ -298,6 +298,17 @@ impl AlignmentWindowState {
         self.close_requested = true;
     }
 
+    /// The Alignment page is shown again (window reopened, or the page entered
+    /// in the main window). A started session left `session_released` set,
+    /// which keeps the cameras off; a reopened page wants its video, so the
+    /// camera request is made again (once, for the shown tile).
+    pub fn prepare_open(&mut self) {
+        if self.session_released {
+            self.realign();
+        }
+        self.wizard_camera_requested = None;
+    }
+
     /// Go back to aligning after the session was started: unfreeze the level
     /// readout and let the camera start again.
     fn realign(&mut self) {
@@ -312,6 +323,7 @@ impl AlignmentWindowState {
         ui_state.settings.video.auto_resume_tilt_stream
             && ui_state.mlm2pro().camera_link_connected()
             && freshness == TiltFreshness::Stale
+            && !ui_state.mlm2pro().camera_while_armed_ok()
             && !ui_state.mlm2pro().native_armed
             && !ui_state.mlm2pro().user_disarmed
             && self.tab == VideoTab::Alignment

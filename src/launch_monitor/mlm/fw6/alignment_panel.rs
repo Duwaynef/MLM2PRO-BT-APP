@@ -120,6 +120,9 @@ impl AlignmentPanel {
             self.close_alignment(shared, false);
         } else {
             self.alignment.show_tab(tab);
+            if tab == VideoTab::Alignment {
+                self.alignment.prepare_open();
+            }
             self.open_alignment(egui_ctx);
         }
     }
@@ -252,6 +255,9 @@ impl AlignmentPanel {
             // it ran, then start this one from a clean state.
             self.leave_inline(cx.ctx);
             self.alignment.show_tab(tab);
+            if tab == VideoTab::Alignment {
+                self.alignment.prepare_open();
+            }
             if tab == VideoTab::Replay {
                 let shot = self.alignment.selected_replay().map(str::to_string);
                 self.alignment.select_replay(shot.as_deref(), false);

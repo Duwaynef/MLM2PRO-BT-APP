@@ -361,7 +361,9 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
     // (camera_start_plan queues RS and arms first), so the arm state must
     // not stop RS there; gating RS killed Shot Vision the instant the unit
     // armed.
-    let armed = ui_state.mlm2pro().native_armed;
+    // FW 6 streams both cameras while armed (the user's decision, 2026-12-27:
+    // camera 1 armed proven, camera 0 armed untested); FW 4.x pauses (9034).
+    let armed = ui_state.mlm2pro().native_armed && !ui_state.mlm2pro().camera_while_armed_ok();
 
     let rs = camera_stream(ui_state, CAMERA_RS);
     let gs = camera_stream(ui_state, CAMERA_GS);
