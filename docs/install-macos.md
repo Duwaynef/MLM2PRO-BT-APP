@@ -107,7 +107,7 @@ xattr -d com.apple.quarantine /usr/local/bin/ffmpeg
 
 ## Optional: Connect the MLM2PRO by USB Cable
 
-Over USB the MLM2PRO (FW 6) and the MLM2XPRO act as a network adapter, and macOS has no driver for this kind. A small **bridge** program fills the gap. Choose **USB Cable** as the connection mode under **Settings**, and a window offers two:
+Over USB the MLM2PRO (any firmware) and the MLM2XPRO act as a network adapter, and macOS has no driver for this kind. A small **bridge** program fills the gap. Choose **USB Cable** as the connection mode under **Settings**, and a window offers two:
 
 - **TetherKit:** a free app from another developer that you install yourself. The window shows the steps.
 - **Built-in helper (experimental):** comes with the app, nothing to install. Click **Start Bridge** and enter your Mac password in the Terminal window that opens. Keep that window open while you play.

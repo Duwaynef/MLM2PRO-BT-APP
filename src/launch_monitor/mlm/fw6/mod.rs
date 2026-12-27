@@ -1,6 +1,8 @@
 //! Shared FW 6 UI layer used by both the MLM2PRO (when on FW 6 / V3) and
 //! MLM2XPRO panels. Each device keeps its own settings keys, selected through
-//! [`crate::launch_monitor::mlm::v3::V3Identity`].
+//! [`crate::launch_monitor::mlm::v3::V3Identity`]. The macOS USB bridge prompt
+//! (`usb_bridge_prompt`) is shared too, but is not FW 6-only: the MLM2PRO uses
+//! it on any firmware, with one saved choice.
 
 pub mod alignment_panel;
 pub mod alignment_window;

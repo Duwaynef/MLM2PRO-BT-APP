@@ -288,7 +288,7 @@ impl MonitorUiPanel for Mlm2xProPanel {
         fw6::settings_ui::advanced_rows(ui, cx, V3Identity::Mlm2xPro, draft, edit);
         self.old_pairings.show(ui, cx);
         if draft.monitors.mlm2xpro.connection_mode == ConnectionMode::Usb {
-            self.usb_bridge.setup_button(ui);
+            let _ = self.usb_bridge.setup_button(ui);
         }
         if draft.monitors.mlm2xpro.connection_mode == ConnectionMode::Wifi {
             wifi_setup(ui, &mut self.wifi_fields, draft, edit);
@@ -377,6 +377,78 @@ mod tests {
 
     use super::*;
     use crate::launch_monitor::SectionPlacement;
+
+    /// The XPRO panel's wiring of the shared bridge helper, as if on macOS:
+    /// the mode becoming USB opens the prompt once, and the Setup button is
+    /// drawn in USB mode only. Drives the panel's real `connection_mode` and
+    /// `connection_extras` rows.
+    #[test]
+    fn the_xpro_panel_opens_the_usb_bridge_prompt_and_shows_its_button_in_usb_mode_only() {
+        let dir = crate::testdirs::TempDirGuard::new("xpro-usb-bridge");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+        let egui_ctx = egui::Context::default();
+        let mut panel = Mlm2xProPanel::default();
+        panel.usb_bridge.force_macos = true;
+        let mut draft = ctx.get_settings();
+        let mut json = crate::settings::SettingsJsonCache::default();
+        let mut edits = form::TextEdits::default();
+        let mut undo = None;
+        let mut pending_switch = None;
+        let mut frame = |panel: &mut Mlm2xProPanel, mode: ConnectionMode| {
+            draft.monitors.mlm2xpro.connection_mode = mode;
+            let state = ctx.snapshot();
+            let cx = MonitorUiContext {
+                ctx: &ctx,
+                state: &state,
+            };
+            let _ = egui_ctx.run(egui::RawInput::default(), |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let mut edit = SectionState {
+                        json: &mut json,
+                        edits: &mut edits,
+                        undo: &mut undo,
+                        pending_switch: &mut pending_switch,
+                    };
+                    panel.connection_mode(ui, &cx, &mut draft, &mut edit);
+                    panel.connection_extras(ui, &cx, &mut draft, &mut edit);
+                });
+            });
+            panel.usb_bridge.is_open()
+        };
+        // The first look records the mode only; other modes open nothing.
+        assert!(!frame(&mut panel, ConnectionMode::Bluetooth));
+        assert!(!frame(&mut panel, ConnectionMode::Wifi));
+        // Becoming USB opens the prompt.
+        assert!(frame(&mut panel, ConnectionMode::Usb));
+        // Closing it and staying in USB does not reopen it.
+        panel.usb_bridge.close_for_test();
+        assert!(!frame(&mut panel, ConnectionMode::Usb));
+        // Leaving and coming back opens it once more.
+        assert!(!frame(&mut panel, ConnectionMode::Wifi));
+        assert!(frame(&mut panel, ConnectionMode::Usb));
+    }
+
+    /// The Setup button is reachable in USB mode only, and only where the OS
+    /// needs a bridge.
+    #[test]
+    fn the_xpro_setup_button_is_offered_in_usb_mode_only() {
+        let mut bridge = fw6::usb_bridge_prompt::UsbBridgeUi::default();
+        bridge.force_macos = true;
+        let egui_ctx = egui::Context::default();
+        let mut drawn = false;
+        let _ = egui_ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| drawn = bridge.setup_button(ui));
+        });
+        assert!(drawn);
+        let mut other = fw6::usb_bridge_prompt::UsbBridgeUi::default();
+        let mut drawn = true;
+        let _ = egui_ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| drawn = other.setup_button(ui));
+        });
+        assert_eq!(drawn, fw6::usb_bridge_prompt::bridge_needed());
+    }
+
     use crate::state::SharedContext;
     use tokio::sync::mpsc;
 

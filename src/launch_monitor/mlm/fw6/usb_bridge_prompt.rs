@@ -87,7 +87,7 @@ fn start_helper(helper: &Path) -> Result<(), String> {
             .to_string());
     }
     let dir = tempfile_dir()?;
-    let script = dir.join("MLM2PRO USB Bridge.command");
+    let script = dir.join("Launch Monitor USB Bridge.command");
     let failed = |e: std::io::Error| format!("Could not start the bridge: {e}");
     std::fs::write(&script, start_script(helper)).map_err(failed)?;
     #[cfg(unix)]
@@ -325,6 +325,9 @@ pub struct UsbBridgeUi {
     /// Whether the unit's mode was USB when last looked at, so the prompt
     /// opens when it becomes USB, whichever way it got there.
     last_usb: Option<bool>,
+    /// Tests pretend to be on macOS.
+    #[cfg(test)]
+    pub force_macos: bool,
 }
 
 /// Whether the "USB Bridge Setup..." button shows: only where the OS has no
@@ -334,6 +337,14 @@ pub fn setup_button_shown(macos: bool) -> bool {
 }
 
 impl UsbBridgeUi {
+    fn needed(&self) -> bool {
+        #[cfg(test)]
+        if self.force_macos {
+            return true;
+        }
+        bridge_needed()
+    }
+
     fn open(&mut self, ctx: &egui::Context) {
         self.prompt.get_or_insert_default();
         theme::focus_window(ctx, viewport_id());
@@ -345,15 +356,16 @@ impl UsbBridgeUi {
             // The first look records the mode without opening anything.
             return;
         };
-        if should_open_prompt(last != usb_mode, usb_mode, bridge_needed()) {
+        if should_open_prompt(last != usb_mode, usb_mode, self.needed()) {
             self.open(ctx);
         }
     }
 
     /// The "USB Bridge Setup..." button of the USB settings section.
-    pub fn setup_button(&mut self, ui: &mut egui::Ui) {
-        if !setup_button_shown(bridge_needed()) {
-            return;
+    /// Returns whether the button was drawn.
+    pub fn setup_button(&mut self, ui: &mut egui::Ui) -> bool {
+        if !setup_button_shown(self.needed()) {
+            return false;
         }
         ui.add_space(4.0);
         if ui
@@ -363,6 +375,7 @@ impl UsbBridgeUi {
         {
             self.open(ui.ctx());
         }
+        true
     }
 
     /// Draw the window while open; call from the panel's `windows`.
@@ -390,6 +403,11 @@ impl UsbBridgeUi {
                 .usb
                 .clone_from(&saved.monitors.mlm2pro.usb);
         }
+    }
+
+    #[cfg(test)]
+    pub fn close_for_test(&mut self) {
+        self.prompt = None;
     }
 
     #[cfg(test)]
