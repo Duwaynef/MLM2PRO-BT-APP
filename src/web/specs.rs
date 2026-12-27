@@ -195,6 +195,23 @@ fn shot_videos_section(settings: &AppSettings) -> bool {
     }
 }
 
+/// The USB bridge choice is offered where the desktop shows it: only on a PC
+/// that needs the bridge (macOS), for either MLM unit (one shared setting).
+fn usb_bridge_offered_on(macos: bool, active: LaunchMonitorKind) -> bool {
+    macos
+        && matches!(
+            active,
+            LaunchMonitorKind::Mlm2Pro | LaunchMonitorKind::Mlm2xPro
+        )
+}
+
+fn usb_bridge_offered(settings: &AppSettings) -> bool {
+    usb_bridge_offered_on(
+        crate::launch_monitor::mlm::fw6::usb_bridge_prompt::bridge_needed(),
+        settings.monitors.active_monitor,
+    )
+}
+
 fn wifi_local_network(settings: &AppSettings) -> bool {
     native_wifi(settings)
         && settings.monitors.mlm2pro.native_wifi.wifi_mode
@@ -1151,21 +1168,10 @@ fn build() -> Vec<Spec> {
             "mlm2proUsbBridge",
             "/Monitors/Mlm2Pro/UsbBridge",
             "USB bridge",
-            Kind::Choice(usb_bridge.clone()),
-            "monitor",
-            Some(K::Mlm2Pro),
-            None,
-            false,
-            "Only needed on a Mac with the USB cable.",
-        ),
-        spec(
-            "mlm2xproUsbBridge",
-            "/Monitors/Mlm2Pro/UsbBridge",
-            "USB bridge",
             Kind::Choice(usb_bridge),
             "monitor",
-            Some(K::Mlm2xPro),
             None,
+            Some(usb_bridge_offered),
             false,
             "Only needed on a Mac with the USB cable.",
         ),
@@ -2910,7 +2916,6 @@ pub static LAYOUT: [PageDef; 27] = [
                     "mlm2proWifiPassword",
                     "mlm2proAutoProvision",
                     "mlm2proUsbBridge",
-                    "mlm2xproUsbBridge",
                     "mlm2proBluetoothName",
                     "mlm2xproDeviceNameFilter",
                 ],
@@ -5055,17 +5060,29 @@ mod tests {
         assert_eq!(validate(spec, &write).unwrap(), json!("Stable"));
     }
 
-    /// Both FW 6 units show the one shared USB bridge setting, same condition.
+    /// One shared USB bridge row for both units, offered on macOS only.
     #[test]
-    fn both_fw6_units_get_the_usb_bridge_row() {
-        let find = |id: &str| specs().iter().find(|s| s.id == id).unwrap();
-        let (pro, xpro) = (find("mlm2proUsbBridge"), find("mlm2xproUsbBridge"));
-        assert_eq!(pro.path, "/Monitors/Mlm2Pro/UsbBridge");
-        assert_eq!(xpro.path, pro.path, "one shared setting");
-        assert_eq!(pro.monitor, Some(LaunchMonitorKind::Mlm2Pro));
-        assert_eq!(xpro.monitor, Some(LaunchMonitorKind::Mlm2xPro));
-        assert_eq!(pro.when.is_none(), xpro.when.is_none());
-        assert_eq!(pro.label, xpro.label);
+    fn the_usb_bridge_row_follows_the_desktop() {
+        let row = specs().iter().find(|s| s.id == "mlm2proUsbBridge").unwrap();
+        assert_eq!(row.path, "/Monitors/Mlm2Pro/UsbBridge");
+        assert!(row.monitor.is_none(), "one row for both units");
+        assert!(row.when.is_some());
+        assert!(specs().iter().all(|s| s.id != "mlm2xproUsbBridge"));
+        for unit in [LaunchMonitorKind::Mlm2Pro, LaunchMonitorKind::Mlm2xPro] {
+            assert!(usb_bridge_offered_on(true, unit), "{unit:?} on macOS");
+            assert!(!usb_bridge_offered_on(false, unit), "{unit:?} elsewhere");
+        }
+        assert!(!usb_bridge_offered_on(true, LaunchMonitorKind::Sgo));
+        // Through the read model on this PC: shown exactly when macOS.
+        for unit in [LaunchMonitorKind::Mlm2Pro, LaunchMonitorKind::Mlm2xPro] {
+            let mut settings = AppSettings::default();
+            settings.monitors.active_monitor = unit;
+            assert_eq!(
+                (row.when.unwrap())(&settings),
+                cfg!(target_os = "macos"),
+                "{unit:?}"
+            );
+        }
     }
 
     #[test]
