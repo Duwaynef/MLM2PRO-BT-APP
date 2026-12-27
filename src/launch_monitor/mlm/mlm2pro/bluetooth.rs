@@ -4,7 +4,6 @@ use crate::ble::{
 };
 use crate::launch_monitor::mlm::auto;
 use crate::launch_monitor::mlm::gatt_table::THIRD_PARTY_OR_V3;
-use crate::launch_monitor::mlm::self_arm::{SelfArmAction, SelfArmGuard, GIVE_UP_WARNING};
 use crate::launch_monitor::mlm2pro::filter::{third_party_ble_filter, MLM2_SERVICE_UUID};
 use crate::launch_monitor::mlm2pro::packets::{
     build_handshake_request, build_initial_parameters, bytes_to_upper_hex, scramble, unscramble,
@@ -218,18 +217,6 @@ pub struct BluetoothManager {
     /// state report seen with no ARM sent), so only an event that arrives
     /// while this is set counts as the unit's confirmation.
     arm_ack_pending: Arc<AtomicBool>,
-    /// The unit on this link runs FW 6 (the V3 characteristics and no V2
-    /// native pair, `auto::is_v3_only`): it arms itself at the CONFIG accept
-    /// and its 5/0 is a real arm. FW 4.x sends a periodic 5/0 unarmed, so
-    /// nothing below applies to it.
-    fw6_unit: Arc<AtomicBool>,
-    /// A user/simulator ARM was written on this link and not disarmed since:
-    /// armed is wanted, so a unit that is armed is left alone.
-    arm_wanted: Arc<AtomicBool>,
-    /// Rate limit for disarming a FW 6 unit that arms itself.
-    self_arm: Arc<std::sync::Mutex<SelfArmGuard>>,
-    /// Disarms sent because the unit armed itself (tests read it).
-    self_disarms: Arc<AtomicUsize>,
     connection_attempts: Arc<AtomicU8>,
     epoch: Instant,
     last_heartbeat_ms: Arc<AtomicU64>,
@@ -272,10 +259,6 @@ impl BluetoothManager {
             shot_processing: Arc::new(AtomicBool::new(false)),
             session_ready: Arc::new(AtomicBool::new(false)),
             arm_ack_pending: Arc::new(AtomicBool::new(false)),
-            fw6_unit: Arc::new(AtomicBool::new(false)),
-            arm_wanted: Arc::new(AtomicBool::new(false)),
-            self_arm: Arc::new(std::sync::Mutex::new(SelfArmGuard::default())),
-            self_disarms: Arc::new(AtomicUsize::new(0)),
             connection_attempts: Arc::new(AtomicU8::new(0)),
             epoch: Instant::now(),
             last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
@@ -814,21 +797,6 @@ impl BluetoothManager {
             crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
-        }
-
-        // FW 6 identity on this link: V3 characteristics next to the 3rd-party
-        // ones, no V2 native pair (the same test as the V3 takeover above).
-        let fw6 = crate::launch_monitor::mlm::auto::is_v3_only(
-            &p.characteristics()
-                .into_iter()
-                .map(|c| c.uuid)
-                .collect::<Vec<_>>(),
-        );
-        self.fw6_unit.store(fw6, Ordering::SeqCst);
-        if fw6 {
-            self.ctx.logger.info(
-                "BluetoothManager: FW 6 unit (V3 characteristics): it arms itself; disarmed stays wanted until ARM",
-            );
         }
 
         *self.peripheral.lock().await = Some(p.clone());
@@ -1381,11 +1349,6 @@ impl BluetoothManager {
             5 if unscrambled.len() > 1 && unscrambled[1] == 1 => {
                 self.ctx.set_lm_status("CONNECTED, DISARMED");
                 self.ctx.logger.info("BluetoothManager: device disarmed");
-                self.self_arm_guard().unit_disarmed(Instant::now());
-                // FW 6: the unit's own state, also when 5/0 came meanwhile.
-                if self.fw6_unit.load(Ordering::SeqCst) && !self.arm_wanted.load(Ordering::SeqCst) {
-                    self.is_armed.store(false, Ordering::SeqCst);
-                }
                 if self.confirm_arm_state(false) {
                     self.ctx
                         .logger
@@ -1400,8 +1363,6 @@ impl BluetoothManager {
                     self.ctx
                         .logger
                         .debug("BluetoothManager: the unit confirmed ARM (event 5/0)");
-                } else if self.fw6_unit.load(Ordering::SeqCst) {
-                    self.fw6_unit_armed_itself().await;
                 } else {
                     self.ctx.logger.debug(
                         "BluetoothManager: device armed (no longer disarmed); no ARM awaited, not a confirmation",
@@ -1530,12 +1491,6 @@ impl BluetoothManager {
         self.session_ready.store(false, Ordering::SeqCst);
         self.arm_ack_pending.store(false, Ordering::SeqCst);
         self.shot_processing.store(false, Ordering::SeqCst);
-        self.arm_wanted.store(false, Ordering::SeqCst);
-        self.self_arm_guard().reset();
-    }
-
-    fn self_arm_guard(&self) -> std::sync::MutexGuard<'_, SelfArmGuard> {
-        self.self_arm.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The handshake and CONFIG were accepted on the current link.
@@ -1553,34 +1508,6 @@ impl BluetoothManager {
     fn confirm_arm_state(&self, armed: bool) -> bool {
         self.is_armed.load(Ordering::SeqCst) == armed
             && self.arm_ack_pending.swap(false, Ordering::SeqCst)
-    }
-
-    /// A FW 6 unit reported 5/0 with no ARM awaited: it is armed for real,
-    /// so the state says so. While disarmed is wanted it gets one Disarm,
-    /// rate-limited ([`SelfArmGuard`]); while armed is wanted it is left.
-    async fn fw6_unit_armed_itself(&self) {
-        self.is_armed.store(true, Ordering::SeqCst);
-        if self.arm_wanted.load(Ordering::SeqCst) {
-            self.ctx
-                .logger
-                .debug("BluetoothManager: unit armed (armed is wanted)");
-            return;
-        }
-        let action = self.self_arm_guard().unit_armed_itself(Instant::now());
-        match action {
-            SelfArmAction::Disarm => {
-                self.self_arm_guard().note_sent(Instant::now());
-                let n = self.self_disarms.fetch_add(1, Ordering::SeqCst) + 1;
-                self.ctx.logger.info(format!(
-                    "BluetoothManager: unit armed itself (not requested); disarming (#{n})"
-                ));
-                self.disarm_inner().await;
-            }
-            SelfArmAction::GiveUp => {
-                self.ctx.logger.warn(GIVE_UP_WARNING);
-            }
-            SelfArmAction::Wait | SelfArmAction::Quiet => {}
-        }
     }
 
     pub fn is_armed(&self) -> bool {
@@ -1607,8 +1534,6 @@ impl BluetoothManager {
         // and arm_ack_pending cannot stick; roll back if the write fails while
         // this connection generation is still active.
         let prev_shot_processing = self.shot_processing.swap(false, Ordering::SeqCst);
-        self.arm_wanted.store(true, Ordering::SeqCst);
-        self.self_arm_guard().reset();
         let was_armed = self.is_armed.swap(true, Ordering::SeqCst);
         let prev_ack_pending = if !was_armed {
             self.arm_ack_pending.swap(true, Ordering::SeqCst)
@@ -1626,15 +1551,7 @@ impl BluetoothManager {
         }
     }
 
-    /// A user/simulator DISARM (or the teardown one): disarmed is wanted.
     pub async fn disarm_device(&self) {
-        self.arm_wanted.store(false, Ordering::SeqCst);
-        self.self_arm_guard().reset();
-        self.disarm_inner().await;
-    }
-
-    /// The DISARM write; also the rate-limited one for a unit that armed itself.
-    async fn disarm_inner(&self) {
         let _arm_guard = self.arm_lock.lock().await;
         let conn_gen = self.connection_gen.load(Ordering::SeqCst);
         // Set expected state before writing so a fast EVENT 5/1 is not ignored
@@ -2103,71 +2020,29 @@ mod tests {
         assert!(!mgr.arm_unconfirmed());
     }
 
-    fn scrambled_event(code: u8, value: u8) -> Vec<u8> {
-        let mut plain = [0u8; 20];
-        (plain[0], plain[1]) = (code, value);
-        scramble(&plain, &APP_SEED).unwrap()
-    }
-
-    /// FW 6 over 3rd-party BLE (live 2026-12-26, runs J/K): the unit arms
-    /// itself at the CONFIG accept (5/0 twice at +49..98 ms). Disarmed is
-    /// wanted, so exactly one Disarm goes out (the second 5/0 is inside the
-    /// gap), the state follows the unit, and its 5/1 settles it.
+    /// Pin (live 2026-12-26, MLM2PRO FW 6.0.9, runs J/K/Q): over 3rd-party
+    /// BLE the unit sends EVENT 5/0 at the CONFIG accept (twice) and about
+    /// every 10 s, yet the owner watched the LED stay BLUE (not armed) until
+    /// ARM was clicked. So on FW 6 too the unsolicited 5/0 is only a status
+    /// report, like FW 4.x: no Disarm is written, `is_armed` does not move.
     #[tokio::test]
-    async fn a_fw6_unit_that_arms_itself_at_session_start_gets_one_disarm() {
-        let (_guard, mgr, _dir) = test_manager("fw6-self-arm");
-        mgr.fw6_unit.store(true, Ordering::SeqCst);
-        mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        assert_eq!(mgr.self_disarms.load(Ordering::SeqCst), 1);
-        assert!(mgr.is_armed(), "the state follows the unit until 5/1");
-        mgr.handle_event_notification(&scrambled_event(5, 1)).await;
-        assert!(!mgr.is_armed());
-        assert_eq!(mgr.ctx.snapshot().lm_status, "CONNECTED, DISARMED");
-    }
-
-    /// A unit that keeps arming itself: after the cap one WARN, no more
-    /// Disarms, until a user intent resets it.
-    #[tokio::test]
-    async fn a_fw6_unit_that_keeps_arming_stops_at_the_cap_with_one_warning() {
-        let (_guard, mgr, dir) = test_manager("fw6-cap");
-        mgr.fw6_unit.store(true, Ordering::SeqCst);
-        {
-            let mut guard = mgr.self_arm_guard();
-            for _ in 0..crate::launch_monitor::mlm::self_arm::MAX_IN_A_ROW {
-                guard.note_sent(Instant::now() - Duration::from_secs(60));
-            }
+    async fn an_unsolicited_5_0_on_ble_never_arms_or_disarms_on_any_firmware() {
+        let (_guard, mgr, _dir) = test_manager("ble-unsolicited-5-0");
+        let event = |code: u8, value: u8| {
+            let mut plain = [0u8; 20];
+            (plain[0], plain[1]) = (code, value);
+            scramble(&plain, &APP_SEED).unwrap()
+        };
+        for _ in 0..12 {
+            mgr.handle_event_notification(&event(5, 0)).await;
+            assert!(!mgr.is_armed() && !mgr.arm_unconfirmed());
         }
-        for _ in 0..4 {
-            mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        }
-        assert_eq!(mgr.self_disarms.load(Ordering::SeqCst), 0);
         mgr.ctx.logger.flush_now();
-        let log = std::fs::read_to_string(dir.join("appLog.log")).unwrap();
-        assert_eq!(log.matches(GIVE_UP_WARNING).count(), 1, "{log}");
-        // A user ARM wins and starts the count again.
-        mgr.arm_device().await;
-        mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        assert_eq!(
-            mgr.self_disarms.load(Ordering::SeqCst),
-            0,
-            "armed is wanted"
+        let log = std::fs::read_to_string(_dir.join("appLog.log")).unwrap();
+        assert!(
+            !log.contains("COMMAND = 1, 13, 0, 0"),
+            "no Disarm written: {log}"
         );
-        mgr.disarm_device().await;
-        mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        assert_eq!(mgr.self_disarms.load(Ordering::SeqCst), 1);
-    }
-
-    /// FW 4.x pin: its periodic 5/0 (no ARM sent) is not an arm: no Disarm,
-    /// state unchanged, however often it comes.
-    #[tokio::test]
-    async fn a_fw4_units_periodic_5_0_never_gets_a_disarm() {
-        let (_guard, mgr, _dir) = test_manager("fw4-periodic");
-        for _ in 0..10 {
-            mgr.handle_event_notification(&scrambled_event(5, 0)).await;
-        }
-        assert_eq!(mgr.self_disarms.load(Ordering::SeqCst), 0);
-        assert!(!mgr.is_armed());
     }
 
     /// The 3rd-party BLE events recorded 2026-12-16 20:20:14-20:21:30
