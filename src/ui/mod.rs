@@ -816,6 +816,8 @@ impl AppShell {
                 "Shot Replays: {} has no video clips; the window stays as it was",
                 shot.id
             ));
+            self.ctx
+                .show_snackbar("There is no video for this shot.", 3);
             return;
         }
         self.open_replays_on(Some(shot.id.as_str()), false, egui_ctx);
@@ -6056,6 +6058,21 @@ mod tests {
                 test.app.close_putting();
             }
         }
+    }
+
+    /// The Shot Data ">" on a shot without video tells the user instead of
+    /// doing nothing, and opens no replay window.
+    #[test]
+    fn replay_opener_on_a_shot_without_video_shows_a_snackbar() {
+        let mut test = WindowTest::new("no-video-opener");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        let shot = test.ctx.snapshot().shot_store[0].clone();
+        assert_eq!(shot.video_count(), 0);
+        assert!(test.ctx.snapshot().snackbar.is_none());
+        test.app.open_shot_replay(&shot, &test.egui_ctx);
+        let (message, ..) = test.ctx.snapshot().snackbar.expect("the user is told");
+        assert_eq!(message, "There is no video for this shot.");
+        assert!(open_window_titles(&mut test).is_empty());
     }
 
     /// An opener of replays (the Shot Data ">" row, after-shot path, a
