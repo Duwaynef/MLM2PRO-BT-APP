@@ -21,6 +21,7 @@ mod ball_picker;
 mod camera_controls;
 mod debug;
 mod ffmpeg_notice;
+mod first_run_setup;
 pub(crate) mod home;
 mod last_shot_window;
 mod layouts;
@@ -239,6 +240,8 @@ pub struct AppShell {
     log_export: log_export_window::LogExport,
     /// The 2.0 welcome guide, open until it has been seen.
     onboarding: onboarding::Onboarding,
+    /// The first-time setup window, open until saved or dismissed.
+    first_run_setup: first_run_setup::FirstRunSetup,
     putting_tracker: Arc<crate::putting_tracker::NativePuttingTracker>,
     /// The last "a putt is being tracked" value handed to the backend, so the
     /// phone-triggered update refusal can wait for a live putt (K2) without
@@ -375,6 +378,7 @@ impl AppShell {
         // `initial_settings` moves into the draft below.
         let hide_title_bar = initial_settings.application_settings.hide_title_bar;
         let onboarding = onboarding::Onboarding::for_settings(&initial_settings);
+        let first_run_setup = first_run_setup::FirstRunSetup::for_settings(&initial_settings);
 
         Self {
             ctx,
@@ -410,6 +414,7 @@ impl AppShell {
             settings_transfer: None,
             log_export: Default::default(),
             onboarding,
+            first_run_setup,
             putting_tracker,
             putt_busy_reported,
             show_putting_window: false,
@@ -2161,6 +2166,9 @@ impl eframe::App for AppShell {
 
         // The switch and unsaved-text questions, last so they sit on top.
         self.render_dialogs(egui_ctx);
+        // First-Time Setup: a modal inside this window, drawn after every
+        // other panel and popup.
+        first_run_setup::update(self, egui_ctx);
 
         // Every sub-window that did not draw this frame is closed by one
         // path or another: forget its latched title-bar state so a reopen
@@ -6275,9 +6283,12 @@ mod tests {
             let empty = std::rc::Rc::new(std::cell::Cell::new(0));
             let screen = std::rc::Rc::default();
             let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
-            // The welcome guide is tested on its own; the other tests expect
-            // the ordinary Home screen.
-            ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
+            // The welcome guide and first-time setup are tested on their own;
+            // the other tests expect the ordinary Home screen.
+            ctx.update_settings(|s| {
+                s.application_settings.onboarded_v2 = true;
+                s.application_settings.first_run_setup_done = true;
+            });
             let app = AppShell::new(&cc, ctx.clone());
             Self {
                 dir,

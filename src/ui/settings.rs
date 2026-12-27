@@ -3557,7 +3557,10 @@ fn render_packets_advanced(app: &mut AppShell, ui: &mut egui::Ui, state: &UiStat
 /// MLM2PRO's). An MLM2PRO on the V3 firmware is the MLM2PRO driver's like
 /// any MLM2PRO: that driver runs its V3 engine itself (`mlm::v3::takeover`), so
 /// the MLM2PRO chosen always means the MLM2PRO driver.
-fn rapsodo_driver_wanted(model: RapsodoModel, before: LaunchMonitorKind) -> LaunchMonitorKind {
+pub(super) fn rapsodo_driver_wanted(
+    model: RapsodoModel,
+    before: LaunchMonitorKind,
+) -> LaunchMonitorKind {
     match model.kind() {
         Some(kind) => kind,
         None => match before {
@@ -5263,8 +5266,10 @@ mod tests {
         "ApplicationSettings.UiLayout",
         // The Cockpit rail's chevron saves the state at once.
         "ApplicationSettings.CockpitRailCollapsed",
-        // The welcome guide writes its own seen flag.
+        // The welcome guide and the first-time setup window write their own
+        // flags.
         "ApplicationSettings.OnboardedV2",
+        "ApplicationSettings.FirstRunSetupDone",
         "ApplicationSettings.DebugConsole",
         "ApplicationSettings.UiScalePercent",
         // OpenConnect: simulator-identity flags owned by the simulator

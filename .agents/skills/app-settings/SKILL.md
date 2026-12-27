@@ -13,6 +13,8 @@ Restore buttons (`form::restore`) reset their paths to the defaults and hide whe
 
 The file holds exactly the settings this version uses plus `SettingsVersion`; unknown keys are dropped, and a null or unusable value gets its default without affecting the others. Files of older layouts (version 0: the C# app and the first Rust versions) are backed up as `Settings.json.before-upgrade-*` and rewritten while loading, see `settings_upgrade.rs`. New keys only need a default and removed ones nothing; renaming, moving or reinterpreting a key needs a higher `CURRENT_VERSION` and a step in `upgrade`. Files need not be readable by older versions.
 
+`ApplicationSettings.FirstRunSetupDone` (default `false`) is the First-Time Setup modal's done flag: the modal in the main window (`src/ui/first_run_setup.rs`) writes it itself and the Settings page never edits it, so it sits in `DOCUMENTED_EXCLUSIONS` like `OnboardedV2`; Restore Defaults keeps it.
+
 Saving another `ActiveMonitor` switches without a restart: the backend shuts the old driver down for good (`LaunchMonitor::shutdown`), clears its state (`reset_monitor_state`) and creates the new one; the shell swaps the UI panel when `UiState::active_monitor` changes.
 
 ## Settings rows

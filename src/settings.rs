@@ -567,6 +567,10 @@ pub struct ApplicationSettings {
     /// guide itself, never by the Settings page.
     #[serde(default)]
     pub onboarded_v2: bool,
+    /// The first-time setup window was saved or closed once. Written by the
+    /// window itself, never by the Settings page.
+    #[serde(default)]
+    pub first_run_setup_done: bool,
 }
 
 fn default_ui_scale() -> u32 {
@@ -696,6 +700,7 @@ impl Default for ApplicationSettings {
             tray_enabled: false,
             minimize_to_tray: false,
             onboarded_v2: false,
+            first_run_setup_done: false,
         }
     }
 }
@@ -2575,9 +2580,11 @@ impl AppSettings {
     pub fn restored_defaults(&self) -> Self {
         Self {
             monitors: self.monitors.restored_defaults(),
-            // Having seen the welcome guide is not a preference to reset.
+            // Having seen the welcome guide or first-time setup is not a
+            // preference to reset.
             application_settings: ApplicationSettings {
                 onboarded_v2: self.application_settings.onboarded_v2,
+                first_run_setup_done: self.application_settings.first_run_setup_done,
                 ..ApplicationSettings::default()
             },
             ..Self::default()
@@ -3612,6 +3619,7 @@ pub(crate) mod distinctive {
         s.application_settings.tray_enabled = true;
         s.application_settings.minimize_to_tray = true;
         s.application_settings.onboarded_v2 = true;
+        s.application_settings.first_run_setup_done = true;
 
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.auto_connect = false;
@@ -5924,6 +5932,8 @@ mod tests {
             "/ApplicationSettings/MinimizeToTray",
             // Added after version 0: the 2.0 welcome guide's seen flag.
             "/ApplicationSettings/OnboardedV2",
+            // Added after version 0: the first-time setup window's done flag.
+            "/ApplicationSettings/FirstRunSetupDone",
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
@@ -6024,6 +6034,7 @@ mod tests {
                 tray_enabled: false,
                 minimize_to_tray: false,
                 onboarded_v2: false,
+                first_run_setup_done: false,
             }
         );
         assert_eq!(

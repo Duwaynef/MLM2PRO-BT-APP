@@ -3711,6 +3711,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/ApplicationSettings/MinimizeToTray", R_PC),
     // The computer's own welcome guide: seen once, on the computer.
     ("/ApplicationSettings/OnboardedV2", R_PC),
+    // The computer's own first-time setup window: saved or dismissed once,
+    // on the computer.
+    ("/ApplicationSettings/FirstRunSetupDone", R_PC),
     // The desktop's shape language and page arrangement: the phone page has
     // its own layout and takes only the colours.
     ("/ApplicationSettings/DesignStyle", R_PC),

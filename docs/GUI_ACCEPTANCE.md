@@ -53,5 +53,11 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 - Content uses the full width (e.g. Recent Shots), no large empty side areas.
 - A font size option per device.
 
+## First-Time Setup
+- On first launch (or whenever `ApplicationSettings.FirstRunSetupDone` is missing or `false`), the "First-Time Setup" opens as a modal dialog inside the main window (not an OS window), centered over a dimmed backdrop, pre-filled from current settings. Clicks on the Home page behind it do nothing until Save or ×. It fits the main window at its minimum size, with Save always visible.
+- Brand offers Rapsodo and Square Golf; Model defaults to Auto (Rapsodo: Auto / MLM2PRO / MLM2XPRO; Square Golf: Automatic / Home / Omni).
+- Connection type is shown only for Rapsodo (with its one-line hint underneath) and hidden for Square Golf. In Rapsodo Auto mode, Save writes the chosen transport to both `Monitors.Mlm2Pro.ConnectionMode` and `Monitors.Mlm2xPro.ConnectionMode`.
+- Clicking Save persists the selections and `FirstRunSetupDone = true` with no "Switch now?" prompt and closes the dialog. Closing with the dialog's × button (or Escape) persists only `FirstRunSetupDone = true` and leaves all other settings untouched.
+
 ## Settings page
 - No setting is ever removed by a redesign; redesigns are mockups first, agreed before code.
