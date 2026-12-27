@@ -1620,9 +1620,10 @@ mod tests {
             decoded: Some(&value),
             reply_ms: None,
         });
-        trace
-            .with_tag(TAG_FILE)
-            .log(LogLevel::Trace, &format!("step 11: OK ({file} (unknown type))"));
+        trace.with_tag(TAG_FILE).log(
+            LogLevel::Trace,
+            &format!("step 11: OK ({file} (unknown type))"),
+        );
         let text = read(&logger, &path);
         assert!(!text.contains("2c853156"), "the token leaked: {text}");
         let pseudo = pseudonym("2c853156");

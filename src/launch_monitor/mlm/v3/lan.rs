@@ -2038,6 +2038,7 @@ impl LanConnection {
         let seq = trace_outbound(&message, trace);
         if dealer.send(&[message.as_slice()]).await.is_ok() {
             sent_at.insert(seq, Instant::now());
+            let mut unsupported = false;
             let deadline = tokio::time::sleep(DISCONNECT_DEVICE_WAIT);
             tokio::pin!(deadline);
             loop {
@@ -2046,8 +2047,12 @@ impl LanConnection {
                         Ok(frames) => {
                             for frame in frames {
                                 trace_inbound_frame(&frame, trace, &mut sent_at);
+                                unsupported |= is_unsupported_disconnect_reply(&frame);
                             }
-                            if !sent_at.contains_key(&seq) {
+                            // The unit's "unsupported" reply carries
+                            // CommandNumber 0, so it never matches `seq`: it
+                            // is an answer all the same.
+                            if unsupported || !sent_at.contains_key(&seq) {
                                 break;
                             }
                         }
@@ -2056,7 +2061,9 @@ impl LanConnection {
                     _ = &mut deadline => break,
                 }
             }
-            if sent_at.contains_key(&seq) {
+            if unsupported {
+                trace.note("teardown: unit does not support DisconnectDevice (1003)");
+            } else if sent_at.contains_key(&seq) {
                 trace.note("teardown: no answer to DisconnectDevice (1003) within 1 s");
             } else {
                 trace.note("teardown: DisconnectDevice (1003) answered");
@@ -2190,6 +2197,23 @@ fn trace_inbound_frame(
         reply_ms,
         unit_link: None,
     }
+}
+
+/// The unit's error code for a command it does not have.
+const ERROR_UNSUPPORTED_COMMAND: i64 = 16;
+
+/// Whether `frame` is the `CommandResult` of `1003 DisconnectDevice` with
+/// error 16 "Unsupported command on this device": FW 6 answers so, with
+/// `CommandNumber` 0 (2026-12-27 log), so the answer cannot be matched to the
+/// command by number.
+fn is_unsupported_disconnect_reply(frame: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(frame) else {
+        return false;
+    };
+    let data = &value["Data"];
+    value["EventID"].as_u64() == Some(u64::from(protocol::event::COMMAND_RESULT))
+        && data["CommandID"].as_u64() == Some(u64::from(Command::DisconnectDevice.id()))
+        && data["ErrorCode"].as_i64() == Some(ERROR_UNSUPPORTED_COMMAND)
 }
 
 /// The command of an outbound message, for the trace.

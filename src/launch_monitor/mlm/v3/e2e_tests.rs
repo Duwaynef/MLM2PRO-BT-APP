@@ -147,6 +147,9 @@ struct XproOpts {
     answer_pings: bool,
     /// Never answer `1003 DisconnectDevice` (the unit usually does not).
     no_disconnect_answer: bool,
+    /// Answer `1003` the way FW 6 does: error 16 "Unsupported command on
+    /// this device", `CommandNumber` 0 (2026-12-27 log).
+    unsupported_disconnect: bool,
     /// Serve a loopback CoAP `/cert` + `/dh` mock and let the client
     /// re-provision; the unit then accepts a new DEALER after `POPOPO`.
     coap: bool,
@@ -429,6 +432,15 @@ async fn run_xpro_device(
                                 )),
                                 10002 | 10003 => {
                                     out_events.push(result(number, 0, Value::Null));
+                                }
+                                1003 if opts.unsupported_disconnect => {
+                                    out_events.push(event(
+                                        10100,
+                                        "APIEvent::CommandResult",
+                                        json!({"CommandID": 1003, "CommandNumber": 0,
+                                            "Data": {}, "ErrorCode": 16, "IsEncrypted": false,
+                                            "Message": "Unsupported command on this device"}),
+                                    ));
                                 }
                                 1003 => {
                                     if !opts.no_disconnect_answer {
@@ -3285,6 +3297,42 @@ async fn the_teardown_disarms_once_when_armed_and_not_at_all_when_not() {
         assert!(at("1003") < at("POPOPO"), "{order:?}");
         h.cleanup();
     }
+}
+
+/// FW 6 answers 1003 with error 16 "Unsupported command" and CommandNumber 0:
+/// that is an answer, so the teardown does not wait out its second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsupported_disconnect_device_is_an_answer_not_a_wait() {
+    let mut h = Harness::start(
+        "teardown-1003-unsupported",
+        XproOpts {
+            announce: true,
+            serial: Some(SERIAL.into()),
+            unsupported_disconnect: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_text(&h, "worked with", 30).await;
+    assert!(matches!(h.stop().await, RunEnd::Stopped));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.log().popopo == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let order = h.log().order;
+    let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
+    assert!(
+        at("1003") < at("POPOPO") && at("POPOPO") != usize::MAX,
+        "the documented order stays: {order:?}"
+    );
+    let text = h.log_text();
+    assert!(
+        text.contains("unit does not support DisconnectDevice (1003)"),
+        "{text}"
+    );
+    assert!(!text.contains("no answer to DisconnectDevice"), "{text}");
+    h.cleanup();
 }
 
 /// A unit that never answers 1003 does not hold the teardown up.
