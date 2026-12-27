@@ -256,6 +256,15 @@ pub struct Session {
     intent: Option<ArmIntent>,
     /// When the "unit did it by itself" line was last written.
     last_self_note: Option<Instant>,
+    /// When the queued-Disarm decision line was last written. The send has
+    /// its own line in [`Self::intent_sent`], so this gap only throttles the
+    /// decision line: a toggle storm must not spam the log.
+    last_self_queued: Option<Instant>,
+    /// A self-arm Disarm is queued but not sent yet: the decision line
+    /// belongs to [`Self::decide_self_arm`], the send line to
+    /// [`Self::intent_sent`]. Cleared wherever a queued Disarm stops being
+    /// the session's next command.
+    self_arm_queued: bool,
     /// The rate limit for disarming a unit that arms itself while disarmed
     /// is wanted ([`crate::launch_monitor::mlm::self_arm`]).
     self_arm: SelfArmGuard,
@@ -404,6 +413,8 @@ impl Session {
                 phase: IntentPhase::Todo { attempt: 1 },
             }),
             last_self_note: None,
+            last_self_queued: None,
+            self_arm_queued: false,
             self_arm: SelfArmGuard::default(),
             self_arm_recheck: false,
             sleeping: false,
@@ -467,6 +478,9 @@ impl Session {
     /// A new intent: the desired arm state changed, or the user asked again.
     /// A unit that is in the wanted state needs no command.
     fn start_intent(&mut self, want: bool) {
+        // A new intent replaces whatever was queued, guard-queued or not:
+        // the guard's send line only belongs to its own Disarm going out.
+        self.self_arm_queued = false;
         self.woken_attempt = None;
         self.woke_for_intent = false;
         // A command for the opposite state still on its way (ARM clicked, then
@@ -482,8 +496,9 @@ impl Session {
 
     /// The first state the unit reports in a session. A unit that is armed
     /// (State 4; a shot in progress is State 5 and left alone) while the app
-    /// wants it disarmed gets ONE disarm intent. Never again in this
-    /// session: later changes are the unit's own.
+    /// wants it disarmed gets ONE disarm intent. Later self-arm changes go
+    /// through the rate-limited FW 6 guard ([`Self::decide_self_arm`]), not
+    /// an intent per event.
     fn check_start_state(&mut self, params: &DeviceParams) {
         if self.start_state_seen || params.state.is_none() {
             return;
@@ -513,6 +528,9 @@ impl Session {
     fn confirm_intent(&mut self, armed: bool) -> bool {
         match self.intent {
             Some(intent) if intent.want == armed && intent.phase != IntentPhase::Done => {
+                // The unit's own event completed the queued Disarm: nothing
+                // is sent, so the guard's send line must not fire later.
+                self.self_arm_queued = false;
                 self.intent = Some(ArmIntent {
                     want: armed,
                     phase: IntentPhase::Done,
@@ -524,9 +542,10 @@ impl Session {
     }
 
     /// The unit's arm state changed by its own event. What the session asked
-    /// for is confirmed; the shot rule arms again once; anything else is the
-    /// unit's own doing: logged (at most every [`SELF_NOTE_GAP`]) and left
-    /// as it is.
+    /// for is confirmed; the shot rule arms again once; an armed unit while
+    /// disarmed is wanted goes through the rate-limited FW 6 guard
+    /// ([`Self::decide_self_arm`]); anything else is the unit's own doing:
+    /// logged (at most every [`SELF_NOTE_GAP`]) and left as it is.
     fn unit_changed(&mut self, armed: bool, after_shot: bool, now: Instant) {
         if !armed {
             self.self_arm.unit_disarmed(now);
@@ -573,8 +592,24 @@ impl Session {
         self.self_arm_recheck = false;
         match self.self_arm.unit_armed_itself(now) {
             SelfArmAction::Disarm => {
-                self.note("unit armed itself (not requested); disarming");
+                // Truthful log: here the Disarm is only queued — a blocked
+                // pipeline may never send it and the unit's own 2008 may
+                // complete it — so the decision line says queued, throttled
+                // like [`SELF_NOTE_GAP`]; the send is logged in
+                // [`Self::intent_sent`].
+                if !self
+                    .last_self_queued
+                    .is_some_and(|at| now.saturating_duration_since(at) < SELF_NOTE_GAP)
+                {
+                    self.last_self_queued = Some(now);
+                    self.note("unit armed itself (not requested); disarm queued");
+                }
                 self.start_intent(false);
+                // The send line belongs only while this Disarm is actually
+                // the session's pending command.
+                self.self_arm_queued = self
+                    .intent
+                    .is_some_and(|i| !i.want && matches!(i.phase, IntentPhase::Todo { .. }));
             }
             SelfArmAction::Wait => self.self_arm_recheck = true,
             SelfArmAction::GiveUp => self
@@ -587,6 +622,9 @@ impl Session {
     /// The intent's command was refused for good: no retry.
     fn stop_intent(&mut self, want: bool) {
         if self.intent.is_some_and(|i| i.want == want) {
+            // A stopped intent never goes out: the guard's send line, if
+            // this was its queued Disarm, must not fire later.
+            self.self_arm_queued = false;
             self.intent = Some(ArmIntent {
                 want,
                 phase: IntentPhase::Stopped,
@@ -605,6 +643,9 @@ impl Session {
         }
         if let Some(intent) = self.intent {
             if matches!(intent.phase, IntentPhase::Todo { .. }) && self.armed == intent.want {
+                // Settled without going out: the guard's send line, if
+                // this was its queued Disarm, must not fire later.
+                self.self_arm_queued = false;
                 self.intent = Some(ArmIntent {
                     want: intent.want,
                     phase: IntentPhase::Done,
@@ -624,6 +665,9 @@ impl Session {
         if !want && attempt == 1 {
             // Every Disarm counts against the self-arm cap and gap.
             self.self_arm.note_sent(now);
+            if std::mem::take(&mut self.self_arm_queued) {
+                self.note("self-arm guard: DisarmDevice sent");
+            }
         }
         if attempt == 1 {
             self.note(if want {
@@ -745,6 +789,9 @@ impl Session {
         self.in_session = false;
         self.armed = false;
         self.held = false;
+        // A fresh setup pass: any guard-queued Disarm is no longer the
+        // session's next command.
+        self.self_arm_queued = false;
         // A new session: the unit is armed again if the simulator wants it.
         self.intent = self.desired.armed.then_some(ArmIntent {
             want: true,
@@ -2624,9 +2671,7 @@ mod tests {
             "the last refusal reports its verdict: {outputs:?}"
         );
         assert!(
-            outputs
-                .iter()
-                .all(|o| !matches!(o, Output::Notice(_))),
+            outputs.iter().all(|o| !matches!(o, Output::Notice(_))),
             "no popup: {outputs:?}"
         );
         // The attempt ends with the notice, as on the LAN.
@@ -2704,9 +2749,7 @@ mod tests {
         assert!(talk.sent().is_none(), "no authentication, no setup");
         let outputs = talk.wait(50);
         assert!(
-            outputs
-                .iter()
-                .all(|o| !matches!(o, Output::Notice(_))),
+            outputs.iter().all(|o| !matches!(o, Output::Notice(_))),
             "no popup: {outputs:?}"
         );
         // The attempt ends with the notice, as on the LAN.
@@ -3653,6 +3696,41 @@ mod tests {
             talk.receive(&fixtures::event(2008, Value::Null));
         }
         assert!((1..=4).contains(&more), "rate-limited: {more}");
+    }
+
+    /// The 2026-12-26 live run: the unit toggles itself (2007/2008) while
+    /// the pipeline is busy with the handshake — the queued Disarm never
+    /// goes out and the unit's own 2008 keeps completing the unsent intent.
+    /// The decision line is logged once per [`SELF_NOTE_GAP`], and the send
+    /// line never fires without a send.
+    #[test]
+    fn a_toggle_storm_with_a_blocked_pipeline_logs_one_decision_per_gap() {
+        let mut talk = Talk::new(desired());
+        let mut queued = 0;
+        let mut sent_lines = 0;
+        let mut ids = Vec::new();
+        // 12 s of the FW 6.0.9 storm: 2007/2008 every second, nothing
+        // answered, so the handshake keeps the pipeline busy and the
+        // queued Disarm never goes out.
+        for _ in 0..12 {
+            talk.receive(&fixtures::event(2007, Value::Null));
+            talk.receive(&fixtures::event(2008, Value::Null));
+            if let Some(command) = talk.sent() {
+                ids.push(command["CommandID"].as_u64().unwrap());
+            }
+            for line in lines(&talk.wait(1_000)) {
+                match line.as_str() {
+                    "unit armed itself (not requested); disarm queued" => queued += 1,
+                    "self-arm guard: DisarmDevice sent" => sent_lines += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(!ids.contains(&10005), "no Disarm went out: {ids:?}");
+        assert_eq!(sent_lines, 0, "no send without a send");
+        // One decision line per 10 s gap over the 12 s storm, never one
+        // per event: the old code logged every 2007 (3x in 0.5 s live).
+        assert_eq!(queued, 2, "{queued} decision lines, ids {ids:?}");
     }
 
     #[test]

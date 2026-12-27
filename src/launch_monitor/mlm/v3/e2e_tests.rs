@@ -157,8 +157,8 @@ struct XproOpts {
     /// way the FW 6.0.9 unit did in the 2026-12-24 live loop.
     rearm_after_disarm: bool,
     /// Toggle itself at session start, the way the FW 6.0.9 unit did in the
-    /// 2026-12-26 live Wi-Fi run: 2008, 2008, 2007, 2008, 2008, 2008 right
-    /// after `StartSession`, with no Arm/Disarm sent.
+    /// 2026-12-26 live Wi-Fi run: 2008, 2008, 2007 right after the
+    /// `StartSession` answer, with no Arm/Disarm sent.
     self_arm_at_start: bool,
 }
 
@@ -1493,7 +1493,7 @@ async fn a_unit_that_rearms_itself_gets_a_rate_limited_disarm_never_a_loop() {
     wait_until_command(&h, 10004, 15).await;
     h.shared.set_armed(false);
     wait_until_command(&h, 10005, 15).await;
-    wait_until_text(&h, "armed itself (not requested); disarming", 15).await;
+    wait_until_text(&h, "armed itself (not requested); disarm queued", 15).await;
     // Long enough for the old loop to have disarmed several times: the
     // gap allows one more within 8 s, never a storm.
     tokio::time::sleep(Duration::from_secs(8)).await;

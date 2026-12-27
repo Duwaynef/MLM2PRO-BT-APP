@@ -705,9 +705,10 @@ impl Shared {
             Output::Unusable(_) | Output::Lost(_) => {}
             // The authentication verdict. The Bluetooth link runs the same
             // form walk as the LAN: the session itself puts the next form
-            // at the front on a refusal or a no-answer, and ends with the
-            // notice when the unit took no form, so these lines only report
-            // the verdict — the walk's own lines say what follows.
+            // at the front on a refusal or a no-answer, and the walk ends
+            // logged-only (no popup) when the unit took no form, so these
+            // lines only report the verdict — the walk's own lines say what
+            // follows.
             Output::AuthFinished(true, _, _) => self.log_line(
                 LogLevel::Info,
                 "MLM2XPRO: APIAuthenticate accepted; continuing to session setup",
