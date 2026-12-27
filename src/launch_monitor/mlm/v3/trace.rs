@@ -1450,6 +1450,48 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
+    /// The scan, connect and status lines of the BLE drivers print the
+    /// advertised name `MLM2-<serial>`: through the mask the log never shows
+    /// the serial (2026-12-27 log).
+    #[test]
+    fn the_ble_name_lines_never_show_the_serial() {
+        let name = "MLM2-M2P1A2B3C4D";
+        for line in [
+            format!(
+                "Native BLE: Found device: {} (Strong)",
+                mask_serial_names(name)
+            ),
+            format!("CONNECTING: {}", mask_serial_names(name)),
+            format!("Native BLE: Connecting to {}", mask_serial_names(name)),
+        ] {
+            assert!(!line.contains("M2P1A2B3C4D"), "{line}");
+            assert!(line.contains("MLM2-"), "{line}");
+        }
+    }
+
+    /// The BLE drivers must route every advertised name through the mask.
+    #[test]
+    fn the_ble_drivers_mask_names_in_their_lines() {
+        for (file, text) in [
+            (
+                "native_ble/handshake.rs",
+                include_str!("../mlm2pro/native_ble/handshake.rs"),
+            ),
+            ("bluetooth.rs", include_str!("../mlm2pro/bluetooth.rs")),
+        ] {
+            for bad in [
+                "device: {name}",
+                "CONNECTING: {name}",
+                "CONNECTING: {display_name}",
+                "Connecting to {display_name}",
+                "connect to {name}",
+                "for {display_name}",
+            ] {
+                assert!(!text.contains(bad), "{file}: unmasked `{bad}`");
+            }
+        }
+    }
+
     #[test]
     fn home_addresses_keep_their_last_number_only() {
         let home: IpAddr = "192.168.1.42".parse().unwrap();

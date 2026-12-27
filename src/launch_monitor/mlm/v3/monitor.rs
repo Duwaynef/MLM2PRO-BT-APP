@@ -2136,7 +2136,10 @@ impl V3Monitor {
             LogLevel::Info,
             &format!("MLM2XPRO: connecting to a unit ({strength:?})"),
         );
-        self.set_text(MonitorLinkState::Connecting, format!("CONNECTING: {name}"));
+        self.set_text(
+            MonitorLinkState::Connecting,
+            format!("CONNECTING: {}", super::trace::mask_serial_names(&name)),
+        );
         open_link(&peripheral, &filter::REQUIRED, logger).await?;
         if name.trim().is_empty() {
             if let Some(gap) = recover_gap_name(&peripheral, shared, trace).await {
@@ -2752,14 +2755,15 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         f.monitor.shared.set_commands(Some(tx));
         f.ctx.update_ui(|ui| {
-            ui.mlm2pro_mut().camera_streams[0] =
-                Some(crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+            ui.mlm2pro_mut().camera_streams[0] = Some(
+                crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
                     camera_id: 0,
                     fps: 20,
                     width: 768,
                     height: 720,
                     url: "rtsp://192.0.2.44:554/live".to_string(),
-                });
+                },
+            );
         });
         f.monitor.stop_all_streams();
         let mut stops = Vec::new();

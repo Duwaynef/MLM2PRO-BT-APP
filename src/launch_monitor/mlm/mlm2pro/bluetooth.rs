@@ -593,9 +593,10 @@ impl BluetoothManager {
                 continue;
             }
             let name = peripheral_name(&p).await;
-            self.ctx
-                .logger
-                .info(format!("Bluetooth: Found known device: {name}"));
+            self.ctx.logger.info(format!(
+                "Bluetooth: Found known device: {}",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+            ));
             if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await {
                 continue;
             }
@@ -650,9 +651,10 @@ impl BluetoothManager {
             if let Some(rssi) = found.properties.rssi {
                 self.ctx.set_lm_rssi(rssi);
             }
-            self.ctx
-                .logger
-                .info(format!("Bluetooth: Found device: {name} ({strength:?})"));
+            self.ctx.logger.info(format!(
+                "Bluetooth: Found device: {} ({strength:?})",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+            ));
             if auto_scan
                 && auto::screen_best(&self.ctx, &p, &name, &sightings, RapsodoModel::Mlm2Pro).await
             {
@@ -700,10 +702,14 @@ impl BluetoothManager {
         }
 
         let name = peripheral_name(&p).await;
-        self.ctx.set_lm_status(format!("CONNECTING: {name}"));
-        self.ctx
-            .logger
-            .info(format!("Attempting to connect to {name}"));
+        self.ctx.set_lm_status(format!(
+            "CONNECTING: {}",
+            crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+        ));
+        self.ctx.logger.info(format!(
+            "Attempting to connect to {}",
+            crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+        ));
 
         let code_expire = self
             .ctx
@@ -743,9 +749,10 @@ impl BluetoothManager {
         };
         if let Err(e) = opened {
             let e = format!("{e:#}");
-            self.ctx
-                .logger
-                .error(format!("Error connecting to device {name}: {e}"));
+            self.ctx.logger.error(format!(
+                "Error connecting to device {}: {e}",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+            ));
             if should_recover_discovery_error(&e) {
                 *self
                     .discovery_timeout_mac

@@ -178,9 +178,10 @@ impl NativeWifiManager {
                 continue;
             }
             let name = peripheral_name(&p).await;
-            self.ctx
-                .logger
-                .info(format!("Native BLE: Found known device: {name}"));
+            self.ctx.logger.info(format!(
+                "Native BLE: Found known device: {}",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+            ));
             if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await {
                 continue;
             }
@@ -239,9 +240,10 @@ impl NativeWifiManager {
             if let Some(rssi) = found.properties.rssi {
                 self.ctx.set_lm_rssi(rssi);
             }
-            self.ctx
-                .logger
-                .info(format!("Native BLE: Found device: {name} ({strength:?})"));
+            self.ctx.logger.info(format!(
+                "Native BLE: Found device: {} ({strength:?})",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&name)
+            ));
             if auto_scan
                 && auto::screen_best(&self.ctx, &p, &name, &sightings, RapsodoModel::Mlm2Pro).await
             {
@@ -269,11 +271,14 @@ impl NativeWifiManager {
         let local_name = usable_local_name(&p).await;
         // Short on purpose: the banner is one line, and the device name is
         // the part the ellipsis cuts when the line is too narrow.
-        self.ctx
-            .set_lm_status(format!("CONNECTING: {display_name}"));
-        self.ctx
-            .logger
-            .info(format!("Native BLE: Connecting to {display_name}"));
+        self.ctx.set_lm_status(format!(
+            "CONNECTING: {}",
+            crate::launch_monitor::mlm::v3::trace::mask_serial_names(&display_name)
+        ));
+        self.ctx.logger.info(format!(
+            "Native BLE: Connecting to {}",
+            crate::launch_monitor::mlm::v3::trace::mask_serial_names(&display_name)
+        ));
 
         // The shared connect-and-discover; a failure closes the link. A
         // disconnect while it runs drops the new link at once.
@@ -295,7 +300,8 @@ impl NativeWifiManager {
         if let Err(e) = opened {
             let e = format!("{e:#}");
             self.ctx.logger.error(format!(
-                "Native BLE: Connect failed for {display_name}: {e}"
+                "Native BLE: Connect failed for {}: {e}",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&display_name)
             ));
             if crate::ble::is_service_discovery_timeout(&e) {
                 *self
@@ -450,7 +456,8 @@ impl NativeWifiManager {
         }
         let Some(advertised_name) = advertised_name else {
             self.ctx.logger.error(format!(
-                "Native BLE: Cannot derive session key for {display_name} — advertised local_name and GATT Device Name are both missing or shorter than 4 bytes"
+                "Native BLE: Cannot derive session key for {} — advertised local_name and GATT Device Name are both missing or shorter than 4 bytes",
+                crate::launch_monitor::mlm::v3::trace::mask_serial_names(&display_name)
             ));
             self.cleanup_ble_only().await;
             return false;
