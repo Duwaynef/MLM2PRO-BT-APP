@@ -118,7 +118,7 @@ its job, not a fault. Re-pair it once and it stays paired.
   and Impact Vision clips when they exist. Videos play in the page with speed and
   frame controls.
 - **Settings** — simulator choice, Connect Automatically, Tournament Mode (on by
-  default, also after updating), and a short list of launch-monitor settings (for the MLM2PRO: Auto Wake, Ball and, on
+  default, also after updating), and a short list of launch-monitor settings (for the MLM2PRO: Ball and, on
   Native Wi-Fi, Tracking Mode; for the MLM2XPRO and Square Golf: their main
   options). This is a small subset — the full settings stay in the desktop app.
 

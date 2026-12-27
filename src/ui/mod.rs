@@ -10426,7 +10426,6 @@ mod tests {
                     "Model:",
                     "Connection Mode:",
                     "Auto-Connect Launch Monitor",
-                    "Wake Launch Monitor Automatically",
                     "Reconnect Wait Time:",
                     "Ball:",
                     "Device Name:",

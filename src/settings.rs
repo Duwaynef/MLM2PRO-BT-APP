@@ -2996,7 +2996,6 @@ pub fn setting_label(pointer: &str) -> String {
         "/LaunchMonitor/AutoStartLaunchMonitor" => "Auto-Connect Launch Monitor",
         "/LaunchMonitor/ReconnectInterval" => "Reconnect Wait Time",
         "/LaunchMonitor/CustomExportPath" => "Shot Export Folder",
-        "/Monitors/Mlm2Pro/AutoWake" => "Wake Launch Monitor Automatically",
         "/Monitors/Mlm2Pro/BallType" => "Ball",
         "/Monitors/Mlm2Pro/SendClubSelection" => "Send Selected Club to Launch Monitor",
         "/Monitors/Mlm2Pro/Barometer" => "Air Pressure",
@@ -3694,7 +3693,6 @@ pub(crate) mod distinctive {
         s.video.show_quality_badge = true;
         s.video.show_ball_tracer = true;
         s.video.show_clubhead_overlay = true;
-        s.monitors.mlm2pro.auto_wake = false;
         s.monitors.mlm2pro.fw6.show_ball_position_video = false;
         s.monitors.mlm2pro.fw6.ball_video_window.scale = 1.75;
         s.monitors.mlm2pro.fw6.ball_video_close_delay = 6.5;
@@ -5106,7 +5104,26 @@ mod tests {
         let parsed = read(legacy);
         assert_eq!(parsed.monitors.mlm2pro.connection_mode, ConnectionMode::Usb);
         assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
-        assert!(!parsed.monitors.mlm2pro.auto_wake);
+    }
+
+    /// The dropped AutoWake key: an old file that has it loads fine, keeps
+    /// its other values, and the next save no longer writes it.
+    #[test]
+    fn an_old_auto_wake_key_loads_and_is_not_saved_again() {
+        let (_keep, path) = temp_settings_path("auto-wake");
+        let mut json = flat_settings_json();
+        json["Monitors"] = serde_json::json!({ "Mlm2Pro": {
+            "ConnectionMode": "Usb",
+            "AutoWake": false
+        } });
+        fs::write(&path, json.to_string()).unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.monitors.mlm2pro.connection_mode, ConnectionMode::Usb);
+        save_settings(&path, &loaded).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("AutoWake"), "AutoWake was written again");
+        let again = load_settings(&path);
+        assert_eq!(again.monitors.mlm2pro.connection_mode, ConnectionMode::Usb);
     }
 
     #[test]
@@ -6203,7 +6220,6 @@ mod tests {
             Mlm2ProSettings {
                 connection_mode: ConnectionMode::NativeWifi,
                 bluetooth_device_name: "MLM2-TEST".into(),
-                auto_wake: false,
                 known_bluetooth_ids: vec!["test-id-1".into(), "test-id-2".into()],
                 ball_type: Default::default(),
                 // The old file has no FW 6 / ball-video keys: all defaults (video on,
@@ -6286,6 +6302,8 @@ mod tests {
             // (true -> High, false -> Standard) and dropped from the file.
             ("ApplicationSettings", "HighContrast"),
             ("LaunchMonitor", "UseBackupManager"),
+            // Dropped: wake-before-arm is automatic, nothing read it.
+            ("LaunchMonitor", "AutoWake"),
             // Removed with the Auto-Disarm setting: 203 always disarms now.
             ("LaunchMonitor", "AutoDisarm"),
             // Retired with automatic pruning: `shots/` is never auto-deleted.
@@ -6733,7 +6751,6 @@ mod tests {
             ("/LaunchMonitor/ReconnectInterval", (11_u64).into()),
             ("/LaunchMonitor/CustomExportPath", "Mine".into()),
             // MLM2PRO.
-            ("/Monitors/Mlm2Pro/AutoWake", false.into()),
             ("/Monitors/Mlm2Pro/BallType", "ProV1".into()),
             ("/Monitors/Mlm2Pro/AutoProvisionWifi", true.into()),
             ("/Monitors/Mlm2Pro/WifiSsid", "HomeNet".into()),

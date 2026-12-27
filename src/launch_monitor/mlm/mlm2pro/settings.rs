@@ -18,7 +18,6 @@ pub struct Mlm2ProSettings {
     pub connection_mode: ConnectionMode,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub bluetooth_device_name: String,
-    pub auto_wake: bool,
     #[serde(
         rename = "KnownBluetoothIDs",
         deserialize_with = "deserialize_null_default"
@@ -42,7 +41,6 @@ impl Default for Mlm2ProSettings {
         Self {
             connection_mode: ConnectionMode::ThirdPartyBle,
             bluetooth_device_name: "MLM2-".to_string(),
-            auto_wake: true,
             known_bluetooth_ids: Vec::new(),
             ball_type: BallType::default(),
             fw6: Fw6Settings::default(),
@@ -63,7 +61,6 @@ impl Mlm2ProSettings {
     pub fn merge_draft(&mut self, draft: &Self) {
         // LaunchMonitor (preserve bluetooth_device_name & known_bluetooth_ids)
         self.connection_mode = draft.connection_mode;
-        self.auto_wake = draft.auto_wake;
         self.ball_type = draft.ball_type;
         self.fw6.merge_draft(&draft.fw6);
         // Native Wi-Fi (preserve link_cache)
@@ -376,7 +373,6 @@ mod tests {
         expected.extend([
             "AlgoMode",
             "AutoProvisionWifi",
-            "AutoWake",
             "Barometer",
             "BallType",
             "BallVideoCloseDelay",
@@ -424,7 +420,6 @@ mod tests {
         });
         let loaded: Mlm2ProSettings = serde_json::from_value(old).unwrap();
         let mut expected = defaults.clone();
-        expected["AutoWake"] = false.into();
         expected["Barometer"] = 990.0.into();
         expected["SleepSeconds"] = 60.into();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);

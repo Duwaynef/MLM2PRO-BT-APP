@@ -5879,7 +5879,6 @@ mod tests {
             Page::LaunchMonitor,
             &[
                 "Auto-Connect Launch Monitor",
-                "Wake Launch Monitor Automatically",
                 "Ball:",
                 "Device Name:",
                 "Reconnect Wait Time:",

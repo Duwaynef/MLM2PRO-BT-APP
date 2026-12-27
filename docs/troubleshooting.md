@@ -17,7 +17,7 @@ Most problems have a quick fix. Find your symptom below and work through the ste
 - **macOS:** Check **System Settings** -> **Privacy & Security** -> **Bluetooth** and make sure **MLM2PRO-BT-APP** is allowed. Quit and reopen the app after changing it.
 - **Linux:** Check that BlueZ is running: `systemctl status bluetooth`. Start it with `sudo systemctl enable --now bluetooth` and run `rfkill unblock bluetooth`.
 - Move the computer (or USB Bluetooth adapter) closer to the MLM2PRO.
-- Check that **Auto-Connect Launch Monitor** and **Wake Launch Monitor Automatically** are ticked in **Settings** -> **Launch Monitor**.
+- Check that **Auto-Connect Launch Monitor** is ticked in **Settings** -> **Launch Monitor**.
 
 **First-time pairing problems (Bluetooth Only mode)**
 

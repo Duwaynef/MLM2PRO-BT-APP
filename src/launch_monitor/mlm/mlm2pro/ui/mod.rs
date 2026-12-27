@@ -119,7 +119,6 @@ impl MonitorUiPanel for Mlm2ProPanel {
 
     fn connection_restore(&self) -> &'static [&'static str] {
         &[
-            "/Monitors/Mlm2Pro/AutoWake",
             "/Monitors/Mlm2Pro/SendClubSelection",
             "/Monitors/Mlm2Pro/BallType",
             "/Monitors/Mlm2Pro/Barometer",

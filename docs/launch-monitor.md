@@ -246,12 +246,11 @@ What the log gives back, per connection attempt (`XPRO-BLE`, `XPRO-WIFI`, `XPRO-
 
 The first constants to check when a mode fails are marked in the source, and they are no longer guesses: the wire ids, the `PIPIPI_DR`/`POPOPO` sentinels and the file-transfer ports (64646/64660) are verified against the unit's behaviour and captures, and there is no CoAP exchange on V3. The CurveZMQ key seed is verified too: the server key is fetched from the unit's `:53560` over a plain socket — it sends 100 random bytes and XOR-decodes the first 41 bytes of the reply into a Z85 key — exactly what the `:53560` probe here does, as the vendor app does it, and the client keypair is generated fresh per connection. The XPRO fetch accepts a reply as short as the 41-byte key stride, and the trace logs the exchange's public facts: which ports answered, the reply's length and frame count, and the peer's ZMTP mechanism and version. What stays open: the authentication key material, the USB ids and subnet, and activation. The trace names each of them when it matters.
 
-## Auto-Connect, Auto-Wake, and Reconnecting
+## Auto-Connect and Reconnecting
 
 These live in **Settings** -> **Launch Monitor**:
 
 - **Auto-Connect Launch Monitor:** Connects as soon as the app opens and keeps trying in the background. Leave this on.
-- **Wake Launch Monitor Automatically:** Wakes the unit if it has gone to sleep.
 - **Ball:** The ball you play, which is what the unit reports your shots for. The default is **Callaway RPT (came with the MLM2PRO)**, the ball the unit ships with; change it only when you play a different one, because the unit corrects spin and flight per ball. It applies in Wi-Fi and USB mode as soon as you save, and over Bluetooth from the next connection on.
 - **Reconnect Wait Time:** How many seconds to wait between reconnect attempts after the connection drops (default **10 s**).
 - **Device Name:** Read-only. Shows the unit the app last connected to.

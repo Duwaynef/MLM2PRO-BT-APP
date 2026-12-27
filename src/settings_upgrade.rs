@@ -379,7 +379,6 @@ const V0_KEYS: [(&str, &[&str]); 6] = [
             "CustomExportPath",
             "ConnectionMode",
             "BluetoothDeviceName",
-            "AutoWake",
             "KnownBluetoothIDs",
         ],
     ),
@@ -429,12 +428,7 @@ const V0_KEYS: [(&str, &[&str]); 6] = [
 const MLM2PRO_KEYS: [(&str, &[&str]); 3] = [
     (
         "LaunchMonitor",
-        &[
-            "ConnectionMode",
-            "BluetoothDeviceName",
-            "AutoWake",
-            "KnownBluetoothIDs",
-        ],
+        &["ConnectionMode", "BluetoothDeviceName", "KnownBluetoothIDs"],
     ),
     (V0_KEYS[3].0, V0_KEYS[3].1),
     (V0_KEYS[4].0, V0_KEYS[4].1),
@@ -590,7 +584,6 @@ mod tests {
         let mlm2pro = &mut expected.monitors.mlm2pro;
         mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle;
         mlm2pro.bluetooth_device_name = "MLM2-TEST".into();
-        mlm2pro.auto_wake = false;
         mlm2pro.known_bluetooth_ids = vec!["test-id-1".into()];
         mlm2pro.web_api.web_api_url = "https://webapi.example.invalid/api/simulator/user/".into();
         mlm2pro.web_api.web_api_code = "plain-code".into();

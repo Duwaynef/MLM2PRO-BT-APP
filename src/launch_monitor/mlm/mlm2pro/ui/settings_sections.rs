@@ -52,28 +52,6 @@ pub(super) fn connection_options(
     let mut dirty = false;
     match slot {
         ConnectionSlot::AfterAutoConnect => {
-            let (_, slot) = check_row(ui, |ui| {
-                if ui
-                    .checkbox(
-                        &mut draft.monitors.mlm2pro.auto_wake,
-                        "Wake Launch Monitor Automatically",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-            });
-            restore_in(
-                ui,
-                slot,
-                cx.ctx,
-                &cx.state.settings,
-                edit.json,
-                draft,
-                edit.undo,
-                &["/Monitors/Mlm2Pro/AutoWake"],
-                "",
-            );
             dirty |= fw6::settings_ui::send_club_row(ui, cx, V3Identity::Mlm2Pro, draft, edit);
             dirty
         }
