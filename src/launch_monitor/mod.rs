@@ -34,6 +34,15 @@ use std::any::Any;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// Whether the active monitor, as `settings` configure it, reports a ball
+/// state (`MonitorCapabilities::ball_status`): the floating ball pill's rows
+/// show only for those.
+pub fn reports_ball_status(settings: &crate::settings::AppSettings) -> bool {
+    MonitorRegistry::with_defaults()
+        .descriptor(settings.monitors.active_monitor)
+        .is_some_and(|d| (d.capabilities)(settings).ball_status)
+}
+
 /// Device I/O started by a [`LaunchMonitor`] method. It owns everything it
 /// needs, so it can be spawned, delayed or bounded by a timeout. Nothing is sent
 /// to the device until it is polled.

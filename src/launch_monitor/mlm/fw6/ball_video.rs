@@ -20,6 +20,10 @@ use crate::launch_monitor::mlm::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::{BallState, MonitorCommand, MonitorUiContext, SectionState};
 use crate::settings::AppSettings;
+pub(crate) use crate::ui::ball_pill::pill_for;
+#[cfg(test)]
+pub(crate) use crate::ui::ball_pill::PillTone;
+use crate::ui::ball_pill::{paint_pill, PillAnchor};
 use crate::ui::form::{check_row, note, restore, restore_in, setting_row, sub_heading};
 use crate::ui::place_controls::{PlaceControls, WindowOptions};
 use crate::ui::theme;
@@ -163,24 +167,6 @@ pub fn settings_rows(
         "On by default. Opens while the unit waits for the ball and closes on a shot, disarm or disconnect.",
     );
     dirty
-}
-
-/// What the pill on top of the video says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PillTone {
-    Error,
-    Warning,
-    Good,
-}
-
-/// The pill for the unit's ball state; nothing while the unit cannot tell.
-pub(crate) fn pill_for(ball: BallState) -> Option<(&'static str, PillTone)> {
-    match ball {
-        BallState::Unknown => None,
-        BallState::Missing => Some(("BALL NOT FOUND", PillTone::Error)),
-        BallState::Found => Some(("OUT OF HITTING AREA", PillTone::Warning)),
-        BallState::Locked => Some(("READY", PillTone::Good)),
-    }
 }
 
 /// What to draw over the video.
@@ -462,7 +448,7 @@ impl BallVideo {
             }
             // The pill sits on top of the video, near its top edge.
             if let Some((text, tone)) = pill.filter(|_| stage.width() >= MIN_PILL_WIDTH) {
-                paint_pill(&ui, stage, text, tone, &palette);
+                paint_pill(&ui, stage, text, tone, &palette, PillAnchor::Top);
             }
             // The borderless chrome, as the shot video popup's: drag the
             // picture to move the window, the x in its corner closes it, and
@@ -627,41 +613,6 @@ fn paint_overlay(
         painter.circle_filled(at, 5.0, palette.text);
         painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5_f32, palette.accent));
     }
-}
-
-fn paint_pill(
-    ui: &egui::Ui,
-    stage: egui::Rect,
-    text: &str,
-    tone: PillTone,
-    palette: &theme::Palette,
-) {
-    let fill = match tone {
-        PillTone::Error => palette.error,
-        PillTone::Warning => palette.warning,
-        PillTone::Good => palette.good,
-    };
-    // Grows with the window, to be readable from the tee.
-    let font = (stage.width() * 0.07).clamp(11.0, 40.0);
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::FontId::proportional(font),
-        theme::text_on(fill),
-    );
-    let pad = egui::vec2(font * 0.8, font * 0.35);
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(
-            stage.center().x,
-            stage.top() + pad.y + galley.size().y * 0.5 + font * 0.4,
-        ),
-        galley.size() + pad * 2.0,
-    );
-    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
-    ui.painter().galley(
-        rect.center() - galley.size() * 0.5,
-        galley,
-        theme::text_on(fill),
-    );
 }
 
 #[cfg(test)]

@@ -25,6 +25,9 @@ pub struct MonitorCapabilities {
     pub player_sync: bool,
     /// The simulator may arm the device.
     pub remote_arm: bool,
+    /// The driver reports a ball state (`BallWait::ball`) while it waits for
+    /// a shot: the floating ball pill and its Settings rows need it.
+    pub ball_status: bool,
 }
 
 impl MonitorCapabilities {
@@ -38,5 +41,6 @@ impl MonitorCapabilities {
         alignment: false,
         player_sync: false,
         remote_arm: false,
+        ball_status: false,
     };
 }

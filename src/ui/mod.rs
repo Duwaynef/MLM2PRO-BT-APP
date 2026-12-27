@@ -18,6 +18,7 @@ pub mod window_place;
 
 pub(crate) mod about;
 mod ball_picker;
+pub(crate) mod ball_pill;
 mod camera_controls;
 mod debug;
 mod ffmpeg_notice;
@@ -296,6 +297,10 @@ pub struct AppShell {
     /// Where the Last Shot window is, while it is open.
     last_shot_window: Option<WindowMemory>,
     replay_popup: Option<replay_popup::ReplayPopup>,
+    /// The floating ball status pill window, while it is open.
+    ball_pill: ball_pill::BallPill,
+    /// Its place controls, on the Settings Replay & Videos page.
+    ball_pill_place: place_controls::PlaceControls,
     popup_place: place_controls::PlaceControls,
     /// The putting popup's place controls, on the Settings Putting page.
     putting_place: place_controls::PlaceControls,
@@ -453,6 +458,8 @@ impl AppShell {
             },
             last_shot_window: None,
             replay_popup: None,
+            ball_pill: Default::default(),
+            ball_pill_place: Default::default(),
             popup_place: Default::default(),
             putting_place: Default::default(),
             main_window,
@@ -2055,6 +2062,8 @@ impl eframe::App for AppShell {
             ctx: &self.ctx,
             state: &ui_state,
         };
+        // The pill first: the ball video popup opens after it, above it.
+        self.ball_pill.show(egui_ctx, &cx);
         self.monitor_panel.windows(egui_ctx, &cx);
 
         // The Last Shot window: open when the "Open at Start" setting says so
@@ -6474,6 +6483,16 @@ mod tests {
                     spot: None,
                 };
             });
+            // The floating ball status pill, as a connected monitor that
+            // reports a ball state waits for a ball.
+            self.ctx.update_settings(|s| {
+                s.video.ball_pill_enabled = true;
+                s.video.ball_pill_when = crate::settings::BallPillWhen::Connected;
+            });
+            self.ctx.update_ui(|ui| {
+                ui.monitor_capabilities.ball_status = true;
+                ui.monitor_link = Some(crate::launch_monitor::MonitorLinkState::Connected);
+            });
             let state = self.ctx.snapshot();
             let cx = MonitorUiContext {
                 ctx: &self.ctx,
@@ -6618,6 +6637,62 @@ mod tests {
             "unexpected window failures: {}",
             test.failures.get()
         );
+    }
+
+    /// The floating ball status pill opens by its rules and closes when they
+    /// stop holding, and it is part of every window test (`open_all`).
+    #[test]
+    fn ball_pill_window_follows_its_rules() {
+        use crate::launch_monitor::{BallState, BallWait, MonitorLinkState};
+        let mut test = WindowTest::new("ball-pill");
+        let pill_open = |titles: &[Option<String>]| {
+            titles
+                .iter()
+                .flatten()
+                .any(|t| t.contains("Ball Status Pill"))
+        };
+        test.ctx.update_ui(|ui| {
+            ui.monitor_capabilities.ball_status = true;
+            ui.monitor_link = Some(MonitorLinkState::Connected);
+            ui.ball_wait = BallWait {
+                armed: true,
+                processing: false,
+                ball: BallState::Found,
+                spot: None,
+            };
+        });
+        assert!(!pill_open(&test.draw()), "off by default");
+        test.ctx
+            .update_settings(|s| s.video.ball_pill_enabled = true);
+        assert!(pill_open(&test.draw()), "armed and waiting");
+        assert!(test.app.ball_pill.is_open());
+        test.ctx.update_ui(|ui| ui.ball_wait.armed = false);
+        assert!(
+            !pill_open(&test.draw()),
+            "waiting only closes when disarmed"
+        );
+        test.ctx.update_settings(|s| {
+            s.video.ball_pill_when = crate::settings::BallPillWhen::Connected;
+        });
+        assert!(pill_open(&test.draw()), "whole time connected");
+        test.ctx
+            .update_ui(|ui| ui.ball_wait.ball = BallState::Unknown);
+        assert!(
+            !pill_open(&test.draw()),
+            "a unit that cannot tell has no pill"
+        );
+        test.ctx
+            .update_ui(|ui| ui.ball_wait.ball = BallState::Missing);
+        assert!(pill_open(&test.draw()));
+        test.ctx
+            .update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Disconnected));
+        assert!(!pill_open(&test.draw()), "closes on a disconnect");
+        test.ctx.update_ui(|ui| {
+            ui.monitor_link = Some(MonitorLinkState::Connected);
+            ui.monitor_capabilities.ball_status = false;
+        });
+        assert!(!pill_open(&test.draw()), "no ball info, no pill");
+        assert_eq!(test.failures.get(), 0);
     }
 
     /// Separate window-test pass for the first-time setup window: the other
@@ -13929,16 +14004,16 @@ mod tests {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 12, "{windows:?}");
+            assert_eq!(windows.len(), 13, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 11);
+        assert_eq!(test.draw().len(), 12);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 12 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 13 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 

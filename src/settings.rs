@@ -1644,6 +1644,14 @@ pub struct VideoSettings {
     /// does.
     pub popup_linger_secs: u32,
     pub popup_window: SavedPlace,
+    /// The floating ball status pill: a small borderless window with only
+    /// the ball pill, for every monitor that reports a ball state. Off by
+    /// default.
+    pub ball_pill_enabled: bool,
+    /// When the floating pill shows.
+    pub ball_pill_when: BallPillWhen,
+    /// Where the user left the floating pill (screen, corner, size).
+    pub ball_pill_window: SavedPlace,
     /// What video decoding uses: what detection measured, or software only.
     pub decode_hardware: HwAccelChoice,
     /// What video encoding uses — the Impact Vision clip and the phone's
@@ -1653,6 +1661,28 @@ pub struct VideoSettings {
     /// edits it: the app writes it, and a mismatch with the app version or
     /// the `ffmpeg` invalidates it.
     pub hw_detection: Option<crate::video::hardware::Detection>,
+}
+
+/// When the floating ball status pill shows. The variant name is what gets
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BallPillWhen {
+    /// Only while the unit is armed and waits for a ball.
+    #[default]
+    Waiting,
+    /// The whole time the unit is connected.
+    Connected,
+}
+
+impl BallPillWhen {
+    pub const ALL: [Self; 2] = [Self::Connected, Self::Waiting];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Whole time connected",
+            Self::Waiting => "Only while waiting for a ball",
+        }
+    }
 }
 
 /// How two videos share a window.
@@ -2060,6 +2090,9 @@ impl Default for VideoSettings {
             popup_layout: ReplayLayout::default(),
             popup_linger_secs: 3,
             popup_window: SavedPlace::default(),
+            ball_pill_enabled: false,
+            ball_pill_when: BallPillWhen::default(),
+            ball_pill_window: SavedPlace::default(),
             decode_hardware: HwAccelChoice::default(),
             encode_hardware: HwAccelChoice::default(),
             hw_detection: None,
@@ -3839,6 +3872,9 @@ pub(crate) mod distinctive {
         });
         s.video.popup_linger_secs = 9;
         s.video.popup_window.scale = 2.0;
+        s.video.ball_pill_enabled = true;
+        s.video.ball_pill_when = BallPillWhen::Connected;
+        s.video.ball_pill_window.scale = 1.5;
         s.application_settings.main_window.maximized = true;
 
         // The remote: every field differs from the default.
@@ -4203,6 +4239,50 @@ mod tests {
         }));
         assert_eq!(damaged.cockpit_home, d.cockpit_home);
         assert_eq!(damaged.range_hud_home, d.range_hud_home);
+    }
+
+    #[test]
+    fn ball_pill_settings_default_off_round_trip_and_reset() {
+        let d = AppSettings::default();
+        assert!(!d.video.ball_pill_enabled, "off by default");
+        assert_eq!(d.video.ball_pill_when, BallPillWhen::Waiting);
+        assert_eq!(d.video.ball_pill_window, SavedPlace::default());
+        // An old file without the keys gets the defaults.
+        let old = read(&format!(
+            r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Video": {{}} }}"#
+        ));
+        assert!(!old.video.ball_pill_enabled);
+        assert_eq!(old.video.ball_pill_when, BallPillWhen::Waiting);
+        // A bad value gets the default without touching the others.
+        let bad = read(&format!(
+            r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Video": {{ "BallPillEnabled": true, "BallPillWhen": "Never" }} }}"#
+        ));
+        assert!(bad.video.ball_pill_enabled);
+        assert_eq!(bad.video.ball_pill_when, BallPillWhen::Waiting);
+        // PascalCase keys round-trip, the place included.
+        let mut s = AppSettings::default();
+        s.video.ball_pill_enabled = true;
+        s.video.ball_pill_when = BallPillWhen::Connected;
+        s.video.ball_pill_window.scale = 1.5;
+        s.video.ball_pill_window.position = Some([10.0, 20.0]);
+        let json = serde_json::to_string_pretty(&s).unwrap();
+        for key in [
+            "\"BallPillEnabled\": true",
+            "\"BallPillWhen\": \"Connected\"",
+            "\"BallPillWindow\"",
+        ] {
+            assert!(json.contains(key), "{key}");
+        }
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value[crate::settings_upgrade::VERSION_KEY] = CURRENT_VERSION.into();
+        let back = read(&value.to_string());
+        assert_eq!(back.video.ball_pill_when, BallPillWhen::Connected);
+        assert_eq!(back.video.ball_pill_window, s.video.ball_pill_window);
+        // Restoring the defaults puts all three back.
+        let reset = back.restored_defaults();
+        assert!(!reset.video.ball_pill_enabled);
+        assert_eq!(reset.video.ball_pill_when, BallPillWhen::Waiting);
+        assert_eq!(reset.video.ball_pill_window, SavedPlace::default());
     }
 
     #[test]
@@ -6021,6 +6101,8 @@ mod tests {
             // Added after version 0: the draw-time hide of empty columns
             // and tiles, on by default.
             "/HomePanels/AutoHideEmpty",
+            // Added after version 0: the floating ball status pill.
+            "/Video/BallPill",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {

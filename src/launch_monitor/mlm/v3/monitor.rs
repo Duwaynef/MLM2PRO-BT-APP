@@ -237,6 +237,7 @@ static BLE_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: false,
     player_sync: true,
     remote_arm: true,
+    ball_status: false,
 };
 
 /// Wi-Fi (experimental): Bluetooth provisions the join, the LAN carries the
@@ -250,6 +251,7 @@ static LAN_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: true,
     player_sync: true,
     remote_arm: true,
+    ball_status: true,
 };
 
 /// USB (experimental): the cable is the whole link, carrying live cameras,
@@ -263,6 +265,7 @@ static USB_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: true,
     player_sync: true,
     remote_arm: true,
+    ball_status: true,
 };
 
 pub fn mode_capabilities(mode: ConnectionMode) -> &'static MonitorCapabilities {
