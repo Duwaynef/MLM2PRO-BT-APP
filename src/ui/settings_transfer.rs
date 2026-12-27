@@ -23,6 +23,27 @@ pub(super) struct Transfer {
     chosen: Receiver<Option<PathBuf>>,
 }
 
+/// The folder the last export or import used, for the next dialog (this run).
+static LAST_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Where the file dialog starts: the folder last used, else the user's
+/// Documents, else the home folder; never the app's working folder.
+fn start_dir(
+    last: Option<std::path::PathBuf>,
+    documents: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    [last, documents, home]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_dir())
+}
+
+fn default_dir() -> Option<std::path::PathBuf> {
+    let last = LAST_DIR.lock().ok().and_then(|g| g.clone());
+    start_dir(last, dirs::document_dir(), dirs::home_dir())
+}
+
 fn export_name(now: DateTime<Local>) -> String {
     format!("MLM2PRO-BT-APP-Settings-{}.json", now.format("%Y-%m-%d"))
 }
@@ -58,7 +79,10 @@ pub(super) fn buttons(app: &mut AppShell, ui: &mut egui::Ui) {
         return;
     };
     let chosen = open_dialog(ui.ctx(), move || {
-        let dialog = rfd::FileDialog::new().add_filter("Settings", &["json"]);
+        let mut dialog = rfd::FileDialog::new().add_filter("Settings", &["json"]);
+        if let Some(dir) = default_dir() {
+            dialog = dialog.set_directory(dir);
+        }
         match direction {
             Direction::Export => dialog
                 .set_title("Export Settings")
@@ -88,6 +112,9 @@ pub(super) fn poll(app: &mut AppShell, egui_ctx: &egui::Context) {
     let Some(path) = path else {
         return;
     };
+    if let (Some(dir), Ok(mut last)) = (path.parent(), LAST_DIR.lock()) {
+        *last = Some(dir.to_path_buf());
+    }
     match direction {
         Direction::Export => match export(&app.ctx, path) {
             Ok(path) => {
@@ -149,6 +176,25 @@ mod tests {
     use super::*;
     use crate::settings::load_settings;
     use chrono::TimeZone;
+
+    #[test]
+    fn the_dialog_starts_in_last_used_then_documents_then_home() {
+        let guard = crate::testdirs::TempDirGuard::new("transfer-start-dir");
+        let base = guard.path().to_path_buf();
+        let (last, docs, home) = (base.join("last"), base.join("docs"), base.join("home"));
+        for d in [&last, &docs, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let some = |p: &std::path::Path| Some(p.to_path_buf());
+        assert_eq!(start_dir(some(&last), some(&docs), some(&home)), some(&last));
+        assert_eq!(start_dir(None, some(&docs), some(&home)), some(&docs));
+        // A missing folder is skipped.
+        assert_eq!(
+            start_dir(some(&base.join("gone")), some(&base.join("none")), some(&home)),
+            some(&home)
+        );
+        assert_eq!(start_dir(None, None, None), None);
+    }
 
     #[test]
     fn exports_are_named_and_dated() {
