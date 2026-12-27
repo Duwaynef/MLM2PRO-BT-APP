@@ -59,7 +59,7 @@ The details are in `.agents/skills/`. **Before reading or changing an area below
 ```bash
 cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
 ```
-- Testing is local. GitHub Actions only as the last step before a release, on a temporary test branch, with the user's approval; never push (pushing `mlm2pro-linux` publishes a preview release).
+- Testing is local. GitHub Actions only as the last step before a release, on a temporary test branch, with the user's approval; never push (pushing `mlm2pro-linux` publishes a preview release). Full `v*` releases are created as drafts: add the title and release notes on the release page, then publish by hand.
 - The Windows compile check runs natively on a Windows machine, always with `--target x86_64-pc-windows-msvc` (`cargo check --all-targets`), and the report names the target. This PC cannot cross-compile for Windows.
 - Builds stay in the working copy's `target/`; temp files only in `/tmp/mlm2pro-bt-app/<task>/` (skill `temp-and-builds`). After UI changes resize every window (`TC-GUI11`); new windows go into `WindowTest::open_all`; never let content set its own width.
 - External opens (never the user's browser) go only through `crate::external`; GUI/kwin/test runs set `MLM2PRO_NO_EXTERNAL_OPEN=1`, `BROWSER=/bin/false`, `HOME`/`XDG_*` under `/tmp` and a fake-bin `PATH`; check the fake-bin log afterwards.

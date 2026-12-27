@@ -601,9 +601,13 @@ jobs:
           git tag "${RELEASE_TAG}" "${GITHUB_SHA}"
           git push origin "refs/tags/${RELEASE_TAG}"
 
+      # A full v* release starts as a draft (old 1.x apps and update checks
+      # cannot see drafts); the title and notes are added on the release page
+      # and then it is published by hand. Preview releases publish at once.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.resolve-tag.outputs.release_tag }}
           prerelease: ${{ needs.resolve-tag.outputs.is_prerelease == 'true' }}
+          draft: ${{ needs.resolve-tag.outputs.is_prerelease != 'true' }}
           files: artifacts/*
