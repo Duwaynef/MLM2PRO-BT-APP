@@ -535,6 +535,10 @@ pub struct ApplicationSettings {
     /// carries a default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_channel: Option<UpdateChannel>,
+    /// Whether the app looks for a newer version by itself at startup (on
+    /// by default; a file without the key keeps it on). The Check for
+    /// updates button always works.
+    pub auto_check_updates: bool,
     /// The three custom theme slots, always exactly three after loading: a
     /// file without the key (or with fewer or more entries) is padded or cut
     /// to three, and every value inside loads alone. New keys, so no version
@@ -694,6 +698,7 @@ impl Default for ApplicationSettings {
             log_level: LogLevel::Info,
             ui_scale_percent: default_ui_scale(),
             update_channel: None,
+            auto_check_updates: true,
             custom_themes: default_custom_themes(),
             main_window: WindowGeometry::default(),
             hide_title_bar: false,
@@ -2966,6 +2971,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/ApplicationSettings/CustomThemes/0/Name" => "Custom Theme Name",
         "/ApplicationSettings/CustomThemes/1/Name" => "Custom Theme Name",
         "/ApplicationSettings/CustomThemes/2/Name" => "Custom Theme Name",
+        "/ApplicationSettings/AutoCheckUpdates" => "Check for updates automatically",
         "/ApplicationSettings/LogLevel" => "Log Level",
         "/ApplicationSettings/RotateLogOnStartup" => "Clear Log File on Startup",
         "/ApplicationSettings/BackupLogOnRotate" => "Keep Backup of Previous Log File",
@@ -3617,6 +3623,7 @@ pub(crate) mod distinctive {
         s.application_settings.backup_log_on_rotate = true;
         s.application_settings.ui_scale_percent = 137;
         s.application_settings.update_channel = Some(UpdateChannel::Stable);
+        s.application_settings.auto_check_updates = false;
         s.application_settings.hide_title_bar = true;
         s.application_settings.tray_enabled = true;
         s.application_settings.minimize_to_tray = true;
@@ -4484,6 +4491,29 @@ mod tests {
     /// The update channel: unset stays out of the file (a fresh file never
     /// carries it), a pick round-trips as its name and overrides the build's
     /// own channel, and a damaged value falls back to unset.
+    #[test]
+    fn auto_check_updates_is_on_by_default_and_round_trips() {
+        assert!(AppSettings::default().application_settings.auto_check_updates);
+        // An existing file without the key keeps the check on.
+        let old = read(r#"{"ApplicationSettings": {"UiScalePercent": 120}}"#);
+        assert!(old.application_settings.auto_check_updates);
+        let off = read(r#"{"ApplicationSettings": {"AutoCheckUpdates": false}}"#);
+        assert!(!off.application_settings.auto_check_updates);
+        // An unusable value takes the default, and Restore Defaults turns it on.
+        let bad = read(r#"{"ApplicationSettings": {"AutoCheckUpdates": "no"}}"#);
+        assert!(bad.application_settings.auto_check_updates);
+        let mut settings = AppSettings::default();
+        settings.application_settings.auto_check_updates = false;
+        let json = settings_document(&settings).to_string();
+        assert!(json.contains("\"AutoCheckUpdates\":false"), "{json}");
+        assert!(
+            settings
+                .restored_defaults()
+                .application_settings
+                .auto_check_updates
+        );
+    }
+
     #[test]
     fn update_channel_roundtrips_and_stays_out_of_the_file_unless_picked() {
         // Unset: no key in the document at all, and the channel in force is
@@ -5947,6 +5977,8 @@ mod tests {
             "/ApplicationSettings/OnboardedV2",
             // Added after version 0: the first-time setup window's done flag.
             "/ApplicationSettings/FirstRunSetupDone",
+            // Added after version 0: the startup update check, on by default.
+            "/ApplicationSettings/AutoCheckUpdates",
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
@@ -6041,6 +6073,7 @@ mod tests {
                 log_level: LogLevel::Debug,
                 ui_scale_percent: 120,
                 update_channel: None,
+                auto_check_updates: true,
                 custom_themes: default_custom_themes(),
                 main_window: WindowGeometry::default(),
                 hide_title_bar: false,

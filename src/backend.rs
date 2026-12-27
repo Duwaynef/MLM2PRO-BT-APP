@@ -511,7 +511,12 @@ pub(crate) async fn run_with_registry(
     if plan.update_check {
         let current = updates::current_version_display();
         ctx.logger.info(format!("Current version: {current}"));
-        start_update_check(&ctx, false);
+        if startup_check_due(ctx.get_settings().application_settings.auto_check_updates) {
+            start_update_check(&ctx, false);
+        } else {
+            ctx.logger
+                .info("Update check at startup is off (Check for updates automatically)");
+        }
     }
 
     let mut inflight_disconnect: Option<JoinHandle<()>> = None;
@@ -982,6 +987,12 @@ pub(crate) async fn run_with_registry(
 /// Look for a newer release in the background. Nobody waits for the check at
 /// startup, so unlike one `requested` by the user it only speaks up if there is
 /// an update — or, when the user asked, why the channel has nothing to offer.
+/// The check at startup runs only while "Check for updates automatically" is
+/// on; the manual check (`CheckForUpdates`) never asks.
+fn startup_check_due(auto_check_updates: bool) -> bool {
+    auto_check_updates
+}
+
 fn start_update_check(ctx: &SharedContext, requested: bool) {
     if !ctx.begin_update_check() {
         return;
@@ -2233,6 +2244,12 @@ mod tests {
         let snap = ctx.snapshot();
         assert!(!snap.remote_arm_held, "nobody could end the hold");
         assert_eq!(snap.alignment_prompt_seq, 1);
+    }
+
+    #[test]
+    fn the_startup_update_check_follows_the_setting() {
+        assert!(startup_check_due(true));
+        assert!(!startup_check_due(false));
     }
 
     #[test]

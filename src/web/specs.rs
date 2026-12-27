@@ -820,6 +820,17 @@ fn build() -> Vec<Spec> {
             false,
             "Preview offers preview builds, Stable only full releases.",
         )),
+        spec(
+            "autoCheckUpdates",
+            "/ApplicationSettings/AutoCheckUpdates",
+            "Check for updates automatically",
+            Kind::Bool,
+            "application",
+            None,
+            None,
+            false,
+            "Checked each time the app starts; the manual check still works.",
+        ),
         // ── Simulator Connection ────────────────────────────────────────
         spec(
             "simulator",
@@ -3576,6 +3587,7 @@ pub static LAYOUT: [PageDef; 27] = [
                 "contrastLevel",
                 "uiScale",
                 "updateChannel",
+                "autoCheckUpdates",
                 "decodeHardware",
                 "encodeHardware",
             ],
@@ -5058,6 +5070,16 @@ mod tests {
             list: None,
         };
         assert_eq!(validate(spec, &write).unwrap(), json!("Stable"));
+    }
+
+    /// The startup update check has a phone row next to the channel.
+    #[test]
+    fn the_auto_check_updates_row_is_a_bool_in_the_application_section() {
+        let row = specs().iter().find(|s| s.id == "autoCheckUpdates").unwrap();
+        assert_eq!(row.path, "/ApplicationSettings/AutoCheckUpdates");
+        assert_eq!(row.section, "application");
+        assert!(matches!(row.kind, Kind::Bool));
+        assert!(row.monitor.is_none() && row.when.is_none());
     }
 
     /// One shared USB bridge row for both units, offered on macOS only.

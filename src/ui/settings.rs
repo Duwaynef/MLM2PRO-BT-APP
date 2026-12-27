@@ -419,6 +419,7 @@ pub(super) const APPEARANCE_RESTORE: &[&str] = &[
 ];
 pub(super) const GENERAL_RESTORE: &[&str] = &[
     "/ApplicationSettings/UpdateChannel",
+    "/ApplicationSettings/AutoCheckUpdates",
     "/ApplicationSettings/TrayEnabled",
     "/ApplicationSettings/MinimizeToTray",
 ];
@@ -1295,6 +1296,30 @@ fn render_updates_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &mut app.settings_draft,
         &mut app.undo,
         &["/ApplicationSettings/UpdateChannel"],
+        "",
+    );
+    // The startup check: saves at once. The manual check works either way.
+    let auto = live_app.auto_check_updates;
+    let mut auto_now = auto;
+    let (_, slot) = check_row(ui, |ui| {
+        ui.checkbox(&mut auto_now, "Check for updates automatically")
+            .on_hover_text(
+                "Looks for a newer version each time the app starts. The manual \
+                 check in About still works when this is off.",
+            );
+    });
+    if auto_now != auto {
+        change_with_undo(app, |s| s.application_settings.auto_check_updates = auto_now);
+    }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/AutoCheckUpdates"],
         "",
     );
 }
@@ -5245,6 +5270,8 @@ mod tests {
         // the update channel is picked live on the Settings page and on the
         // phone, and a fresh file carries no channel at all.
         "ApplicationSettings.UpdateChannel",
+        // The startup update check saves live, like the channel.
+        "ApplicationSettings.AutoCheckUpdates",
         "ApplicationSettings.DarkTheme",
         "ApplicationSettings.Theme",
         "ApplicationSettings.ContrastLevel",
