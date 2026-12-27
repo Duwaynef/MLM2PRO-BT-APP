@@ -10,9 +10,9 @@ use crate::launch_monitor::mlm2pro::packets::{
     APP_SEED,
 };
 use crate::launch_monitor::mlm2pro::settings::BallType;
+use crate::launch_monitor::mlm2pro::state::Mlm2ProContext;
 use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
 use crate::launch_monitor::mlm2pro::ConnectionMode;
-use crate::launch_monitor::mlm2pro::state::Mlm2ProContext;
 use crate::logger::{redact_value, LogLevel};
 use crate::measurement::{parse_measurement_bytes, ParsedMeasurement};
 use crate::open_connect::{

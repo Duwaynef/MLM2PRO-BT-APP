@@ -139,10 +139,7 @@ pub const FW6_BLE_RECOMMENDATION: &str = "For an MLM2PRO on FW 6, Wi-Fi or USB i
 /// Whether [`FW6_BLE_RECOMMENDATION`] shows: 3rd-party BLE mode AND the
 /// known/last FW 6 identity. With the firmware unknown (no 3rd-party BLE
 /// connect yet, or an FW 4.x unit) it shows nothing.
-pub fn fw6_ble_recommendation(
-    mode: ConnectionMode,
-    fw6_identity: bool,
-) -> Option<&'static str> {
+pub fn fw6_ble_recommendation(mode: ConnectionMode, fw6_identity: bool) -> Option<&'static str> {
     (mode == ConnectionMode::ThirdPartyBle && fw6_identity).then_some(FW6_BLE_RECOMMENDATION)
 }
 
