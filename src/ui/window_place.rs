@@ -247,9 +247,17 @@ pub struct PlacedWindow {
     min_size: egui::Vec2,
     /// The shape taken last.
     aspect: Option<f32>,
+    /// Always on top (the default); a window that must stay below another
+    /// one asks for the normal level.
+    on_top: bool,
 }
 
 impl PlacedWindow {
+    /// Choose whether the window stays on top of the others.
+    pub fn set_on_top(&mut self, on_top: bool) {
+        self.on_top = on_top;
+    }
+
     /// Content size in points as the settings say.
     pub fn base_size(&self) -> egui::Vec2 {
         self.base.1
@@ -339,6 +347,7 @@ impl PlacedWindow {
             base: (position, size),
             min_size: min_size.into(),
             aspect: None,
+            on_top: true,
         }
     }
 
@@ -352,7 +361,11 @@ impl PlacedWindow {
         let mut builder = builder
             .with_title(self.title)
             .with_inner_size(self.size)
-            .with_always_on_top()
+            .with_window_level(if self.on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            })
             .with_decorations(!self.borderless)
             .with_active(self.active);
         if !self.active && uses_x11() {
@@ -380,9 +393,11 @@ impl PlacedWindow {
         }
         if self.raise_at.is_some_and(|at| now >= at) {
             self.raise_at = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                egui::WindowLevel::AlwaysOnTop,
-            ));
+            if self.on_top {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
         }
         if info.maximized == Some(true) || info.minimized == Some(true) {
             return None;
@@ -1353,6 +1368,7 @@ mod tests {
             base: (None, size),
             min_size: egui::Vec2::ZERO,
             aspect: None,
+            on_top: true,
         };
         let at = |x| Some(egui::pos2(x, 50.0));
         assert_eq!(window.observe(at(100.0), size, 1.0), None);

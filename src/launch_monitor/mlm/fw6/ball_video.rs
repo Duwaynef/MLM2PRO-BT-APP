@@ -361,6 +361,8 @@ impl BallVideo {
             }
         };
         let mut place = identity.ball_video_window(&state.settings).clone();
+        // The floating pill stays below this popup while it is open.
+        crate::ui::ball_pill::report_video_popup(egui_ctx, open);
         if !open {
             if let Some(mut old) = self.window.take() {
                 save(old.close());

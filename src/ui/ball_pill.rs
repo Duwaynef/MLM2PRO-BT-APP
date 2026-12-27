@@ -72,13 +72,44 @@ pub(crate) fn paint_pill(
         PillTone::Warning => palette.warning,
         PillTone::Good => palette.good,
     };
-    // Grows with the window, to be readable from the tee.
-    let font = (stage.width() * 0.07).clamp(11.0, 40.0);
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::FontId::proportional(font),
+    let (galley, rect) = pill_layout(ui.painter(), stage, text, fill, anchor);
+    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
         theme::text_on(fill),
     );
+}
+
+/// The text and the rounded rectangle behind it. The font grows with the
+/// window, to be readable from the tee. In the floating window (`Center`) it
+/// also shrinks until the whole pill fits the stage, both ways; over a video
+/// (`Top`) only the width rule applies, as before.
+fn pill_layout(
+    painter: &egui::Painter,
+    stage: egui::Rect,
+    text: &str,
+    fill: egui::Color32,
+    anchor: PillAnchor,
+) -> (std::sync::Arc<egui::Galley>, egui::Rect) {
+    let layout = |font: f32| {
+        painter.layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(font),
+            theme::text_on(fill),
+        )
+    };
+    let mut font = (stage.width() * 0.07).clamp(11.0, 40.0);
+    let mut galley = layout(font);
+    if anchor == PillAnchor::Center {
+        let full = galley.size() + egui::vec2(font * 1.6, font * 0.7);
+        let fit = (stage.width() / full.x).min(stage.height() / full.y);
+        if fit < 1.0 {
+            // Sizes are linear in the font; the floor keeps it legible.
+            font = (font * fit * 0.98).max(6.0);
+            galley = layout(font);
+        }
+    }
     let pad = egui::vec2(font * 0.8, font * 0.35);
     let center_y = match anchor {
         PillAnchor::Top => stage.top() + pad.y + galley.size().y * 0.5 + font * 0.4,
@@ -88,12 +119,28 @@ pub(crate) fn paint_pill(
         egui::pos2(stage.center().x, center_y),
         galley.size() + pad * 2.0,
     );
-    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
-    ui.painter().galley(
-        rect.center() - galley.size() * 0.5,
-        galley,
-        theme::text_on(fill),
-    );
+    (galley, rect)
+}
+
+/// Whether the ball video popup is open, as that popup reports it each frame.
+/// While it is, the pill stays below it.
+fn video_popup_flag() -> egui::Id {
+    egui::Id::new("ball_video_popup_open")
+}
+
+pub(crate) fn report_video_popup(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(video_popup_flag(), open));
+}
+
+fn video_popup_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(video_popup_flag()))
+        .unwrap_or(false)
+}
+
+/// Whether a user close keeps holding after this frame: it ends when the
+/// unit starts waiting for a ball again (the next ARM).
+fn still_dismissed(dismissed: bool, was_waiting: bool, waiting: bool) -> bool {
+    dismissed && !(waiting && !was_waiting)
 }
 
 /// What decides whether the floating pill shows.
@@ -124,6 +171,11 @@ pub(crate) fn visible_pill(wants: &PillWants) -> Option<(&'static str, PillTone)
 #[derive(Default)]
 pub struct BallPill {
     window: Option<PlacedWindow>,
+    /// The user closed the window: it stays shut until the next ARM.
+    dismissed: bool,
+    was_waiting: bool,
+    /// The level the open window was given: below the ball video popup.
+    below_video: bool,
 }
 
 impl BallPill {
@@ -155,7 +207,11 @@ impl BallPill {
                 cx.ctx.update_settings(|s| s.video.ball_pill_window = place);
             }
         };
-        let Some((text, tone)) = visible_pill(&wants) else {
+        let waiting = wants.wait.waiting();
+        self.dismissed = still_dismissed(self.dismissed, self.was_waiting, waiting);
+        self.was_waiting = waiting;
+        let shown = visible_pill(&wants).filter(|_| !self.dismissed);
+        let Some((text, tone)) = shown else {
             if let Some(mut old) = self.window.take() {
                 save(old.close());
             }
@@ -173,17 +229,27 @@ impl BallPill {
                 MIN_WINDOW_SIZE,
             )
         });
-        egui_ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // `PlacedWindow::track` keeps the repaints coming while it is open.
         let scale_percent = state
             .settings
             .application_settings
             .clamped_ui_scale_percent();
+        let below = video_popup_open(egui_ctx);
+        let level_changed = std::mem::replace(&mut self.below_video, below) != below;
+        window.set_on_top(!below);
         let builder = window
             .configure(theme::viewport_builder())
             .with_min_inner_size(MIN_WINDOW_SIZE);
         let id = egui::ViewportId::from_hash_of("ball_status_pill");
         let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |ctx, ui| {
             save(window.track(ctx));
+            if level_changed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if below {
+                    egui::WindowLevel::Normal
+                } else {
+                    egui::WindowLevel::AlwaysOnTop
+                }));
+            }
             let area = ctx.screen_rect();
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
             ui.set_clip_rect(area);
@@ -203,6 +269,9 @@ impl BallPill {
             crate::ui::window_chrome::edge_resize_zones(ctx);
         });
         if !still_open {
+            // Closed by the user (OS close, Alt+F4): stay closed until the
+            // next ARM. The saved setting is not touched.
+            self.dismissed = true;
             if let Some(mut closed) = self.window.take() {
                 save(closed.close());
             }
@@ -246,6 +315,65 @@ mod tests {
             crate::launch_monitor::mlm::fw6::ball_video::pill_for(BallState::Locked),
             pill_for(BallState::Locked)
         );
+    }
+
+    #[test]
+    fn the_video_popup_flag_is_read_back() {
+        let ctx = egui::Context::default();
+        assert!(!video_popup_open(&ctx));
+        report_video_popup(&ctx, true);
+        assert!(video_popup_open(&ctx), "pill drops below the popup");
+        report_video_popup(&ctx, false);
+        assert!(!video_popup_open(&ctx));
+    }
+
+    #[test]
+    fn a_user_close_holds_until_the_next_arm() {
+        // Closed while waiting: still shut while the same wait goes on.
+        assert!(still_dismissed(true, true, true));
+        // The wait ends (disarm or shot): still shut.
+        assert!(still_dismissed(true, true, false));
+        assert!(still_dismissed(true, false, false));
+        // The next ARM starts a new wait: it may show again.
+        assert!(!still_dismissed(true, false, true));
+        assert!(!still_dismissed(false, false, false));
+    }
+
+    #[test]
+    fn the_pill_fits_its_stage_at_every_size() {
+        let ctx = egui::Context::default();
+        let sizes = [
+            (170.0, 44.0),
+            (500.0, 44.0),
+            (300.0, 64.0),
+            (170.0, 300.0),
+            (900.0, 200.0),
+            (1400.0, 90.0),
+        ];
+        let mut checked = 0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (w, h) in sizes {
+                    let stage = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                    for text in ["BALL NOT FOUND", "OUT OF HITTING AREA", "READY"] {
+                        let (_, rect) = pill_layout(
+                            ui.painter(),
+                            stage,
+                            text,
+                            egui::Color32::RED,
+                            PillAnchor::Center,
+                        );
+                        assert!(
+                            rect.width() <= w + 0.5 && rect.height() <= h + 0.5,
+                            "{text} at {w}x{h}: {:?}",
+                            rect.size()
+                        );
+                        checked += 1;
+                    }
+                }
+            });
+        });
+        assert_eq!(checked, sizes.len() * 3);
     }
 
     #[test]
