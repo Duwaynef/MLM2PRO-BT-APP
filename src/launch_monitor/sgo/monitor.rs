@@ -57,6 +57,7 @@ static CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: false,
     player_sync: true,
     remote_arm: true,
+    ball_status: true,
 };
 
 /// Start or stop measuring the alignment stick.

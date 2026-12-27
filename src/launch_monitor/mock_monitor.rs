@@ -30,6 +30,7 @@ pub static CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: false,
     player_sync: true,
     remote_arm: true,
+    ball_status: false,
 };
 
 /// A driver without UI of its own: every [`MonitorUiPanel`] hook has a

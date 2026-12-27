@@ -7,13 +7,13 @@ use crate::launch_monitor::{
 };
 use crate::logger::LogLevel;
 use crate::settings::{
-    write_path, AppSettings, AppTheme, HomeCardsState, HomeDensity, HwAccelChoice, RapsodoModel,
-    ReplayLayout, Simulator, WebTlsMode,
+    write_path, AppSettings, AppTheme, BallPillWhen, HomeCardsState, HomeDensity, HwAccelChoice,
+    RapsodoModel, ReplayLayout, Simulator, WebTlsMode,
 };
 use crate::state::{RelayStatus, UiState};
 use crate::ui::form::{
-    self, check_row, combo, i32_drag, note, record_undo, restore_in, setting_row, sub_heading,
-    two_columns, u64_drag, valid_address, valid_any, valid_port, TextSection,
+    self, check_row, combo, i32_drag, note, record_undo, restore, restore_in, setting_row,
+    sub_heading, two_columns, u64_drag, valid_address, valid_any, valid_port, TextSection,
 };
 use crate::ui::log_export_window;
 use crate::ui::replay_player::ReplayAngle;
@@ -326,6 +326,18 @@ impl Page {
                         |ui, app| render_overlays_card(app, ui, state),
                     );
                     monitor_cards(ui, app, state, Self::Replay, false);
+                    // Next to the ball video popup rows; only for a monitor
+                    // that reports a ball state.
+                    if state.monitor_capabilities.ball_status {
+                        card(
+                            ui,
+                            app,
+                            state,
+                            "Ball status pill",
+                            CardOpts::default(),
+                            |ui, app| render_ball_pill_card(app, ui, state),
+                        );
+                    }
                     card(
                         ui,
                         app,
@@ -606,6 +618,9 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/PopupLayout",
     "/Video/PopupLingerSecs",
     "/Video/PopupWindow",
+    "/Video/BallPillEnabled",
+    "/Video/BallPillWhen",
+    "/Video/BallPillWindow",
     "/Video/ShowQualityBadge",
     "/Video/ShowBallTracer",
     "/Video/ShowClubheadOverlay",
@@ -4876,6 +4891,79 @@ fn render_replay_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSt
     );
 }
 
+/// The floating ball status pill: enable, when it shows, and its place.
+fn render_ball_pill_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.ball_pill_enabled,
+                "Show Floating Ball Status Pill",
+            )
+            .on_hover_text(
+                "A small borderless window with only the ball status (the pill of \
+                 the ball position video), kept on top of other windows.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/BallPillEnabled"],
+        "",
+    );
+    let enabled = app.settings_draft.video.ball_pill_enabled;
+    let current = app.settings_draft.video.ball_pill_when.label();
+    let (_, slot) = setting_row(ui, "Shows:", |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            combo(ui, "ball_pill_when", current, form::MENU_WIDTH, |ui| {
+                for option in BallPillWhen::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut app.settings_draft.video.ball_pill_when,
+                            option,
+                            option.label(),
+                        )
+                        .changed()
+                    {
+                        app.settings_dirty = true;
+                    }
+                }
+            });
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/BallPillWhen"],
+        "",
+    );
+    app.ball_pill_place
+        .show(ui, &app.ctx, state, &crate::ui::ball_pill::PLACE);
+    restore(
+        ui,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/BallPillWindow"],
+        "",
+    );
+}
+
 fn render_popup_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let views = ReplayAngle::ALL.map(|view| (view, view.setting_label()));
     let layouts = ReplayLayout::ALL.map(|layout| (layout, layout.label()));
@@ -5149,6 +5237,8 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.popup_view = draft.video.popup_view;
     target.video.popup_layout = draft.video.popup_layout;
     target.video.popup_linger_secs = draft.video.popup_linger_secs;
+    target.video.ball_pill_enabled = draft.video.ball_pill_enabled;
+    target.video.ball_pill_when = draft.video.ball_pill_when;
     target.video.last_shot_open_at_start = draft.video.last_shot_open_at_start;
     target.video.last_shot_show_videos = draft.video.last_shot_show_videos;
     target.video.last_shot_video = draft.video.last_shot_video;
@@ -5341,6 +5431,9 @@ mod tests {
         // Auto/Software choices and the "Check Again" button.
         "Video.HwDetection",
         "Video.PopupWindow",
+        // The floating ball pill's place: saved by the window itself, and
+        // edited by the place controls at once.
+        "Video.BallPillWindow",
         "ApplicationSettings.MainWindow",
         // The hotkey remote: edited through the typed operations of the
         // Remote tab and the PC editor (part 2/3), never on the Settings
@@ -6036,6 +6129,9 @@ mod tests {
             "/Video/PopupLayout",
             "/Video/PopupLingerSecs",
             "/Video/PopupWindow",
+            "/Video/BallPillEnabled",
+            "/Video/BallPillWhen",
+            "/Video/BallPillWindow",
         ] {
             assert!(all.contains(&expected), "{expected} needs a restore button");
         }

@@ -50,6 +50,7 @@ static THIRD_PARTY_BLE_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: false,
     player_sync: false,
     remote_arm: true,
+    ball_status: false,
 };
 
 static NATIVE_WIFI_CAPS: MonitorCapabilities = MonitorCapabilities {
@@ -61,6 +62,7 @@ static NATIVE_WIFI_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: true,
     player_sync: true,
     remote_arm: true,
+    ball_status: true,
 };
 
 static USB_CAPS: MonitorCapabilities = MonitorCapabilities {
@@ -73,6 +75,7 @@ static USB_CAPS: MonitorCapabilities = MonitorCapabilities {
     alignment: true,
     player_sync: true,
     remote_arm: true,
+    ball_status: true,
 };
 
 fn mode_capabilities(mode: ConnectionMode) -> &'static MonitorCapabilities {

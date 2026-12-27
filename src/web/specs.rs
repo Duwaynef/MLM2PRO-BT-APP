@@ -167,6 +167,11 @@ fn native_wifi_or_usb(settings: &AppSettings) -> bool {
 /// window's cameras need the LAN data plane. The MLM2XPRO over Bluetooth
 /// (its default) carries no cameras, so its rows stay hidden there; the
 /// Square Golf monitor has no rows under this condition.
+/// The active monitor reports a ball state: the pill's rows show for it.
+fn ball_status_monitor(settings: &AppSettings) -> bool {
+    crate::launch_monitor::reports_ball_status(settings)
+}
+
 fn mlm_lan_mode(settings: &AppSettings) -> bool {
     match settings.monitors.active_monitor {
         LaunchMonitorKind::Mlm2Pro => native_wifi_or_usb(settings),
@@ -546,6 +551,18 @@ fn build() -> Vec<Spec> {
                 crate::settings::ReplayLayout::Automatic => "Automatic",
                 crate::settings::ReplayLayout::SideBySide => "SideBySide",
                 crate::settings::ReplayLayout::Stacked => "Stacked",
+            }),
+        })
+        .collect();
+    let ball_pill_when: Vec<Choice> = crate::settings::BallPillWhen::ALL
+        .into_iter()
+        .map(|when| Choice {
+            id: when.label(),
+            label: when.label(),
+            label_path: None,
+            stored: Stored::Text(match when {
+                crate::settings::BallPillWhen::Connected => "Connected",
+                crate::settings::BallPillWhen::Waiting => "Waiting",
             }),
         })
         .collect();
@@ -2562,6 +2579,52 @@ fn build() -> Vec<Spec> {
             false,
             "Picking a size undoes a manual resize.",
         ),
+        // The floating ball status pill, for a monitor that reports a ball
+        // state. Its screen and dragged place stay on the computer.
+        spec(
+            "ballPillEnabled",
+            "/Video/BallPillEnabled",
+            "Floating ball status pill",
+            Kind::Bool,
+            "video",
+            None,
+            Some(ball_status_monitor),
+            false,
+            "A small window with only the ball status, kept on top.",
+        ),
+        spec(
+            "ballPillWhen",
+            "/Video/BallPillWhen",
+            "Pill shows",
+            Kind::Choice(ball_pill_when),
+            "video",
+            None,
+            Some(ball_status_monitor),
+            false,
+            "",
+        ),
+        spec(
+            "ballPillCorner",
+            "/Video/BallPillWindow/Corner",
+            "Pill Window Corner",
+            Kind::Choice(corner.clone()),
+            "video",
+            None,
+            Some(ball_status_monitor),
+            false,
+            "",
+        ),
+        spec(
+            "ballPillScale",
+            "/Video/BallPillWindow/Scale",
+            "Pill Window Size",
+            Kind::Choice(window_scale.clone()),
+            "video",
+            None,
+            Some(ball_status_monitor),
+            false,
+            "Picking a size undoes a manual resize.",
+        ),
         spec(
             "lastShotKeepMissing",
             "/Video/LastShotLayout/KeepMissing",
@@ -3350,6 +3413,15 @@ pub static LAYOUT: [PageDef; 27] = [
                 "",
                 false,
             ),
+            grp(
+                "ball-pill",
+                "Ball status pill",
+                "",
+                &["ballPillEnabled", "ballPillWhen", "ballPillCorner", "ballPillScale"],
+                &[],
+                "",
+                false,
+            ),
         ],
     },
     PageDef {
@@ -3756,6 +3828,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Video/PopupWindow/Position", R_DRIVER),
     ("/Video/PopupWindow/Size", R_DRIVER),
     ("/Video/PopupWindow/Screen", R_PC),
+    // The floating ball pill's place, the same way as the popup's.
+    ("/Video/BallPillWindow/Position", R_DRIVER),
+    ("/Video/BallPillWindow/Size", R_DRIVER),
+    ("/Video/BallPillWindow/Screen", R_PC),
     // The Last Shot window's divider ratios: stored from dragging them.
     ("/Video/LastShotLayout/Splits/0", R_DRIVER),
     ("/Video/LastShotLayout/Splits/1", R_DRIVER),
