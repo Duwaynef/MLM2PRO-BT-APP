@@ -79,6 +79,41 @@ pub fn adopt_v3_unit(ctx: &SharedContext, discovered: &[Uuid], takeover: &V3Take
     true
 }
 
+/// Which engine drives an MLM2PRO the 3rd-party Bluetooth manager opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleEngine {
+    /// The 3rd-party BLE protocol (service `daf9b2a4`), exactly as before.
+    Legacy,
+    /// The shared V3 engine over the unit's V3 Bluetooth service.
+    V3,
+}
+
+/// The routing decision of the 3rd-party Bluetooth manager, taken right after
+/// GATT discovery and before anything is written: the V3 engine only when
+/// the table is positive evidence of the V3 firmware ([`auto::is_v3_only`]:
+/// the `a1b2c3d4` marker or every required V3 characteristic, and no V2
+/// native pair) and the advertised name does not say MLM2XPRO (only a name
+/// does; an MLM2XPRO is never taken over by the MLM2PRO driver). Anything
+/// else (FW 4.x / 3.x, a partial or unknown table, an XPRO name) is
+/// [`BleEngine::Legacy`], unchanged. The text is the one-line reason for the
+/// log (no serial).
+pub fn choose_ble_engine(name: &str, discovered: &[Uuid]) -> (BleEngine, &'static str) {
+    if auto::model_from_name(name) == Some(RapsodoModel::Mlm2xPro) {
+        return (BleEngine::Legacy, "the name says MLM2XPRO");
+    }
+    if auto::is_v3_only(discovered) {
+        (
+            BleEngine::V3,
+            "V3 service present and no V2 native characteristics",
+        )
+    } else {
+        (
+            BleEngine::Legacy,
+            "no V3 firmware evidence in the GATT table",
+        )
+    }
+}
+
 /// USB mode has no characteristics to read: the V2 USB attempt opened the
 /// unit's data channel, heard no V2 session announcement and saw the V3
 /// link telemetry instead ([`is_v3_usb_unit`]). Then the takeover is
@@ -280,6 +315,97 @@ mod tests {
             ctx.read_ui(|ui| ui.lm_status.clone()),
             LM_STATUS_V3_FIRMWARE
         );
+    }
+
+    /// FW 4.x MLM2PRO (3rd-party service only, plus the V2 native pair on
+    /// 3.x/4.x Wi-Fi units): the legacy engine, whatever the name.
+    fn fw_4_x_third_party() -> Vec<Uuid> {
+        vec![
+            tp::HANDSHAKE_REQUEST_UUID,
+            tp::COMMAND_UUID,
+            tp::CONFIGURE_UUID,
+            tp::EVENTS_UUID,
+            tp::HEARTBEAT_UUID,
+            tp::MEASUREMENT_UUID,
+            tp::WRITE_RESPONSE_UUID,
+        ]
+    }
+
+    /// Routing pins for the 3rd-party Bluetooth manager. FW 4.x / unknown /
+    /// partial tables stay on the legacy path; only a FW 6 table (V3
+    /// service, no V2 native pair) goes to the V3 engine, which keeps the
+    /// MLM2PRO identity (see the detection pins below).
+    #[test]
+    fn ble_routing_is_v3_only_on_a_fw6_table() {
+        // FW 4.x third-party table: legacy (the old commands are untouched).
+        let fw4 = fw_4_x_third_party();
+        assert_eq!(choose_ble_engine("MLM2-M2P1", &fw4).0, BleEngine::Legacy);
+        // FW 3.x / 4.x with the V2 native pair too: legacy.
+        let mut fw4_native = fw4.clone();
+        fw4_native.extend([nb::NATIVE_ACTIVATION_UUID, nb::NATIVE_SESSION_UUID]);
+        assert_eq!(
+            choose_ble_engine("MLM2-M2P1", &fw4_native).0,
+            BleEngine::Legacy
+        );
+        // Even with V3 characteristics next to the native pair: legacy.
+        let mut mixed = fw_6_0_9();
+        mixed.extend([nb::NATIVE_ACTIVATION_UUID, nb::NATIVE_SESSION_UUID]);
+        assert_eq!(choose_ble_engine("MLM2-M2P1", &mixed).0, BleEngine::Legacy);
+        // Unknown / empty / partial V3 tables: legacy.
+        assert_eq!(choose_ble_engine("MLM2-M2P1", &[]).0, BleEngine::Legacy);
+        let partial = &v3_filter::REQUIRED[..v3_filter::REQUIRED.len() - 1];
+        assert!(!partial.contains(&v3_filter::MARKER));
+        assert_eq!(choose_ble_engine("MLM2-M2P1", partial).0, BleEngine::Legacy);
+        let mut partial_plus_tp = fw4.clone();
+        partial_plus_tp.extend_from_slice(partial);
+        assert_eq!(
+            choose_ble_engine("MLM2-M2P1", &partial_plus_tp).0,
+            BleEngine::Legacy
+        );
+        // The FW 6.0.9 table, with or without a name: the V3 engine.
+        assert_eq!(choose_ble_engine("MLM2-M2P1", &fw_6_0_9()).0, BleEngine::V3);
+        assert_eq!(choose_ble_engine("", &fw_6_0_9()).0, BleEngine::V3);
+        // An MLM2XPRO name never goes to the MLM2PRO driver's V3 engine.
+        assert_eq!(
+            choose_ble_engine("MLM2-M2X1", &fw_6_0_9()).0,
+            BleEngine::Legacy
+        );
+    }
+
+    /// The detection is not touched: a FW 6 MLM2PRO table stays an MLM2PRO
+    /// (panel, settings, V3 identity), an MLM2XPRO name stays an MLM2XPRO
+    /// whatever its table, FW 4.x stays an MLM2PRO on the legacy path.
+    #[test]
+    fn detection_of_the_two_units_is_unchanged_over_ble() {
+        use crate::launch_monitor::mlm::auto::{
+            model_from_gap_and_characteristics, model_from_name,
+        };
+        use crate::launch_monitor::mlm::v3::V3Identity;
+        // FW 6 MLM2PRO: the V3 table says MLM2PRO, its name says MLM2PRO.
+        assert_eq!(
+            model_from_gap_and_characteristics(None, &fw_6_0_9()),
+            Some(RapsodoModel::Mlm2Pro)
+        );
+        assert_eq!(model_from_name("MLM2-M2P1"), Some(RapsodoModel::Mlm2Pro));
+        // MLM2XPRO over BLE: the name (advertised or GAP) says MLM2XPRO
+        // even with the very same table.
+        assert_eq!(model_from_name("MLM2-M2X1"), Some(RapsodoModel::Mlm2xPro));
+        assert_eq!(
+            model_from_gap_and_characteristics(Some("MLM2-M2X1"), &fw_6_0_9()),
+            Some(RapsodoModel::Mlm2xPro)
+        );
+        // FW 4.x MLM2PRO.
+        assert_eq!(
+            model_from_gap_and_characteristics(None, &fw_4_x_third_party()),
+            Some(RapsodoModel::Mlm2Pro)
+        );
+        // The engine started for a taken-over unit is the MLM2PRO identity
+        // (its settings, panel and log brand), never the MLM2XPRO's.
+        assert_ne!(V3Identity::Mlm2Pro, V3Identity::Mlm2xPro);
+        assert!(V3Identity::Mlm2Pro.brand("MLM2XPRO: x").contains("MLM2PRO"));
+        assert!(V3Identity::Mlm2xPro
+            .brand("MLM2XPRO: x")
+            .contains("MLM2XPRO"));
     }
 
     #[tokio::test]
