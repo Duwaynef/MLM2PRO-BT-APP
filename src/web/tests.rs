@@ -785,6 +785,7 @@ async fn dto_never_carries_made_up_secrets() {
     let (ctx, _rx, _guard) = context("secrets");
     let dir = _guard.path().to_path_buf();
     ctx.update_settings(|s| {
+        s.monitors.mlm2pro.bluetooth_device_name = "MLM2-SERIAL-SECRET".into();
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "WIFI-SSID-SECRET".into();
         s.monitors.mlm2pro.native_wifi.wifi_phrase = "WIFI-PASS-SECRET".into();
         s.monitors.mlm2pro.web_api.web_api_code = "TOKEN-SECRET".into();
@@ -1147,7 +1148,7 @@ async fn the_appearance_table_never_rides_a_shot_patch() {
         serde_json::to_string(&base).unwrap().len()
     );
     assert!(
-        table.len() < 48 * 1024,
+        table.len() < 56 * 1024,
         "the appearance table grew to {} bytes",
         table.len()
     );
@@ -6723,4 +6724,87 @@ fn the_summary_document_shows_the_real_serialized_events() {
             "docs/STATUS_API_EVENTS_SUMMARY.md has no real example for {event}: {line}"
         );
     }
+}
+
+/// The category squares and the video letterbox come from the palette's CSS
+/// variables, never from typed colours (only the pre-JS `:root` fallback
+/// block and the white ink over footage stay typed).
+#[test]
+fn category_and_video_colors_derive_from_the_palette() {
+    let css = include_str!("assets/app.css");
+    for line in css.lines() {
+        let t = line.trim();
+        if t.starts_with("--cat-") || t.starts_with("--video-bg") {
+            assert!(
+                !t.contains('#'),
+                "typed colour in a palette-derived token: {t}"
+            );
+        }
+    }
+    assert!(css.contains("--video-bg: color-mix(in srgb, var(--surface) 15%, black);"));
+    assert!(!css.contains("--cat-device: #"));
+    assert!(!css.contains("html[data-dark=\"0\"] {\n  --state-ink: var(--strong);\n  --cat-"));
+}
+
+/// The page's idle grey is the desktop's `theme::idle`, shipped from Rust in
+/// both palette shapes (`idl` short key, `idle` long key), and app.js maps
+/// both keys to `--idle`.
+#[test]
+fn web_idle_color_is_the_desktop_idle() {
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{self, ContrastLevel, Palette};
+    let hex = |c: eframe::egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let mut seen = std::collections::HashSet::new();
+    for app_theme in [AppTheme::Default, AppTheme::Sunset, AppTheme::Fairway] {
+        for dark in [true, false] {
+            for level in [ContrastLevel::Standard, ContrastLevel::High] {
+                let p = Palette::new(app_theme, dark, level);
+                let dto = super::dto::palette_dto(&p);
+                assert_eq!(
+                    dto.idle,
+                    hex(theme::idle(&p)),
+                    "{app_theme:?} {dark} {level:?}"
+                );
+                let json = serde_json::to_value(&dto).unwrap();
+                assert_eq!(json["idl"], hex(theme::idle(&p)));
+                seen.insert(dto.idle);
+            }
+        }
+    }
+    assert!(seen.len() > 1, "idle follows the theme");
+    let js = include_str!("assets/app.js");
+    assert!(js.contains("idle: \"--idle\"") && js.contains("idl: \"--idle\""));
+}
+
+/// The page's ink tokens (`oidl`/`on_idle`, `odg`/`on_danger`, category
+/// tiles) come from `theme.rs` in both palette shapes and app.js maps them.
+#[test]
+fn web_ink_and_tile_tokens_come_from_the_desktop_theme() {
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{self, ContrastLevel, Palette};
+    let hex = |c: eframe::egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let p = Palette::new(AppTheme::Default, true, ContrastLevel::High);
+    let dto = super::dto::palette_dto(&p);
+    let json = serde_json::to_value(&dto).unwrap();
+    let tiles = theme::category_tiles(&p);
+    let letter = |c: eframe::egui::Color32| {
+        if c == eframe::egui::Color32::WHITE {
+            'w'
+        } else {
+            'b'
+        }
+    };
+    assert_eq!(&json["tl"].as_str().unwrap()[18..24], &hex(tiles[3].0)[1..]);
+    let ik: Vec<char> = json["ik"].as_str().unwrap().chars().collect();
+    assert_eq!(ik[3], letter(tiles[3].1));
+    assert_eq!(ik[10], letter(theme::on_idle(&p)));
+    assert_eq!(ik[11], letter(theme::on_danger(&p)));
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("on_idle: \"--on-idle\"")
+            && js.contains("palette.ik")
+            && js.contains("palette.tl")
+    );
+    let css = include_str!("assets/app.css");
+    assert!(css.contains("color: var(--on-idle)") && css.contains("color: var(--on-danger)"));
 }

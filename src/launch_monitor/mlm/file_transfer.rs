@@ -573,6 +573,9 @@ fn trace_chunk_reply(log: &dyn ChunkLog, index: u64, parts: &[Vec<u8>]) {
 /// verified and flushed. A transfer that breaks off is started over, waiting
 /// longer between attempts. Runs entirely on the calling Tokio task — callers
 /// spawn it so the shot / GSPro loop is never blocked.
+// The V2 entry point keeps its place while the V3 seed wiring lands; the
+// only caller for now goes through `download_file_with_seed` directly.
+#[allow(dead_code)]
 pub async fn download_file(
     ctx: &SharedContext,
     log: Option<&dyn ChunkLog>,
@@ -583,10 +586,27 @@ pub async fn download_file(
 ) -> Result<u64, TransferError> {
     // Counts as busy for as long as the transfer runs, so a phone-triggered
     // update waits for shot videos instead of cutting one in half (K2).
+    download_file_with_seed(ctx, log, ip, device_path, dest, ports, false).await
+}
+
+async fn download_file_with_seed(
+    ctx: &SharedContext,
+    log: Option<&dyn ChunkLog>,
+    ip: &str,
+    device_path: &str,
+    dest: &Path,
+    ports: TransferPorts,
+    v3_seed: bool,
+) -> Result<u64, TransferError> {
+    struct ShotDownloadGuard<'a>(&'a SharedContext);
+    impl Drop for ShotDownloadGuard<'_> {
+        fn drop(&mut self) {
+            self.0.shot_download_finished();
+        }
+    }
     ctx.shot_download_started();
-    let result = download_file_inner(ctx, log, ip, device_path, dest, ports).await;
-    ctx.shot_download_finished();
-    result
+    let _guard = ShotDownloadGuard(ctx);
+    download_file_inner(ctx, log, ip, device_path, dest, ports, v3_seed).await
 }
 
 async fn download_file_inner(
@@ -596,6 +616,7 @@ async fn download_file_inner(
     device_path: &str,
     dest: &Path,
     ports: TransferPorts,
+    v3_seed: bool,
 ) -> Result<u64, TransferError> {
     let started = Instant::now();
     let plain = PlainChunkLog(&ctx.logger);
@@ -603,7 +624,7 @@ async fn download_file_inner(
     let mut attempt = 1;
     let result = loop {
         // Drops its socket before it returns.
-        match run_download(log, ip, device_path, dest, ports).await {
+        match run_download_with_seed(log, ip, device_path, dest, ports, v3_seed).await {
             Err(e) if e.is_transient() && attempt < MAX_DOWNLOAD_ATTEMPTS => {
                 let wait = retry_wait(attempt);
                 log.log(
@@ -637,6 +658,9 @@ pub struct ZmqClipSource {
     ports: TransferPorts,
     /// The caller's line sink: `None` writes the plain app logger lines.
     log: Option<Arc<dyn ChunkLog>>,
+    /// Use the V3 seed bootstrap (`fetch_server_seed_v3`) instead of the
+    /// exact 100-byte V2 reply.
+    v3_seed: bool,
 }
 
 impl ZmqClipSource {
@@ -646,11 +670,18 @@ impl ZmqClipSource {
             ip: ip.into(),
             ports: TransferPorts::default(),
             log: None,
+            v3_seed: false,
         }
     }
 
     pub fn with_ports(mut self, ports: TransferPorts) -> Self {
         self.ports = ports;
+        self
+    }
+
+    /// Use `bootstrap::fetch_server_seed_v3` for V3/MLM2XPRO transfers.
+    pub fn with_v3_seed(mut self) -> Self {
+        self.v3_seed = true;
         self
     }
 
@@ -669,15 +700,24 @@ impl ShotClipSource for ZmqClipSource {
         clip: ShotVideoAnnouncement,
         dest: PathBuf,
     ) -> VideoFuture<anyhow::Result<ShotClipDownload>> {
-        let (ctx, ip, ports, log) = (
+        let (ctx, ip, ports, log, v3_seed) = (
             self.ctx.clone(),
             self.ip.clone(),
             self.ports,
             self.log.clone(),
+            self.v3_seed,
         );
         Box::pin(async move {
-            let bytes =
-                download_file(&ctx, log.as_deref(), &ip, &clip.file_name, &dest, ports).await?;
+            let bytes = download_file_with_seed(
+                &ctx,
+                log.as_deref(),
+                &ip,
+                &clip.file_name,
+                &dest,
+                ports,
+                v3_seed,
+            )
+            .await?;
             Ok(ShotClipDownload {
                 path: dest,
                 bytes,
@@ -694,12 +734,13 @@ impl ShotClipSource for ZmqClipSource {
     }
 }
 
-async fn run_download(
+async fn run_download_with_seed(
     log: &dyn ChunkLog,
     ip: &str,
     device_path: &str,
     dest: &Path,
     ports: TransferPorts,
+    v3_seed: bool,
 ) -> Result<u64, TransferError> {
     let started = Instant::now();
     let addr: SocketAddr = ip
@@ -715,10 +756,14 @@ async fn run_download(
         ),
     );
 
-    let server_key =
-        crate::launch_monitor::mlm::bootstrap::fetch_server_seed_on_port(ip, ports.seed)
+    let server_key = if v3_seed {
+        crate::launch_monitor::mlm::bootstrap::fetch_server_seed_v3(ip, ports.seed)
             .await
-            .map_err(|e| TransferError::Key(e.to_string()))?;
+            .map(|e| e.seed)
+    } else {
+        crate::launch_monitor::mlm::bootstrap::fetch_server_seed_on_port(ip, ports.seed).await
+    }
+    .map_err(|e| TransferError::Key(e.to_string()))?;
     let keys = generate_curve_client_pair().map_err(|e| TransferError::Key(e.to_string()))?;
 
     let mut dealer = CurveDealer::connect_with_keys(addr, &server_key, HANDSHAKE_TIMEOUT, keys)

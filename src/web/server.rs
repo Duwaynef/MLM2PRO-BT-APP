@@ -1206,6 +1206,7 @@ impl Router {
         state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let state = ApiStreamState {
             app: self.app.clone(),
+            secure: self.secure,
             // The comparison starts at the document the client is about to
             // receive, so the first event is the first real change.
             last: without_time(&initial),
@@ -1469,10 +1470,15 @@ fn api_stream_interval(ctx: &crate::state::SharedContext) -> Duration {
 /// client goes, when the API's own switch goes off, or when a send stalls.
 async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<Bytes>>) {
     loop {
+        let notify = state.app.runtime.notify();
+        let renewed = notify.notified();
         // When the client goes away (a reload drops the response body and
         // with it the receiver), end at once so the stream slot is freed.
         let closed = tx.closed();
         tokio::select! {
+            _ = renewed => {
+                if state.expired() { break; }
+            }
             _ = closed => {
                 break;
             }
@@ -1558,7 +1564,7 @@ async fn api_resync(
     tx: &mpsc::Sender<Frame<Bytes>>,
     missed: u64,
 ) -> bool {
-    if !state.app.ctx.get_settings().web.status_api {
+    if state.expired() {
         return false;
     }
     if !send_envelope(
@@ -1577,9 +1583,8 @@ async fn api_resync(
 
 /// One status check of an API stream: false when the stream must end.
 async fn api_check(state: &mut ApiStreamState, tx: &mpsc::Sender<Frame<Bytes>>) -> bool {
-    // The API's own switch: off means off, and the streams end with it (the
-    // page off stops the whole listener).
-    if !state.app.ctx.get_settings().web.status_api {
+    // The API's own switch or a move to HTTPS-only ends the stream.
+    if state.expired() {
         return false;
     }
     api_check_inner(state, tx, false).await
@@ -1648,6 +1653,7 @@ async fn api_check_inner(
 
 struct ApiStreamState {
     app: Arc<App>,
+    secure: bool,
     /// The last status document sent, without its top-level clock.
     last: Value,
     /// The last `lastShot` document sent, for the shot event's identity.
@@ -1664,6 +1670,20 @@ struct ApiStreamState {
     heart_timer: tokio::time::Interval,
     _listen: crate::state::StateWatchGuard,
     _guard: ApiStreamGuard,
+}
+
+impl ApiStreamState {
+    fn expired(&self) -> bool {
+        api_stream_expired(
+            self.app.ctx.get_settings().web.status_api,
+            self.secure,
+            self.app.ctx.effective_web_tls(),
+        )
+    }
+}
+
+fn api_stream_expired(status_api: bool, secure: bool, tls: WebTlsMode) -> bool {
+    !status_api || (!secure && tls == WebTlsMode::HttpsOnly)
 }
 
 /// The status document without its top-level clock: the comparison a
@@ -2162,5 +2182,13 @@ mod tests {
             expected_in_use,
             "bind_message followed the platform mapping"
         );
+    }
+
+    #[test]
+    fn api_stream_expires_on_plain_http_under_https_only() {
+        assert!(!api_stream_expired(true, false, WebTlsMode::HttpOnly));
+        assert!(api_stream_expired(true, false, WebTlsMode::HttpsOnly));
+        assert!(!api_stream_expired(true, true, WebTlsMode::HttpsOnly));
+        assert!(api_stream_expired(false, true, WebTlsMode::HttpOnly));
     }
 }

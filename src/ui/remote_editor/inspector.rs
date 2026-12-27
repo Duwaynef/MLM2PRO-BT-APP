@@ -135,6 +135,7 @@ pub fn show(
                         .clicked()
                     {
                         state.picker = Some(Picker::Icon);
+                        state.user_icons = None;
                     }
                 });
             });
@@ -521,7 +522,10 @@ fn icon_picker(ui: &mut egui::Ui, state: &mut RemoteEditor, card: &ResolvedCard,
                     }
                 }
             });
-            let user = crate::remote::icons::list_icons();
+            let user = state
+                .user_icons
+                .get_or_insert_with(crate::remote::icons::list_icons)
+                .clone();
             ui.weak("Your icons");
             ui.horizontal_wrapped(|ui| {
                 if user.is_empty() {

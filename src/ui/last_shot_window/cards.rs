@@ -431,7 +431,14 @@ pub fn card_styled(
         if style.label.is_none() {
             small = small.min(small_size(font));
         }
-        let g = value_galleys_l(ui, &label, &parts, font, small, style.label_size());
+        let g = value_galleys_l(
+            ui,
+            &label,
+            &parts,
+            font,
+            small,
+            style.label.unwrap_or(small),
+        );
         if g.block_h() <= avail || font <= 12.0 {
             break g;
         }

@@ -306,7 +306,7 @@ pub fn u64_drag_enabled(
                 drag.update_while_editing(false),
             )
         })
-        .response;
+        .inner;
     if response.changed() {
         *dirty = true;
     }
@@ -520,6 +520,11 @@ impl TextEdits {
         self.edits
             .get(&Self::id(id))
             .map_or_else(|| live.to_string(), |edit| edit.text.clone())
+    }
+
+    /// Whether the field has text being edited (even an emptied box).
+    pub fn is_editing(&self, id: &str) -> bool {
+        self.edits.contains_key(&Self::id(id))
     }
 
     /// Put `text` into a field being edited (a Wi-Fi scan result), without
@@ -1086,7 +1091,7 @@ pub fn restore_in(
         ui.painter()
             .rect_filled(rect, theme::CORNER_RADIUS, palette.hover);
     }
-    theme::draw_restore_icon(ui.painter(), rect, palette.readable(theme::MUTED));
+    theme::draw_restore_icon(ui.painter(), rect, palette.readable(palette.muted));
     if response.clicked() {
         // The very path the rows' revert icon takes, so the Undo bar and the
         // driver-write rule stay the one set.
@@ -1868,6 +1873,7 @@ mod tests {
         }
         let shown = |path: &str, default: &Value| -> String {
             match path {
+                "/ApplicationSettings/UpdateChannel" => "this build's own channel".to_string(),
                 "/Video/ReplayAsPopup" => if default.as_bool() == Some(true) {
                     "Video Popup"
                 } else {
@@ -1903,9 +1909,11 @@ mod tests {
             }
         };
         for path in paths {
-            let default = defaults
-                .pointer(path)
-                .unwrap_or_else(|| panic!("{path}: no default value"));
+            // The same resolver the restore hover uses: the update channel is
+            // absent from the default file on purpose (unset follows the
+            // build), and restores to null.
+            let default =
+                default_of(defaults, path).unwrap_or_else(|| panic!("{path}: no default value"));
             assert_eq!(
                 readable_value(path, default, ""),
                 shown(path, default),

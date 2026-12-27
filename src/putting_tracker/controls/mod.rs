@@ -92,7 +92,9 @@ trait ControlDevice: Send {
     /// Name of the model if it has settings of its own.
     fn model(&self) -> Option<&'static str>;
     fn read(&mut self) -> Result<Vec<CameraControl>, ControlError>;
-    fn set(&mut self, key: &str, value: i64) -> Result<(), ControlError>;
+    /// Whether any command went to the camera: a setting that depends on a
+    /// switch that is off sends nothing and changes nothing in the stream.
+    fn set(&mut self, key: &str, value: i64) -> Result<bool, ControlError>;
     /// Store the model's own settings in the camera.
     fn save_to_camera(&mut self) -> Result<(), ControlError>;
     /// Tells this plug-in of the camera from the next one: a replugged camera
@@ -296,8 +298,14 @@ impl Worker {
                 match open(index) {
                     Ok(device) => {
                         let identity = device.identity();
-                        let connection = device.connection();
-                        if connection.is_empty() || connection != self.in_stream.0 {
+                        let mut connection = device.connection();
+                        if connection.is_empty() {
+                            // A camera that cannot tell its plug-ins apart is
+                            // told by its model, so the restart is not asked
+                            // for again on every open.
+                            connection.clone_from(&identity);
+                        }
+                        if connection != self.in_stream.0 {
                             self.in_stream = (connection, ControlValues::new());
                         }
                         let values = profiles.get(&identity).cloned().unwrap_or_default();
@@ -405,28 +413,30 @@ impl Worker {
             return false;
         };
         match device.set(key, value) {
-            Ok(()) => {
-                let restart = device.restarts_stream(key);
-                self.last_set = Some(key.to_string());
-                {
-                    let mut state = lock(&self.state);
-                    state.error = None;
-                    state.changed_at = Some(Instant::now());
-                    state.saved_to_camera = false;
-                    if restart {
-                        state.restart_requests += 1;
+            Ok(sent) => {
+                if sent {
+                    let restart = device.restarts_stream(key);
+                    self.last_set = Some(key.to_string());
+                    {
+                        let mut state = lock(&self.state);
+                        state.error = None;
+                        state.changed_at = Some(Instant::now());
+                        state.saved_to_camera = false;
+                        if restart {
+                            state.restart_requests += 1;
+                        }
                     }
+                    if restart {
+                        self.in_stream.1.insert(key.to_string(), value);
+                    }
+                    let then = if restart {
+                        ", restarting the stream"
+                    } else {
+                        ""
+                    };
+                    self.log(format!("Camera controls: set {key} = {value}{then}"));
                 }
-                if restart {
-                    self.in_stream.1.insert(key.to_string(), value);
-                }
-                let then = if restart {
-                    ", restarting the stream"
-                } else {
-                    ""
-                };
-                self.log(format!("Camera controls: set {key} = {value}{then}"));
-                true
+                sent
             }
             Err(e) => {
                 self.report(Some(key), e);
@@ -552,14 +562,14 @@ mod tests {
             ])
         }
 
-        fn set(&mut self, key: &str, value: i64) -> Result<(), ControlError> {
+        fn set(&mut self, key: &str, value: i64) -> Result<bool, ControlError> {
             let mut fake = self.0.lock().unwrap();
             fake.log.push((key.to_string(), value));
             if fake.hangs_on == Some(key) {
                 return Err(ControlError::NotResponding("timeout".to_string()));
             }
             fake.values.insert(key.to_string(), value);
-            Ok(())
+            Ok(true)
         }
 
         fn save_to_camera(&mut self) -> Result<(), ControlError> {

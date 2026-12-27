@@ -157,6 +157,15 @@ pub fn subheading(ui: &mut egui::Ui, title: &str, color: Option<egui::Color32>) 
         if let Some(color) = color {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 2.0, color);
+            // Footage-lifted colours can match a light card: an outline in
+            // the theme's border keeps the swatch visible.
+            let border = theme::Palette::of(ui.ctx()).border;
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0_f32, border),
+                egui::StrokeKind::Inside,
+            );
         }
         ui.strong(title);
     });

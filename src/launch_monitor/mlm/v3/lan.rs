@@ -48,7 +48,7 @@ use crate::logger::LogLevel;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -351,13 +351,14 @@ fn post_login_recovery(
 
 /// Whether something listens on `addr`: a refusal counts as an answer (the
 /// port is reached), only a timeout means nothing answered.
-fn port_listening(addr: SocketAddr) -> bool {
-    match TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
-        Ok(_) => true,
-        Err(e) => matches!(
+async fn port_listening(addr: SocketAddr) -> bool {
+    match tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => matches!(
             e.kind(),
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::HostUnreachable
         ),
+        Err(_) => false,
     }
 }
 
@@ -501,9 +502,9 @@ pub async fn connect(
     // thing a remote debugger needs.
     let step = trace.step("port probe");
     if ports.probe_ports {
-        let seed_open = port_listening(SocketAddr::new(addr.ip(), ports.seed));
-        let rdc_open = port_listening(addr);
-        let files_open = port_listening(SocketAddr::new(addr.ip(), ports.files_data));
+        let seed_open = port_listening(SocketAddr::new(addr.ip(), ports.seed)).await;
+        let rdc_open = port_listening(addr).await;
+        let files_open = port_listening(SocketAddr::new(addr.ip(), ports.files_data)).await;
         step.ok_with(format!(
             "seed :{} {}, rdc :{} {}, files :{} {}",
             ports.seed,
@@ -690,6 +691,7 @@ pub async fn connect(
         auth.first().map_or_else(licence_comm_key, |a| a.key),
         first_label,
     );
+    session.set_external_auth_walk(true);
     trace.log(LogLevel::Info, &format!("comm key: {first_label}"));
     if let Some(first) = auth.first() {
         session.append_handshake(vec![(Command::ApiAuthenticate, first.data.clone())]);
@@ -1200,10 +1202,11 @@ impl LanConnection {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping = Instant::now();
         let mut sent_at: std::collections::HashMap<u32, Instant> = std::collections::HashMap::new();
-        let mut early = std::mem::take(&mut self.early_frames);
         loop {
-            // Frames that arrived before the session existed: logged like
-            // any inbound frame, then fed to the session.
+            // Frames that arrived before the session existed, or on a DEALER
+            // reopened during re-provisioning: logged like any inbound frame,
+            // then fed to the session.
+            let mut early = std::mem::take(&mut self.early_frames);
             while !early.is_empty() {
                 let frame = early.remove(0);
                 let note = self.trace_inbound(&frame, trace, &mut sent_at);
@@ -2611,7 +2614,7 @@ mod tests {
     async fn a_listening_port_is_found() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(port_listening(addr));
+        assert!(port_listening(addr).await);
         let ports = LanPorts {
             rdc: addr.port(),
             probe_ports: true,

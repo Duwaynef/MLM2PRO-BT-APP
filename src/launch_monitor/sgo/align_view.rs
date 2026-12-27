@@ -182,13 +182,13 @@ fn contents(ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, unit: Option<&Connecte
         ui.add_space(6.0);
         let palette = theme::Palette::of(ui.ctx());
         let (text, color) = match (unit, angle) {
-            (None, _) => ("Not connected.".to_string(), theme::MUTED),
+            (None, _) => ("Not connected.".to_string(), palette.muted),
             (Some(_), Some(angle)) => advice(angle, &palette),
             (Some(_), None) => (
                 "Lay the alignment stick on the floor straight in front of the launch monitor, \
                  42 cm (16.5 in) away, pointing at the target. Then leave it still."
                     .to_string(),
-                theme::MUTED,
+                palette.muted,
             ),
         };
         let readable = palette.readable(color);

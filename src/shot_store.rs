@@ -442,6 +442,8 @@ pub struct RetentionReport {
     pub shots_removed: Vec<String>,
     /// Shots whose clips were deleted but whose numbers stay.
     pub videos_removed: usize,
+    /// The ids of those shots, so the lists in memory can drop the clips too.
+    pub videos_stripped: Vec<String>,
 }
 
 impl RetentionReport {
@@ -454,15 +456,24 @@ impl RetentionReport {
 /// the "play videos without keeping them" cleanup. Shots of `keep_session`
 /// are left alone (used while that session may still wait for a clip).
 /// Never panics: a file that cannot be deleted is skipped.
+#[cfg(test)]
 pub fn remove_all_videos(shots: &Path, keep_session: Option<&str>) -> usize {
-    let mut removed = 0;
+    remove_all_videos_ids(shots, keep_session).len()
+}
+
+/// [`remove_all_videos`], returning the ids of the shots that ended without
+/// clips.
+pub fn remove_all_videos_ids(shots: &Path, keep_session: Option<&str>) -> Vec<String> {
+    let mut removed = Vec::new();
     for mut shot in load_shots(shots) {
         if (shot.video_count() == 0 && shot.impact_zip.is_none())
             || keep_session.is_some_and(|k| shot.session == k)
         {
             continue;
         }
-        removed += usize::from(strip_videos(shots, &mut shot));
+        if strip_videos(shots, &mut shot) {
+            removed.push(shot.id.clone());
+        }
     }
     removed
 }
@@ -593,8 +604,11 @@ pub fn apply_retention(
     for (_, mut list) in doomed {
         if videos_only {
             for shot in list.iter_mut() {
-                if shot.video_count() > 0 || shot.impact_zip.is_some() {
-                    report.videos_removed += usize::from(strip_videos(shots, shot));
+                if (shot.video_count() > 0 || shot.impact_zip.is_some())
+                    && strip_videos(shots, shot)
+                {
+                    report.videos_removed += 1;
+                    report.videos_stripped.push(shot.id.clone());
                 }
             }
             continue;

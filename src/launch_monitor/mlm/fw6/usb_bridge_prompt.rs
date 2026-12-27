@@ -201,7 +201,11 @@ impl UsbBridgePrompt {
                 );
             }
             None => {
-                theme::pill(ui, "No USB link yet", theme::MUTED);
+                theme::pill(
+                    ui,
+                    "No USB link yet",
+                    theme::idle(&theme::Palette::of(ui.ctx())),
+                );
                 ui.label(
                     egui::RichText::new("Start your bridge below, then reconnect.")
                         .weak()

@@ -156,8 +156,8 @@ pub fn indicator(
     palette: &theme::Palette,
 ) -> (&'static str, egui::Color32) {
     match unit.map(|unit| unit.ball) {
-        None => ("Ball --", theme::MUTED),
-        Some(BallStatus::Missing) => ("No Ball", theme::MUTED),
+        None => ("Ball --", theme::idle(palette)),
+        Some(BallStatus::Missing) => ("No Ball", theme::idle(palette)),
         Some(BallStatus::Found) => ("Move Ball", palette.warning),
         Some(BallStatus::Ready) => ("Ball Ready", palette.good),
     }

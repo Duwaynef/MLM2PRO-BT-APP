@@ -3,8 +3,9 @@
 //! them. The Range HUD's big card and the layouts' dispersion plot keep their
 //! one implementation in `ui::layouts`; these are the thin area wrappers
 //! (what the area shows in a rectangle) and the shared dividers.
-use super::layout::Resolved;
+use super::layout::{self as layout, Resolved};
 use crate::measurement::ShotRecord;
+use crate::settings::LastShotArrangement;
 use crate::state::UiState;
 use crate::ui::layouts::{self, HeroSize};
 use crate::ui::theme;
@@ -160,10 +161,22 @@ pub fn dividers(
                 .input(|i| i.pointer.interact_pos())
                 .unwrap_or(rect.center());
             let mut held = pending.unwrap_or(base);
-            let ratio = if vertical {
-                (pointer.x - region.min.x) / region.width()
+            let (start, len, pos) = if vertical {
+                (region.min.x, region.width(), pointer.x)
             } else {
-                (pointer.y - region.min.y) / region.height()
+                (region.min.y, region.height(), pointer.y)
+            };
+            // Columns/Rows hold their second split as a fraction of what is
+            // left after the first cut; the other arrangements as a fraction
+            // of the whole region.
+            let ratio = if index == 1
+                && matches!(
+                    resolved.arrangement,
+                    LastShotArrangement::Columns | LastShotArrangement::Rows
+                ) {
+                layout::second_split_fraction(start, len, held[0], pos)
+            } else {
+                (pos - start) / len
             };
             held[index] = crate::settings::LastShotLayout::clamp_split(ratio);
             *pending = Some(held);

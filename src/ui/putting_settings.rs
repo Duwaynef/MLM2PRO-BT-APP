@@ -13,11 +13,6 @@ use crate::ui::panel::{self, Row, Scale, Summary};
 use crate::ui::theme;
 use eframe::egui;
 
-/// Colors of the zones, as in the picture.
-// CONTENT_COLOR: a zone drawn over the camera picture, never chrome.
-pub const START_ZONE: egui::Color32 = crate::ui::theme::PUTTING_START_ZONE;
-pub const TRACK_ZONE: egui::Color32 = crate::ui::theme::PUTTING_TRACK_ZONE;
-
 /// Ids of all sections.
 const SECTIONS: [&str; 10] = [
     "camera",
@@ -420,10 +415,18 @@ fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutp
 
 fn zones(ui: &mut egui::Ui, cfg: &mut NativePuttingConfig) {
     panel::section(ui, "zones", "Zones", "", false, |ui| {
-        panel::subheading(ui, "Starting Zone", Some(START_ZONE));
+        panel::subheading(
+            ui,
+            "Starting Zone",
+            Some(theme::PuttingMarks::of(ui.ctx()).start_zone),
+        );
         edge(ui, "Left Edge", &mut cfg.start_zone_x_min);
         edge(ui, "Right Edge", &mut cfg.start_zone_x_max);
-        panel::subheading(ui, "Tracking Zone", Some(TRACK_ZONE));
+        panel::subheading(
+            ui,
+            "Tracking Zone",
+            Some(theme::PuttingMarks::of(ui.ctx()).track_zone),
+        );
         edge(ui, "Left Edge", &mut cfg.track_zone_x_min);
         edge(ui, "Right Edge", &mut cfg.track_zone_x_max);
         panel::subheading(ui, "Height of Both", None);

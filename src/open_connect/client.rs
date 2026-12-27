@@ -309,6 +309,7 @@ impl SessionShared {
         self.ctx.set_pureplay_markerless(false);
         self.ctx.set_simulator_port(None);
         self.ctx.set_simulator(None);
+        self.ctx.update_ui(|ui| ui.shot_gate.reset());
         if let Ok(mut w) = self.writer_tx.lock() {
             *w = None;
         }
@@ -458,13 +459,18 @@ fn spawn_spoof_keepalive(
             if !ctx_spoof.get_settings().open_connect.pretend_sgo {
                 continue;
             }
-            // PretendSquareGolf invents values: while Tournament Mode is
-            // active the made-up keepalive does not go out.
-            if ctx_spoof.tournament_active() {
+            // PretendSquareGolf invents values: while Tournament Mode or a
+            // Pureplay simulator is active the made-up keepalive does not go out.
+            if ctx_spoof.tournament_active() || ctx_spoof.pureplay_simulator_active() {
                 if !paused_logged {
-                    ctx_spoof.logger.info(
-                        "OpenConnectTCPClient: SGO keepalive paused - Tournament Mode is active.",
-                    );
+                    let reason = if ctx_spoof.pureplay_simulator_active() {
+                        "Pureplay simulator is active"
+                    } else {
+                        "Tournament Mode is active"
+                    };
+                    ctx_spoof.logger.info(format!(
+                        "OpenConnectTCPClient: SGO keepalive paused - {reason}."
+                    ));
                     paused_logged = true;
                 }
                 continue;
@@ -485,11 +491,11 @@ fn spawn_spoof_keepalive(
                     readiness_reported: ctx_spoof.readiness_reported(),
                     wait: &ctx_spoof.simulator_readiness(),
                 });
+                // Not between a shot and its answer, with or without a plan.
+                if !ctx_spoof.read_ui(|ui| ui.shot_gate.open(Instant::now())) {
+                    continue;
+                }
                 match plan {
-                    // Not between a shot and its answer.
-                    Some(_) if !ctx_spoof.read_ui(|ui| ui.shot_gate.open(Instant::now())) => {
-                        continue;
-                    }
                     Some(p) => p.json,
                     None => build_sgo_keepalive_message().to_string(),
                 }
@@ -505,6 +511,7 @@ fn spawn_spoof_keepalive(
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             };
             if sent {
+                note_status_sent(&ctx_spoof, Instant::now());
                 ctx_spoof
                     .logger
                     .trace("OpenConnectTCPClient: SGO keepalive sent.");
@@ -518,6 +525,27 @@ fn spawn_spoof_keepalive(
     });
     handle.abort_handle()
 }
+/// Whether the connected simulator is known to answer status messages 1:1
+/// (GSPro). For the others (including when unconnected or Auto connects to
+/// another simulator) a status is not put in line, so a shot's 200 is never
+/// taken for a status answer.
+fn simulator_acks_status(ctx: &SharedContext) -> bool {
+    use crate::open_connect::discovery::FoundSimulator;
+    ctx.read_ui(|ui| {
+        matches!(
+            ui.simulator.as_ref().map(|t| t.simulator),
+            Some(FoundSimulator::GsPro)
+        )
+    })
+}
+
+/// Records a status message on the gate (when its answer is expected).
+fn note_status_sent(ctx: &SharedContext, now: Instant) {
+    if simulator_acks_status(ctx) {
+        ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+    }
+}
+
 /// Run an OpenConnect JSON session until the link ends.
 async fn run_json_session(
     shared: SessionShared,
@@ -1755,7 +1783,10 @@ impl OpenConnectManager {
             self.is_device_armed.store(false, Ordering::SeqCst);
             self.is_putting.store(false, Ordering::SeqCst);
             self.ctx.take_simulator_ready_dropped();
-            self.ctx.update_ui(|ui| ui.status_sent_at = None);
+            self.ctx.update_ui(|ui| {
+                ui.status_sent_at = None;
+                ui.shot_gate.reset();
+            });
             // The choice ends with the connection: a fresh search starts
             // clean instead of waiting for the old target.
             if let Ok(mut chosen) = self.chosen.lock() {
@@ -1849,7 +1880,7 @@ impl OpenConnectManager {
             self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
             // In line with the answers: a 200 answering this must not stand
             // in for a shot's answer.
-            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+            note_status_sent(&self.ctx, now);
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent (ready={}, ball={})",
                 message.fields.0,
@@ -1879,7 +1910,7 @@ impl OpenConnectManager {
         if self.send_raw_json(&json) {
             let now = Instant::now();
             self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
-            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
+            note_status_sent(&self.ctx, now);
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent now (ready={ready}, ball={})",
                 ball_detected.map_or("omitted".to_string(), |b| b.to_string())
@@ -2182,6 +2213,38 @@ impl OpenConnectManager {
         }
     }
 
+    fn resolve_shot_payload(
+        &self,
+        msg: &OpenConnectApiMessage,
+        pretend_sgo: bool,
+    ) -> Option<String> {
+        match self.shot_payload(msg, pretend_sgo) {
+            ShotPayload::Send(p) => Some(p),
+            ShotPayload::Refuse(reason) => {
+                // Pureplay over OpenConnect: the shot must not go. One
+                // line says why; the shot is recorded as not sent.
+                self.ctx.logger.info(format!(
+                    "Pureplay (OpenConnect): shot #{} not sent - {reason}",
+                    msg.shot_number
+                ));
+                self.ctx
+                    .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
+                if self.is_connected() {
+                    self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
+                }
+                None
+            }
+            ShotPayload::Failed(e) => {
+                self.ctx.logger.error(format!(
+                    "OpenConnectTCPClient: Failed to serialize shot payload: {e}"
+                ));
+                self.ctx
+                    .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
+                None
+            }
+        }
+    }
+
     /// The JSON payload of one club-only packet for the connected
     /// simulator: the filtered payload for Pureplay over OpenConnect (a
     /// packet with nothing measured in it says nothing and does not go —
@@ -2241,30 +2304,8 @@ impl OpenConnectManager {
         // PretendSquareGolf invents values: while Tournament Mode is active
         // the normal format goes out instead, and the keepalive stays paused.
         let pretend_sgo = settings.open_connect.pretend_sgo && !self.ctx.tournament_active();
-        let payload = match self.shot_payload(&msg, pretend_sgo) {
-            ShotPayload::Send(p) => p,
-            ShotPayload::Refuse(reason) => {
-                // Pureplay over OpenConnect: the shot must not go. One
-                // line says why; the shot is recorded as not sent.
-                self.ctx.logger.info(format!(
-                    "Pureplay (OpenConnect): shot #{} not sent - {reason}",
-                    msg.shot_number
-                ));
-                self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                if self.is_connected() {
-                    self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
-                }
-                return;
-            }
-            ShotPayload::Failed(e) => {
-                self.ctx.logger.error(format!(
-                    "OpenConnectTCPClient: Failed to serialize shot payload: {e}"
-                ));
-                self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                return;
-            }
+        let Some(payload) = self.resolve_shot_payload(&msg, pretend_sgo) else {
+            return;
         };
         self.ctx
             .logger
@@ -2303,6 +2344,13 @@ impl OpenConnectManager {
             // on that wire instead of the JSON one.
             return self.send_pureplay_shot(msg).await;
         }
+        // Reconnect may have landed on a different target (such as Pureplay
+        // over OpenConnect): rebuild the payload against the active target.
+        let pretend_sgo =
+            self.ctx.get_settings().open_connect.pretend_sgo && !self.ctx.tournament_active();
+        let Some(payload) = self.resolve_shot_payload(&msg, pretend_sgo) else {
+            return;
+        };
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("Second attempt worked!");
@@ -2381,6 +2429,8 @@ impl OpenConnectManager {
             };
             if sent {
                 self.ctx.logger.info("Second attempt worked!");
+                self.ctx
+                    .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
                 self.remember_sent(&msg);
                 self.ctx
                     .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
@@ -2511,9 +2561,11 @@ impl OpenConnectManager {
                 None
             };
             if let Some(kind) = kind {
+                let acks = simulator_acks_status(&self.ctx);
                 self.ctx.update_ui(|ui| match kind {
                     status::InFlight::Shot => ui.shot_gate.shot_sent(Instant::now()),
-                    status::InFlight::Status => ui.shot_gate.status_sent(Instant::now()),
+                    status::InFlight::Status if acks => ui.shot_gate.status_sent(Instant::now()),
+                    status::InFlight::Status => {}
                 });
             }
         }
@@ -5581,5 +5633,51 @@ mod tests {
             plain.to_json().unwrap(),
             "the new fields do not change the simulator's JSON"
         );
+    }
+
+    #[test]
+    fn simulator_acks_status_follows_connected_target_only() {
+        use crate::open_connect::discovery::{FoundSimulator, SimulatorTarget};
+        use crate::settings::Simulator;
+
+        let make_target = |simulator: FoundSimulator| SimulatorTarget {
+            simulator,
+            label: "test".into(),
+            addr: "127.0.0.1".into(),
+            port: 921,
+            owner_pid: 0,
+        };
+
+        let dir = crate::testdirs::TempDirGuard::new("oc-acks-status");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+
+        // Auto with no connected target does not ack status.
+        ctx.update_settings(|s| s.open_connect.simulator = Simulator::Auto);
+        assert!(!simulator_acks_status(&ctx));
+
+        // Auto connected to GSPro acks status.
+        ctx.set_simulator(Some(make_target(FoundSimulator::GsPro)));
+        assert!(simulator_acks_status(&ctx));
+
+        // Auto connected to any other simulator does not ack status.
+        for sim in [
+            FoundSimulator::InfiniteTees,
+            FoundSimulator::MuniGolf,
+            FoundSimulator::MaxBogey,
+            FoundSimulator::PureplayConnect,
+            FoundSimulator::PureplayOpenConnect,
+        ] {
+            ctx.set_simulator(Some(make_target(sim)));
+            assert!(
+                !simulator_acks_status(&ctx),
+                "{sim:?} must not enqueue InFlight::Status"
+            );
+        }
+
+        // Even with setting=GsPro, a non-GSPro connected target does not ack status.
+        ctx.update_settings(|s| s.open_connect.simulator = Simulator::GsPro);
+        ctx.set_simulator(Some(make_target(FoundSimulator::InfiniteTees)));
+        assert!(!simulator_acks_status(&ctx));
     }
 }

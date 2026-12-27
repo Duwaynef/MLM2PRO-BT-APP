@@ -409,6 +409,7 @@ pub(super) const APPEARANCE_RESTORE: &[&str] = &[
     // The Home page's rows, under Appearance.
     "/HomePanels/LastShotPanel/Density",
     "/HomePanels/ShotsTable/Density",
+    "/HomePanels/ShowDate",
     "/HomePanels/CardsState",
     // The custom theme names (typed boxes have no row of their own restore
     // button; they count towards the page's "N changed" like the rest).
@@ -417,6 +418,7 @@ pub(super) const APPEARANCE_RESTORE: &[&str] = &[
     "/ApplicationSettings/CustomThemes/2/Name",
 ];
 pub(super) const GENERAL_RESTORE: &[&str] = &[
+    "/ApplicationSettings/UpdateChannel",
     "/ApplicationSettings/TrayEnabled",
     "/ApplicationSettings/MinimizeToTray",
 ];
@@ -590,7 +592,6 @@ pub(super) const STORAGE_RESTORE: &[&str] = &[
 ];
 pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/AlignmentGateEnabled",
-    "/Video/OptimizerEnabled",
     "/Video/AutoResumeTiltStream",
     "/Video/AutoDownloadShotVideos",
     "/Video/AutoOpenShotReplay",
@@ -604,11 +605,21 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/PopupLayout",
     "/Video/PopupLingerSecs",
     "/Video/PopupWindow",
+    "/Video/ShowQualityBadge",
+    "/Video/ShowBallTracer",
+    "/Video/ShowClubheadOverlay",
 ];
-pub(super) const LAST_SHOT_RESTORE: &[&str] = &["/Video/LastShotLayout"];
+pub(super) const LAST_SHOT_RESTORE: &[&str] = &[
+    "/Video/LastShotLayout",
+    "/Video/LastShotOpenAtStart",
+    "/Video/LastShotShowVideos",
+    "/Video/LastShotVideo",
+    "/Video/LastShotLoops",
+];
 pub(super) const TABLET_RESTORE: &[&str] = &[
     "/Web/Enabled",
     "/Web/Port",
+    "/Web/Tls",
     "/Web/StatusApi",
     "/Web/StatusApiIntervalMs",
 ];
@@ -1741,7 +1752,7 @@ fn render_custom_theme_editor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiS
             }
             if !warnings.is_empty() {
                 ui.colored_label(
-                    theme::WARN,
+                    theme::readable_on(&ed, ed.warning, ed.card, 4.5),
                     format!("Low contrast: {}.", warnings.join(", ")),
                 );
             }
@@ -2072,7 +2083,10 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             .unwrap_or(0);
         let host = match picked {
             0 => status.addresses.first(),
-            n => status.addresses.get(n - 1),
+            n => status
+                .addresses
+                .get(n - 1)
+                .or_else(|| status.addresses.first()),
         }
         .map(|a| a.host.as_str());
         render_status_api_addresses(
@@ -2520,7 +2534,7 @@ fn render_firewall_row(ui: &mut egui::Ui, port: u16, addresses: &[crate::web::Ad
         .unwrap_or(0);
     let host = match picked {
         0 => addresses.first(),
-        n => addresses.get(n - 1),
+        n => addresses.get(n - 1).or_else(|| addresses.first()),
     }
     .map(|a| a.host.as_str());
     let scope = host.and_then(crate::web::net::subnet_of);

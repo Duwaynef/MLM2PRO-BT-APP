@@ -506,22 +506,27 @@ fn render_body(
     if second_row {
         // The group did not fit beside the pill: its own row, right-aligned,
         // so nothing paints over the pill above.
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rects, details) = header_right_group(ui, state, vp_ctx, right_label);
-                #[cfg(test)]
-                vp_ctx.data_mut(|d| {
-                    let mut old = d
-                        .get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects"))
-                        .unwrap_or_default();
-                    old.extend(rects);
-                    d.insert_temp(egui::Id::new("ls_header_rects"), old);
-                });
-                #[cfg(not(test))]
-                drop(rects);
-                details_clicked = details;
-            });
-        });
+        let used = ui
+            .horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rects, details) = header_right_group(ui, state, vp_ctx, right_label);
+                    #[cfg(test)]
+                    vp_ctx.data_mut(|d| {
+                        let mut old = d
+                            .get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects"))
+                            .unwrap_or_default();
+                        old.extend(rects);
+                        d.insert_temp(egui::Id::new("ls_header_rects"), old);
+                    });
+                    #[cfg(not(test))]
+                    drop(rects);
+                    details_clicked = details;
+                    ui.min_rect().width()
+                })
+                .inner
+            })
+            .inner;
+        remember_right_width(vp_ctx, right_key, used);
     }
     // The Details button asks the shell for the shot's details window.
     if details_clicked {
@@ -693,7 +698,7 @@ fn render_body(
         main_rect,
         egui::Id::new("ls_divider"),
         &mut state.pending_splits,
-        splits,
+        resolved.splits,
         |held| ctx.update_settings(|s| s.video.last_shot_layout.splits = held),
     );
     // --- the Customize panel, beside the areas, its own preview ---

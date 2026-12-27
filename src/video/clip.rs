@@ -133,10 +133,13 @@ fn store_plan(
     color: &ColorMeta,
     lossless: bool,
 ) -> Option<StorePlan> {
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
     let frames = (info.duration * info.fps as f64).ceil() + 1.0;
     let full_bytes = info.width as f64 * info.height as f64 * 3.0 * frames;
     let short = full_bytes <= SMALL_CLIP_BYTES;
-    let even = |side: u32| (side / 2) * 2;
+    let even = |side: u32| ((side / 2) * 2).max(2);
     match mode {
         PreloadMode::NoPreload => None,
         PreloadMode::FullFrame => Some(StorePlan {
@@ -785,7 +788,7 @@ impl ClipFrames {
 
 fn load(
     path: &Path,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     exe_override: Option<&Path>,
     mode: PreloadMode,
     lossless: bool,
@@ -809,6 +812,9 @@ fn load(
     // own. The children get their flags from the helper.
     lower_current_thread();
     let command = || Command::new(&exe);
+    if shared.stop.load(Ordering::SeqCst) {
+        return;
+    }
     // The probe runs as a child of its own, registered so dropping the clip
     // kills a probe that hangs instead of leaking the child and the thread.
     let probe = {
@@ -825,11 +831,25 @@ fn load(
         return;
     };
     let probe_pid = probe.id();
-    *shared.child() = Some(probe);
+    {
+        // Registered under the child lock and checked for a stop right after:
+        // a clip dropped while the probe was starting killed nothing (the
+        // child was not there yet), so the probe ends here instead of
+        // blocking its pipe forever.
+        let mut slot = shared.child();
+        if shared.stop.load(Ordering::SeqCst) {
+            let _ = probe.kill();
+            let _ = probe.wait();
+            return;
+        }
+        *slot = Some(probe);
+    }
     super::memtrace::track_spawn(probe_pid, super::memtrace::Job::Probe, &clip_name);
     let mut text = String::new();
     let _ = stderr.read_to_string(&mut text);
-    let mut probe = shared.child().take().expect("the probe is registered");
+    let Some(mut probe) = shared.child().take() else {
+        return;
+    };
     super::memtrace::track_reaping(probe.id());
     let _ = probe.wait();
     super::memtrace::track_done(probe.id());
@@ -900,6 +920,9 @@ fn load(
     // What the frames cost unpacked and as they sit in memory, for the log.
     let mut raw_bytes = 0usize;
     let mut stored_bytes = 0usize;
+    // Restarts after a decoder went quiet mid-read: twice, then the reading
+    // ends with the frames it has.
+    let mut stall_restarts = 0u8;
     'attempt: loop {
         // Wait until no display pump shows the file: the same file is not
         // decoded twice at once, and a clip opened while its shot plays costs
@@ -938,7 +961,32 @@ fn load(
         // on a pipe; the reading goes on from here when it is released.
         let stdout = child.stdout.take();
         let reader_pid = child.id();
-        *shared.child() = Some(child);
+        {
+            // A stop that came while it was starting found no child to kill.
+            let mut slot = shared.child();
+            if shared.stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            *slot = Some(child);
+        }
+        // The read below blocks on the pipe: a decoder that starts silent or
+        // goes quiet mid-read is watched from a thread of its own, which
+        // kills the child so the read ends.
+        let progress: Arc<(Mutex<AttemptProgress>, Condvar)> = Arc::new((
+            Mutex::new(AttemptProgress {
+                last_frame: Instant::now(),
+                got_frame: false,
+                over: false,
+                stalled: false,
+            }),
+            Condvar::new(),
+        ));
+        let (watch_shared, watch_progress) = (shared.clone(), progress.clone());
+        let watchdog = std::thread::Builder::new()
+            .name("clip-watchdog".into())
+            .spawn(move || watch_for_silence(watch_shared, watch_progress, reader_pid));
         super::memtrace::track_spawn(reader_pid, super::memtrace::Job::StoreRead, &clip_name);
         // Set when a pump took the file mid-read: the child was let go, so
         // there is no status to reap and no retry to decide — the reading
@@ -985,7 +1033,24 @@ fn load(
                     compressed: plan.compress,
                     seq,
                 }));
+                {
+                    let mut p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
+                    p.got_frame = true;
+                    p.last_frame = Instant::now();
+                }
+                progress.1.notify_all();
             }
+        }
+        // The attempt ended: send the watchdog home and see whether it had to
+        // kill the child to end the read.
+        let (stalled, silent) = {
+            let mut p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
+            p.over = true;
+            (p.stalled, !p.got_frame)
+        };
+        progress.1.notify_all();
+        if let Ok(handle) = watchdog {
+            let _ = handle.join();
         }
         if released {
             continue 'attempt;
@@ -1016,7 +1081,37 @@ fn load(
             mark_hwaccel_failed();
             crate::video::hardware::note_runtime_failure(crate::video::hardware::Job::Decode);
         }
-        if shared.stop.load(Ordering::SeqCst) || !failed || !hwaccel {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if stalled {
+            if silent {
+                crate::crash::log_warning("Video: a clip decoder started silent and was ended");
+                if hwaccel {
+                    hwaccel = false;
+                    was_retry = true;
+                    offset = seq as f64 / info.fps as f64;
+                    continue 'attempt;
+                }
+                break;
+            }
+            if stall_restarts < 2 {
+                stall_restarts += 1;
+                offset = seq as f64 / info.fps as f64;
+                crate::crash::log_info(&format!(
+                    "Video: a clip decoder went silent; restarted from {offset:.3}s (attempt {stall_restarts} of 2)"
+                ));
+                continue 'attempt;
+            }
+            if hwaccel {
+                hwaccel = false;
+                was_retry = true;
+                offset = seq as f64 / info.fps as f64;
+                continue 'attempt;
+            }
+            break;
+        }
+        if !failed || !hwaccel {
             break;
         }
         hwaccel = false;
@@ -1052,6 +1147,54 @@ fn load(
             raw_bytes as f64 / (1024.0 * 1024.0)
         ),
     );
+}
+
+/// What one decode attempt's watchdog tracks: when its last frame arrived,
+/// whether any arrived, whether the attempt is over, and whether the watchdog
+/// killed the child to end it.
+struct AttemptProgress {
+    last_frame: Instant,
+    got_frame: bool,
+    over: bool,
+    stalled: bool,
+}
+
+/// Kills the child of an attempt whose decoder goes quiet: nothing new within
+/// the start bound before the first frame, or the stall bound between frames.
+/// Killing unblocks the reader's pipe read; the reader decides what it means.
+fn watch_for_silence(
+    shared: Arc<Shared>,
+    progress: Arc<(Mutex<AttemptProgress>, Condvar)>,
+    pid: u32,
+) {
+    let mut guard = progress.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if shared.stop.load(Ordering::SeqCst) || guard.over {
+            return;
+        }
+        let bound = if guard.got_frame {
+            super::stall_timeout()
+        } else {
+            super::start_timeout()
+        };
+        let deadline = guard.last_frame + bound;
+        let now = Instant::now();
+        if now >= deadline {
+            guard.stalled = true;
+            drop(guard);
+            let mut slot = shared.child();
+            // Only the child of this attempt.
+            if let Some(child) = slot.as_mut().filter(|c| c.id() == pid) {
+                let _ = child.kill();
+            }
+            return;
+        }
+        guard = progress
+            .1
+            .wait_timeout(guard, deadline - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
 }
 
 #[cfg(test)]

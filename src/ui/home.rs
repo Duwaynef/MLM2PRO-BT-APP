@@ -524,7 +524,7 @@ pub fn monitor_card(
                         format!("Signal {} dBm", state.lm_rssi)
                     };
                     let rssi_bg = if state.lm_rssi.is_empty() {
-                        theme::MUTED
+                        theme::idle(&theme::Palette::of(ui.ctx()))
                     } else {
                         theme::rssi_color(ui.ctx(), &state.lm_rssi)
                     };
@@ -536,7 +536,7 @@ pub fn monitor_card(
                         format!("Batt {}", state.lm_battery)
                     };
                     let batt_bg = if state.lm_battery.is_empty() {
-                        theme::MUTED
+                        theme::idle(&theme::Palette::of(ui.ctx()))
                     } else {
                         theme::battery_color(ui.ctx(), &state.lm_battery)
                     };
@@ -645,11 +645,11 @@ pub fn putting_card(
                 // Enable Webcam Putting (the master switch) off: "Off", nothing
                 // else; with it on the pill shows whether putting is running.
                 let (label, color) = if !state.settings.putting.putting_enabled {
-                    ("Off", theme::MUTED)
+                    ("Off", theme::idle(&theme::Palette::of(ui.ctx())))
                 } else if state.putting_enabled {
                     ("Enabled", theme::good(ui.ctx()))
                 } else {
-                    ("Disabled", theme::MUTED)
+                    ("Disabled", theme::idle(&theme::Palette::of(ui.ctx())))
                 };
                 theme::pill(ui, label, color);
             });
@@ -817,11 +817,11 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 if labels.show_shot {
                     let mut title = format!("Shot {}", shot.shot_number);
                     if labels.show_date {
-                        if let Some(stored) = state.shot_store.first() {
-                            if let Some(at) =
-                                chrono::DateTime::from_timestamp(stored.created_at, 0)
+                        if let Some(stored) = state.shot_store.first().filter(|s| s.shot == *shot) {
+                            if let Some(at) = chrono::DateTime::from_timestamp(stored.created_at, 0)
                             {
-                                title = format!("{title} · {}", at.format("%b %d %H:%M"));
+                                let local = at.with_timezone(&chrono::Local);
+                                title = format!("{title} · {}", local.format("%b %d %H:%M"));
                             }
                         }
                     }

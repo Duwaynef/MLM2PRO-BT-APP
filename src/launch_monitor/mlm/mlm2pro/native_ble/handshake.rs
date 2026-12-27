@@ -187,6 +187,14 @@ impl NativeWifiManager {
             if self.connect_and_setup(p, session_gen).await {
                 return Ok(());
             }
+            if self
+                .discovery_timeout_mac
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                return Ok(());
+            }
         }
 
         if self.is_cancelled_for(session_gen) {
@@ -298,6 +306,8 @@ impl NativeWifiManager {
             return false;
         }
 
+        *self.stale_bond.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::ble::StaleBondRetry::new();
         if self.is_cancelled_for(session_gen) {
             let _ = gatt_disconnect(&p).await;
             return false;

@@ -901,7 +901,8 @@ impl ReplayPlayer {
     pub(crate) fn playing_frames(&self) -> bool {
         self.playing
             && (self.pump_a.status().is_live()
-                || (self.angle == ReplayAngle::SideBySide && self.pump_b.status().is_live()))
+                || ((self.angle == ReplayAngle::SideBySide || self.compare.is_some())
+                    && self.pump_b.status().is_live()))
     }
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
@@ -1034,6 +1035,7 @@ impl ReplayPlayer {
                     overlay,
                     *frame,
                     self.overlays_on,
+                    &theme::ImpactMarks::of(ui.ctx()),
                 );
             }
         }
@@ -1498,7 +1500,22 @@ impl ReplayPlayer {
     /// their impact — is sought as soon as the clips are measured.
     fn sync_timeline_compare(&mut self) {
         let duration = |clip: &Option<ClipFrames>| clip.as_ref().and_then(ClipFrames::duration);
-        let (Some(dur_a), Some(dur_b)) = (duration(&self.clip_a), duration(&self.clip_b)) else {
+        let (dur_a, dur_b) = (duration(&self.clip_a), duration(&self.clip_b));
+        let (Some(dur_a), Some(dur_b)) = (dur_a, dur_b) else {
+            if let Some(dur) = dur_a.or(dur_b) {
+                if self.timeline.duration != dur {
+                    self.timeline.duration = dur;
+                    self.timeline.seek(self.timeline.position);
+                }
+            }
+            if let Some(info) = self
+                .clip_a
+                .as_ref()
+                .or(self.clip_b.as_ref())
+                .and_then(ClipFrames::info)
+            {
+                self.timeline.fps = info.fps as f64;
+            }
             return;
         };
         if let Some(info) = self.clip_a.as_ref().and_then(ClipFrames::info) {
@@ -1645,11 +1662,9 @@ impl ReplayPlayer {
     /// `true` when the next Play press should rewind to `0.0` before launching
     /// decoders (nominal end, pump `Finished`, or an earlier clip EOF).
     pub(crate) fn should_restart_from_zero(&self) -> bool {
-        self.reached_eof
-            || self.timeline.position >= self.timeline.duration
-            || matches!(self.pump_a.status(), PumpStatus::Finished)
-            || (self.angle == ReplayAngle::SideBySide
-                && matches!(self.pump_b.status(), PumpStatus::Finished))
+        let dual = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
+        let pumps_done = pumps_done(dual, &self.pump_a.status(), &self.pump_b.status());
+        self.reached_eof || self.timeline.position >= self.timeline.duration || pumps_done
     }
 
     /// `true` while decoders are actively producing frames or waiting for a
@@ -2083,7 +2098,7 @@ impl ReplayPlayer {
         // The clock runs while any clip of the angle is producing frames:
         // side by side keeps going after the shorter one has ended.
         let any_running = matches!(self.pump_a.status(), PumpStatus::Running)
-            || (self.angle == ReplayAngle::SideBySide
+            || ((self.angle == ReplayAngle::SideBySide || self.compare.is_some())
                 && matches!(self.pump_b.status(), PumpStatus::Running));
         if self.playing && any_running {
             let dt = self
@@ -3073,6 +3088,7 @@ fn replay_tile_ui(
                         overlay,
                         *frame,
                         extras.toggles,
+                        &theme::ImpactMarks::of(ui.ctx()),
                     );
                 }
             });
@@ -3088,8 +3104,42 @@ impl ReplayPlayer {
     }
 }
 
+/// Whether the present clip(s) finished. A pump with no clip is stopped,
+/// never started (`start_pumps` stops it): `Stopped` is "not present". A
+/// single clip looks at pump A only; dual waits for every present pump.
+fn pumps_done(dual: bool, a: &PumpStatus, b: &PumpStatus) -> bool {
+    let a_done = matches!(a, PumpStatus::Finished);
+    let b_done = matches!(b, PumpStatus::Finished);
+    if dual {
+        let a_present = !matches!(a, PumpStatus::Stopped);
+        let b_present = !matches!(b, PumpStatus::Stopped);
+        (a_present || b_present) && (!a_present || a_done) && (!b_present || b_done)
+    } else {
+        a_done
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// R7: a single clip restarts when pump A finished (a stopped pump B is
+    /// "not present"); dual waits for every present pump.
+    #[test]
+    fn pumps_done_follows_the_present_clips() {
+        use PumpStatus::{Finished, Running, Stopped};
+        // Single clip (Compare/SideBySide with only one clip present).
+        assert!(pumps_done(true, &Finished, &Stopped));
+        assert!(pumps_done(true, &Stopped, &Finished));
+        assert!(!pumps_done(true, &Running, &Stopped));
+        assert!(!pumps_done(true, &Stopped, &Stopped));
+        // Two clips: both must be finished.
+        assert!(!pumps_done(true, &Finished, &Running));
+        assert!(!pumps_done(true, &Running, &Finished));
+        assert!(pumps_done(true, &Finished, &Finished));
+        // Not dual: pump A alone.
+        assert!(pumps_done(false, &Finished, &Running));
+        assert!(!pumps_done(false, &Running, &Finished));
+    }
+
     use super::*;
     use crate::measurement::ShotRecord;
     use std::time::SystemTime;

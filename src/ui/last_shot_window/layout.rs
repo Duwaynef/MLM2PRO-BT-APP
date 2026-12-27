@@ -33,6 +33,10 @@ pub struct Resolved {
     pub arrangement: LastShotArrangement,
     pub slots: [Option<egui::Rect>; 4],
     pub dividers: [Option<egui::Rect>; 2],
+    /// The splits these rectangles were cut with (the saved ones, or the
+    /// priority splits when those are still the default): what a divider
+    /// drag starts from, so the other divider does not jump.
+    pub splits: [f32; 2],
     /// Legacy flag kept false: non-Auto arrangements never collapse away from
     /// the user's chosen arrangement. When space is tight the values area
     /// scrolls inside its own slot.
@@ -471,12 +475,12 @@ pub fn resolve(
     // splits and only fall back to priority splits inside the SAME arrangement
     // if the dragged ratios starve a present area.
     let prio = priority_splits(area, layout, chosen, drawings_count, &present);
-    let primary =
-        if layout.arrangement == LastShotArrangement::Auto || splits == LAST_SHOT_DEFAULT_SPLITS {
-            prio
-        } else {
-            splits
-        };
+    // Dragged splits count in Auto too: only untouched defaults are replaced.
+    let primary = if splits == LAST_SHOT_DEFAULT_SPLITS {
+        prio
+    } else {
+        splits
+    };
     let resolved = geometry(area, layout, chosen, &present, primary);
     if fits(&resolved, layout, drawings_count, &present) || primary == prio {
         return resolved;
@@ -767,6 +771,7 @@ fn geometry(
         arrangement,
         slots,
         dividers,
+        splits: [s0, s1],
         values_only: false,
     }
 }
@@ -788,6 +793,20 @@ fn second_cut(area: egui::Rect, vertical: bool, s0: f32, s1: f32) -> f32 {
     let start = first_cut(area, vertical, s0);
     let end = if vertical { area.max.x } else { area.max.y };
     start + (end - start) * s1
+}
+
+/// The second split of a Columns/Rows arrangement for a pointer at `pos`:
+/// unlike the first, it is a fraction of the span from the first cut to the
+/// end (see [`second_cut`]), not of the whole region. `start`/`len` describe
+/// the region along the split axis and `s0` is the first split.
+pub fn second_split_fraction(start: f32, len: f32, s0: f32, pos: f32) -> f32 {
+    let first = start + len * s0;
+    let span = start + len - first;
+    if span > 0.0 {
+        (pos - first) / span
+    } else {
+        s0
+    }
 }
 
 /// The bands of a columns/rows arrangement: the present slots divide the
@@ -854,6 +873,18 @@ fn divider_rect(area: egui::Rect, vertical: bool, cut: f32) -> egui::Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_second_split_is_a_fraction_of_what_follows_the_first_cut() {
+        // Region 100..300, first split 0.25 -> first cut at 150, span 150.
+        assert!((second_split_fraction(100.0, 200.0, 0.25, 150.0) - 0.0).abs() < 1e-6);
+        assert!((second_split_fraction(100.0, 200.0, 0.25, 300.0) - 1.0).abs() < 1e-6);
+        let f = second_split_fraction(100.0, 200.0, 0.25, 225.0);
+        assert!((f - 0.5).abs() < 1e-6);
+        // It round-trips through second_cut.
+        let area = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(300.0, 10.0));
+        assert!((second_cut(area, true, 0.25, f) - 225.0).abs() < 1e-4);
+    }
+
     use super::*;
 
     /// Every arrangement x every assignment of the four areas x the sizes the

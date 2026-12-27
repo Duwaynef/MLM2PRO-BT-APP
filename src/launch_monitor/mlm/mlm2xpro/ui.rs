@@ -29,6 +29,9 @@ pub struct Mlm2xProPanel {
     video_capable: bool,
     /// The shared Wi-Fi window, open while Connect finds no saved network.
     wifi_prompt: Option<WifiPrompt>,
+    /// Set once the Wi-Fi prompt saved a network, so `sync_draft` copies it
+    /// into the Settings draft.
+    wifi_saved: bool,
     /// The shared Wi-Fi network fields of the Settings page.
     wifi_fields: WifiFields,
     /// The Alignment / Shot Replays window and its pages (shared with the MLM2PRO);
@@ -52,6 +55,7 @@ impl Default for Mlm2xProPanel {
         Self {
             video_capable: false,
             wifi_prompt: None,
+            wifi_saved: false,
             wifi_fields: WifiFields::default(),
             align,
             ball_video: fw6::ball_video::BallVideo::for_identity(V3Identity::Mlm2xPro),
@@ -99,14 +103,15 @@ impl MonitorUiPanel for Mlm2xProPanel {
         true
     }
 
-    fn sync_draft(&mut self, draft: &mut AppSettings, saved: &AppSettings) {
-        self.usb_bridge.sync_draft(draft, saved);
-    }
-
     fn on_exit(&mut self) {
         self.align.show_alignment = false;
         self.ball_video.stop_decoder();
         self.align.alignment.stop_all();
+    }
+
+    fn sync_draft(&mut self, draft: &mut AppSettings, saved: &AppSettings) {
+        wifi_prompt::sync_draft(&mut self.wifi_saved, draft, saved);
+        self.usb_bridge.sync_draft(draft, saved);
     }
 
     fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
@@ -114,17 +119,13 @@ impl MonitorUiPanel for Mlm2xProPanel {
             cx.state.settings.monitors.mlm2xpro.connection_mode,
             &cx.state.settings,
         );
-        if let Some(prompt) = &mut self.wifi_prompt {
-            // Finished (Save/Cancel/close) and stale (the network configured
-            // elsewhere or the mode changed) both end the prompt; a stale one
-            // saved nothing and cannot overwrite what replaced it.
-            if !matches!(
-                wifi_prompt::frame(prompt, egui_ctx, cx, prompt_needed),
-                wifi_prompt::PromptFrame::Open
-            ) {
-                self.wifi_prompt = None;
-            }
-        }
+        wifi_prompt::drive_window(
+            &mut self.wifi_prompt,
+            &mut self.wifi_saved,
+            egui_ctx,
+            cx,
+            prompt_needed,
+        );
         self.usb_bridge.window(egui_ctx, cx);
         self.old_pairings.window(egui_ctx, cx);
         // The camera is the Alignment window's while that is open.

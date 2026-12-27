@@ -208,6 +208,11 @@ jobs:
       - name: Download bundled FFmpeg (Windows, LGPL static)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Repository variable; empty (unset) fails closed. Set to 1 only to allow
+          # the unpinned `latest`/API fallbacks.
+          ALLOW_UNPINNED_FFMPEG: ${{ vars.ALLOW_UNPINNED_FFMPEG }}
         run: |
           $ProgressPreference = 'SilentlyContinue'
           # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
@@ -215,28 +220,67 @@ jobs:
           # Upstream retention keeps the last build of each month for two years (plus
           # the last 14 daily builds), so a month-end pin outlives the daily builds.
           # The floating `latest` tag was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here — but it is tried again in case it
-          # comes back; if both fail, the newest release's win64 LGPL (non-shared)
-          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # and release run 51599626246 died here. The build fails closed if the pinned
+          # download fails; only with the repository variable ALLOW_UNPINNED_FFMPEG=1
+          # are `latest`, then the newest release's win64 LGPL (non-shared) asset
+          # from the API, tried as unpinned fallbacks. The repo moved from BtbN/FFmpeg-
           # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
           $pinned = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-win64-lgpl.zip"
           $latest = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          # SHA-256 of the pinned archive (computed from the pinned URL's download;
+          # trust-on-first-use). Only the pinned archive is verified: `latest` and the
+          # API fallback float, so they cannot have a fixed hash and are warned about.
+          # TODO: when re-pinning, update this together with $pinned. If left empty,
+          # verification is skipped with a loud warning.
+          $pinnedSha256 = "b63089a6e0f4f5d15f5e7f84b230277dedbe1d5db23f0ab0b21200589ce58237"
           $downloaded = $false
-          foreach ($url in @($pinned, $latest)) {
-            try {
-              Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
-              $downloaded = $true
-              break
-            } catch {
-              Write-Host "FFmpeg download failed for $url"
+          $allowUnpinned = ($env:ALLOW_UNPINNED_FFMPEG -eq "1")
+          $urls = if ($allowUnpinned) { @($pinned, $latest) } else { @($pinned) }
+          foreach ($url in $urls) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
+                if ($url -eq $pinned) {
+                  if ($pinnedSha256) {
+                    $actual = (Get-FileHash -Algorithm SHA256 ffmpeg-lgpl.zip).Hash.ToLower()
+                    if ($actual -ne $pinnedSha256) { throw "SHA-256 mismatch for the pinned FFmpeg archive: $actual" }
+                  } else {
+                    Write-Host "::warning::pinnedSha256 is not set: the pinned FFmpeg archive is NOT verified"
+                  }
+                } else {
+                  Write-Host "::warning::floating FFmpeg archive used (no pinned hash): $url"
+                }
+                $downloaded = $true
+                break
+              } catch {
+                if ("$_" -like "SHA-256 mismatch*") { throw }
+                Write-Host "FFmpeg download attempt $attempt of 3 failed for $url"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+              }
             }
+            if ($downloaded) { break }
           }
           if (-not $downloaded) {
-            $newest = Invoke-RestMethod "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1"
+            if (-not $allowUnpinned) {
+              throw "Pinned FFmpeg download failed; refusing unpinned fallback unless ALLOW_UNPINNED_FFMPEG=1"
+            }
+            $newest = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1"
+            Write-Host "::warning::FFmpeg fallback to the newest release (unpinned, no hash)"
             $asset = $newest[0].assets | Where-Object { $_.name -like "*-win64-lgpl.zip" } | Select-Object -First 1
             if (-not $asset) { throw "the newest FFmpeg-Builds release has no win64 LGPL (non-shared) asset" }
             Write-Host "falling back to the newest release: $($newest[0].tag_name): $($asset.name)"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
+            $fallbackOk = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
+                $fallbackOk = $true
+                break
+              } catch {
+                Write-Host "FFmpeg fallback download attempt $attempt of 3 failed"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+              }
+            }
+            if (-not $fallbackOk) { throw "FFmpeg fallback download failed after 3 attempts" }
           }
           Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-lgpl -Force
           $ffmpeg = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
@@ -252,6 +296,11 @@ jobs:
       - name: Download bundled FFmpeg (Linux x86_64, LGPL)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Repository variable; empty (unset) fails closed. Set to 1 only to allow
+          # the unpinned `latest`/API fallbacks.
+          ALLOW_UNPINNED_FFMPEG: ${{ vars.ALLOW_UNPINNED_FFMPEG }}
         run: |
           set -euo pipefail
           # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
@@ -259,24 +308,51 @@ jobs:
           # Upstream retention keeps the last build of each month for two years (plus
           # the last 14 daily builds), so a month-end pin outlives the daily builds.
           # The floating `latest` tag was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here — but it is tried again in case it
-          # comes back; if both fail, the newest release's linux64 LGPL (non-shared)
-          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # and release run 51599626246 died here. The build fails closed if the pinned
+          # download fails; only with the repository variable ALLOW_UNPINNED_FFMPEG=1
+          # are `latest`, then the newest release's linux64 LGPL (non-shared) asset
+          # from the API, tried as unpinned fallbacks. The repo moved from BtbN/FFmpeg-
           # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
           pinned="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-linux64-lgpl.tar.xz"
           latest="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz"
+          # SHA-256 of the pinned archive (computed from the pinned URL's download;
+          # trust-on-first-use). Only the pinned archive is verified: `latest` and the
+          # API fallback float, so they cannot have a fixed hash and are warned about.
+          # TODO: when re-pinning, update this together with $pinned. If left empty,
+          # verification is skipped with a loud warning.
+          pinned_sha256="0b657db17dd40917b19e8cf79a5c8808f15f1d9c21150d731df4fd9bb6ecba8b"
           downloaded=""
-          for url in "$pinned" "$latest"; do
+          allow_unpinned="${ALLOW_UNPINNED_FFMPEG:-}"
+          if [ "$allow_unpinned" = "1" ]; then
+            urls=("$pinned" "$latest")
+          else
+            urls=("$pinned")
+          fi
+          for url in "${urls[@]}"; do
             if curl -fsSL --retry 3 -o ffmpeg-lgpl.tar.xz "$url"; then
+              if [ "$url" = "$pinned" ]; then
+                if [ -n "$pinned_sha256" ]; then
+                  echo "$pinned_sha256  ffmpeg-lgpl.tar.xz" | sha256sum -c -
+                else
+                  echo "::warning::pinned_sha256 is not set: the pinned FFmpeg archive is NOT verified"
+                fi
+              else
+                echo "::warning::floating FFmpeg archive used (no pinned hash): $url"
+              fi
               downloaded="$url"
               break
             fi
             echo "FFmpeg download failed for $url"
           done
           if [ -z "$downloaded" ]; then
-            newest=$(curl -fsSL "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1")
+            if [ "$allow_unpinned" != "1" ]; then
+              echo "Pinned FFmpeg download failed; refusing unpinned fallback unless ALLOW_UNPINNED_FFMPEG=1" >&2
+              exit 1
+            fi
+            echo "::warning::FFmpeg fallback to the newest release (unpinned, no hash)"
+            newest=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1")
             tag=$(jq -r '.[0].tag_name' <<< "$newest")
-            url=$(jq -r '.[0].assets[].browser_download_url' <<< "$newest" | grep -E '\-linux64-lgpl\.tar\.xz$' | head -n 1)
+            url=$(jq -r '[.[0].assets[].browser_download_url | select(test("-linux64-lgpl\\.tar\\.xz$"))][0] // empty' <<< "$newest")
             if [ -z "$url" ]; then
               echo "the newest FFmpeg-Builds release has no linux64 LGPL (non-shared) asset" >&2
               exit 1

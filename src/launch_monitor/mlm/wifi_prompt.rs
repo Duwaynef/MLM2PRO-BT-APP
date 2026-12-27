@@ -110,12 +110,59 @@ pub fn frame(
     cx: &MonitorUiContext<'_>,
     condition_holds: bool,
 ) -> PromptFrame {
-    if !prompt.render(egui_ctx, cx) {
-        PromptFrame::Finished
-    } else if condition_holds {
+    if !condition_holds {
+        // Still drop the scan-only link, but never one a camera link is up
+        // on (R3): `cancel` refuses while the camera link is connected.
+        prompt.cancel(cx.ctx);
+        return PromptFrame::Stale;
+    }
+    if prompt.render(egui_ctx, cx) {
         PromptFrame::Open
     } else {
-        PromptFrame::Stale
+        PromptFrame::Finished
+    }
+}
+
+/// Run one frame of the open Wi-Fi prompt, clearing it on finish or stale and
+/// recording whether the saved settings now carry a configured network.
+pub fn drive_window(
+    slot: &mut Option<WifiPrompt>,
+    saved_flag: &mut bool,
+    egui_ctx: &egui::Context,
+    cx: &MonitorUiContext<'_>,
+    condition_holds: bool,
+) {
+    let Some(prompt) = slot else {
+        return;
+    };
+    match frame(prompt, egui_ctx, cx, condition_holds) {
+        PromptFrame::Open => {}
+        PromptFrame::Finished => {
+            *slot = None;
+            // Not after Cancel, which leaves the Settings page alone.
+            *saved_flag = cx
+                .ctx
+                .read_ui(|ui| ui.settings.monitors.mlm2pro.native_wifi.is_configured());
+        }
+        // Configured elsewhere or the mode changed: the stale prompt
+        // saved nothing and leaves the draft alone.
+        PromptFrame::Stale => *slot = None,
+    }
+}
+
+/// Copy the saved Wi-Fi credentials into the Settings draft once the prompt
+/// has saved them, so a later Save on the Settings page does not wipe them.
+pub fn sync_draft(
+    saved_flag: &mut bool,
+    draft: &mut crate::settings::AppSettings,
+    saved: &crate::settings::AppSettings,
+) {
+    if std::mem::take(saved_flag) {
+        draft
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .clone_from(&saved.monitors.mlm2pro.native_wifi);
     }
 }
 
@@ -368,9 +415,9 @@ impl WifiPrompt {
         ctx.send(MonitorCommand::Connect);
     }
 
-    /// Drop the Bluetooth link a scan has opened.
+    /// Drop the Bluetooth link a scan has opened, unless a camera link is up.
     fn cancel(&self, ctx: &SharedContext) {
-        if self.scanned {
+        if self.scanned && !ctx.read_ui(|ui| ui.mlm2pro().camera_link_connected()) {
             ctx.send(MonitorCommand::Disconnect);
         }
     }
@@ -905,6 +952,40 @@ mod tests {
         t.click("Scan for Networks");
         t.sent();
         t.click("Cancel");
+        assert_eq!(t.sent(), ["Monitor(Disconnect)"]);
+    }
+
+    /// R3: a stale prompt (its reason is gone) never drops a Bluetooth link
+    /// a camera link is up on; a scan-only link is still cleaned up.
+    #[test]
+    fn a_stale_prompt_keeps_a_camera_link_but_cleans_up_a_scan_only_link() {
+        let mut t = Test::new("stale");
+        t.ctx.set_native_rhost_connected(true);
+        let mut prompt = WifiPrompt {
+            scanned: true,
+            ..Default::default()
+        };
+        let state = t.ctx.snapshot();
+        let cx = MonitorUiContext {
+            ctx: &t.ctx,
+            state: &state,
+        };
+        assert!(matches!(
+            frame(&mut prompt, &t.egui, &cx, false),
+            PromptFrame::Stale
+        ));
+        assert!(t.sent().is_empty(), "camera link up: no Disconnect");
+
+        t.ctx.set_native_rhost_connected(false);
+        let state = t.ctx.snapshot();
+        let cx = MonitorUiContext {
+            ctx: &t.ctx,
+            state: &state,
+        };
+        assert!(matches!(
+            frame(&mut prompt, &t.egui, &cx, false),
+            PromptFrame::Stale
+        ));
         assert_eq!(t.sent(), ["Monitor(Disconnect)"]);
     }
 

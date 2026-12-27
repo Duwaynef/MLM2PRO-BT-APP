@@ -186,22 +186,6 @@ pub fn save(shots: &Path, stored: &StoredShot, overlay: &ImpactOverlay) -> Resul
 
 // -- painting -----------------------------------------------------------------
 
-/// The ball trail's colours: bright green over the dark GS frames, the hue
-/// the research record's verified example drawings use.
-const BALL_COLOR: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
-/// The trail line: the same green, see-through enough to read as a path.
-fn trail_color() -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(0x45, 0xE0, 0x7A, 150)
-}
-/// The clubhead contour: magenta, as in the verified example drawings.
-const CONTOUR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x6C, 0xE8);
-/// The head centre: red.
-const HEAD_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5A, 0x5A);
-/// The toe keypoint: the app's GS ring amber.
-const TOE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xD3, 0x4D);
-/// The shaft-head joint: cyan.
-const JOINT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x67, 0xE8, 0xF0);
-
 /// Paint one tile's overlays at the frame the tile shows: the ball's
 /// detected positions up to the playhead as circles with a crosshair, joined
 /// by a thin trail that grows with playback, scrubbing and stepping; and the
@@ -217,6 +201,7 @@ pub fn draw_tile(
     overlay: &ImpactOverlay,
     frame: usize,
     toggles: Toggles,
+    marks: &crate::ui::theme::ImpactMarks,
 ) {
     // The two switches are independent: draw nothing only when both are off, so
     // the clubhead still shows with the ball tracer off (and vice versa).
@@ -247,10 +232,10 @@ pub fn draw_tile(
         if pts.len() > 1 {
             painter.add(egui::Shape::line(
                 pts,
-                egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), trail_color()),
+                egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), marks.trail()),
             ));
         }
-        let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), BALL_COLOR);
+        let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.ball);
         for f in &visible {
             let Some(b) = f.ball else { continue };
             let c = at(b.u, b.v);
@@ -279,7 +264,7 @@ pub fn draw_tile(
                     pts.push(pts[0]); // closed
                     painter.add(egui::Shape::line(
                         pts,
-                        egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), CONTOUR_COLOR),
+                        egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), marks.contour),
                     ));
                 }
                 // The head reaches the toe and the joint, as the unit sees
@@ -291,16 +276,16 @@ pub fn draw_tile(
                     );
                 };
                 if let (Some(h), Some(t)) = (club.head, club.toe) {
-                    line(h, t, TOE_COLOR);
+                    line(h, t, marks.toe);
                 }
                 if let (Some(h), Some(j)) = (club.head, club.joint) {
-                    line(h, j, JOINT_COLOR);
+                    line(h, j, marks.joint);
                 }
                 let dot_r = (3.0 * scale).clamp(2.0, 5.0);
                 for (p, color) in [
-                    (club.head, HEAD_COLOR),
-                    (club.toe, TOE_COLOR),
-                    (club.joint, JOINT_COLOR),
+                    (club.head, marks.head),
+                    (club.toe, marks.toe),
+                    (club.joint, marks.joint),
                 ]
                 .into_iter()
                 .filter_map(|(p, color)| p.map(|p| (p, color)))
@@ -586,8 +571,9 @@ mod tests {
                 ] {
                     for overlay in [&empty, &with_dots] {
                         for frame in [0usize, 5, 11, 30] {
-                            draw_tile(painter, rect, overlay, frame, toggles);
-                            draw_tile(painter, degenerate, overlay, frame, toggles);
+                            let marks = crate::ui::theme::ImpactMarks::of(ctx);
+                            draw_tile(painter, rect, overlay, frame, toggles, &marks);
+                            draw_tile(painter, degenerate, overlay, frame, toggles, &marks);
                         }
                     }
                 }
@@ -638,7 +624,8 @@ mod tests {
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    draw_tile(ui.painter(), rect, &overlay, 11, toggles);
+                    let marks = crate::ui::theme::ImpactMarks::of(ctx);
+                    draw_tile(ui.painter(), rect, &overlay, 11, toggles, &marks);
                 });
             })
             .shapes

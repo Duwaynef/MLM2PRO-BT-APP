@@ -268,6 +268,7 @@ impl ShotDetailsWindow {
                         ball_tracer: true,
                         clubhead: true,
                     },
+                    &theme::ImpactMarks::of(ui.ctx()),
                 );
             }
         }
@@ -392,7 +393,7 @@ fn overlay_from(details: &ShotDetails) -> Option<ImpactOverlay> {
 
 fn two(x: Option<f32>, y: Option<f32>) -> Option<[f32; 2]> {
     match (x, y) {
-        (Some(x), Some(y)) => Some([x, y]),
+        (Some(x), Some(y)) => Some(impact_overlay::logical_to_video(x as f64, y as f64)),
         _ => None,
     }
 }

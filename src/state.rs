@@ -809,6 +809,10 @@ pub struct SharedContext {
     /// and the backend share one controller; `None` until something needs
     /// it (and on a computer with no injection backend).
     remote_ctrl: Arc<Mutex<Option<Arc<crate::remote::RemoteController>>>>,
+    /// Serializes the first spawn of [`Self::remote_ctrl`] so concurrent
+    /// callers do not double-spawn while keeping readers of `remote_ctrl`
+    /// unblocked during the backend probe.
+    remote_init: Arc<Mutex<()>>,
     /// The one-run web override a phone-triggered update left behind: the
     /// port and connection the page ran on, served again after the restart
     /// even when the saved setting is off. Deleted as soon as it is read.
@@ -902,6 +906,7 @@ impl SharedContext {
             putting_camera_running: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             phone_update_pending: Arc::new(AtomicBool::new(false)),
             remote_ctrl: Arc::new(Mutex::new(None)),
+            remote_init: Arc::new(Mutex::new(())),
             web_override: Arc::new(Mutex::new(None)),
             update_restart: Arc::new(Mutex::new(Some(restart))),
         };
@@ -1729,11 +1734,13 @@ impl SharedContext {
             );
             if video.dont_keep_videos && (end_of_run || startup) {
                 let keep = (!end_of_run).then_some(active.as_str());
-                report.videos_removed = shot_store::remove_all_videos(&shots_dir, keep);
+                let ids = shot_store::remove_all_videos_ids(&shots_dir, keep);
+                report.videos_removed += ids.len();
+                report.videos_stripped.extend(ids);
             }
             report
         };
-        let report = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        let report = match crate::crash::guard(run) {
             Ok(report) => report,
             Err(_) => {
                 self.logger
@@ -1752,15 +1759,21 @@ impl SharedContext {
         ));
         // The lists must not show shots that are gone, or clips that are.
         let gone: HashSet<&str> = report.shots_removed.iter().map(String::as_str).collect();
-        if !gone.is_empty() || report.videos_removed > 0 {
-            let strip = report.videos_removed > 0;
+        let stripped: HashSet<&str> = report.videos_stripped.iter().map(String::as_str).collect();
+        if !gone.is_empty() || !stripped.is_empty() {
             self.update_ui(|ui| {
                 let clean = |list: &mut Vec<StoredShot>| {
                     list.retain(|s| !gone.contains(s.id.as_str()));
-                    if strip && end_of_run {
-                        for s in list.iter_mut() {
-                            s.angle1 = None;
-                            s.angle2 = None;
+                    // Only the shots whose clips were really deleted, whenever
+                    // the cleanup ran (mid-session prunes included).
+                    for s in list.iter_mut().filter(|s| stripped.contains(s.id.as_str())) {
+                        s.angle1 = None;
+                        s.angle2 = None;
+                        s.impact_zip = None;
+                        s.swing_impact_frame = None;
+                        s.angle2_clip_fps = None;
+                        if s.video == crate::shot_store::VideoFlag::Expected {
+                            s.video = crate::shot_store::VideoFlag::None;
                         }
                     }
                 };
@@ -2539,19 +2552,26 @@ impl SharedContext {
         &self,
         spawn: impl FnOnce() -> Result<crate::remote::RemoteController, crate::remote::Refusal>,
     ) -> Option<Arc<crate::remote::RemoteController>> {
-        let fresh = {
-            let mut guard = self.remote_ctrl.lock().expect("remote lock");
-            if guard.is_none() {
-                *guard = spawn().ok().map(Arc::new);
-                guard.is_some()
-            } else {
-                false
-            }
-        };
-        if fresh {
-            self.remote_sync();
+        if let Some(ready) = self.remote_ctrl.lock().expect("remote lock").clone() {
+            return Some(ready);
         }
-        self.remote_ctrl.lock().expect("remote lock").clone()
+        // Serialize the first spawn so concurrent callers cannot double-spawn;
+        // sync the fresh controller before storing it so no caller observes an
+        // unsynced controller. Readers of `remote_ctrl` stay unblocked while
+        // the spawn probe runs.
+        let _init = self.remote_init.lock().expect("remote init lock");
+        if let Some(ready) = self.remote_ctrl.lock().expect("remote lock").clone() {
+            return Some(ready);
+        }
+        let spawned = spawn().ok().map(Arc::new);
+        if let Some(ctrl) = &spawned {
+            self.remote_sync_controller(ctrl);
+        }
+        let mut guard = self.remote_ctrl.lock().expect("remote lock");
+        if guard.is_none() && spawned.is_some() {
+            *guard = spawned;
+        }
+        guard.clone()
     }
 
     /// Keep the engine's gates current: the Remote switches and the
@@ -2561,6 +2581,10 @@ impl SharedContext {
         let Some(ctrl) = self.remote_ctrl.lock().expect("remote lock").clone() else {
             return;
         };
+        self.remote_sync_controller(&ctrl);
+    }
+
+    fn remote_sync_controller(&self, ctrl: &crate::remote::RemoteController) {
         let settings = self.get_settings();
         let remote = settings.remote.clone();
         let connection = self.read_ui(|ui| {

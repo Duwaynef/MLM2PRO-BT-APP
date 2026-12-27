@@ -373,16 +373,17 @@ impl ControlDevice for V4lDevice {
         Ok(controls)
     }
 
-    fn set(&mut self, key: &str, value: i64) -> Result<(), ControlError> {
+    fn set(&mut self, key: &str, value: i64) -> Result<bool, ControlError> {
         let own = self
             .kiyo_unit
             .and_then(|unit| Some((unit, kiyo::commands(key, value, &self.sent)?)));
         if let Some((unit, commands)) = own {
+            let any = !commands.is_empty();
             for command in commands {
                 self.send_to_kiyo(unit, command)?;
             }
             self.sent.insert(key.to_string(), value);
-            return Ok(());
+            return Ok(any);
         }
         let known = self.ids.iter().find(|(k, _)| k == key);
         let Some((_, id)) = known.filter(|_| !self.is_unsafe(key)) else {
@@ -402,7 +403,7 @@ impl ControlDevice for V4lDevice {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn save_to_camera(&mut self) -> Result<(), ControlError> {

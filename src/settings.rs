@@ -2825,6 +2825,8 @@ fn set_path(document: &mut Value, pointer: &str, value: Value) {
             if let Ok(index) = last.parse::<usize>() {
                 if index == list.len() {
                     list.push(value);
+                } else if let Some(slot) = list.get_mut(index) {
+                    *slot = value;
                 }
             }
         }
@@ -3878,6 +3880,17 @@ pub(crate) mod distinctive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_path_assigns_inside_an_array_and_appends_only_at_the_end() {
+        let mut doc = serde_json::json!({"list": [1, 2, 3]});
+        set_path(&mut doc, "/list/1", serde_json::json!(9));
+        assert_eq!(doc["list"], serde_json::json!([1, 9, 3]));
+        set_path(&mut doc, "/list/3", serde_json::json!(4));
+        assert_eq!(doc["list"], serde_json::json!([1, 9, 3, 4]));
+        set_path(&mut doc, "/list/9", serde_json::json!(5));
+        assert_eq!(doc["list"], serde_json::json!([1, 9, 3, 4]));
+    }
     use crate::launch_monitor::mlm2pro::settings::{
         LinkProfile, NativeWifiSettings, UsbSettings, WebApiSettings,
     };

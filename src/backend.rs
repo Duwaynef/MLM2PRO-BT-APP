@@ -890,7 +890,7 @@ pub(crate) async fn run_with_registry(
                 open_connect.rearm_monitor();
             }
             BackendCommand::CheckForUpdates => start_update_check(&ctx, true),
-            BackendCommand::InstallUpdate => start_update_install(&ctx),
+            BackendCommand::InstallUpdate => start_update_install(&ctx, false),
             BackendCommand::PhoneInstallUpdate { version } => {
                 // The page sent the tag it saw; if what is available moved on
                 // since, installing the old one is refused (K1).
@@ -898,8 +898,7 @@ pub(crate) async fn run_with_registry(
                     ctx.read_ui(|ui| ui.available_update.as_ref().map(|u| u.tag_name.clone()));
                 match offered {
                     Some(tag) if updates::same_version(&tag, &version) => {
-                        ctx.set_phone_update_pending(true);
-                        start_update_install(&ctx);
+                        start_update_install(&ctx, true);
                     }
                     Some(tag) => {
                         // An install already in flight keeps its own state;
@@ -1053,14 +1052,17 @@ pub(crate) fn write_marker_for_phone(ctx: &SharedContext, tag: &str) {
 
 /// Install the available update in the background, then have the GUI close.
 /// `main` starts the new version once everything is shut down.
-fn start_update_install(ctx: &SharedContext) {
+fn start_update_install(ctx: &SharedContext, from_phone: bool) {
     let Some(update) = ctx.begin_update_install() else {
-        // Busy or nothing installable: the phone's pending flag must not
-        // linger, or a later desktop install success would be read as the
-        // phone's and write its marker (and serve the page next run).
-        ctx.set_phone_update_pending(false);
+        // Busy or nothing installable: nothing starts, and an install that
+        // is already running keeps its own phone flag.
         return;
     };
+    // Set only for an install that really started, so a refused or duplicate
+    // request neither leaves the flag behind nor clears a running one's.
+    if from_phone {
+        ctx.set_phone_update_pending(true);
+    }
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let progress_ctx = ctx.clone();
@@ -1433,15 +1435,18 @@ mod tests {
             downloaded: 0,
             total: None,
         });
-        ctx.set_phone_update_pending(true);
-        assert!(ctx.phone_update_pending());
+        assert!(!ctx.phone_update_pending());
 
-        start_update_install(&ctx);
+        start_update_install(&ctx, true);
 
         assert!(
             !ctx.phone_update_pending(),
             "a request that could not start leaves no phone flag behind"
         );
+        // A running phone install keeps its flag when a duplicate is refused.
+        ctx.set_phone_update_pending(true);
+        start_update_install(&ctx, true);
+        assert!(ctx.phone_update_pending());
     }
 
     /// C3-8: a failed install leaves no pending flag behind, for the same
@@ -1464,10 +1469,8 @@ mod tests {
             is_prerelease: false,
         };
         ctx.update_ui(|ui| ui.available_update = Some(update));
-        ctx.set_phone_update_pending(true);
-        assert!(ctx.phone_update_pending());
 
-        start_update_install(&ctx);
+        start_update_install(&ctx, true);
 
         // The install fails into the Error state, and the flag ends with it.
         let deadline = Instant::now() + Duration::from_secs(5);

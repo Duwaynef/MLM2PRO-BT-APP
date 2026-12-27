@@ -899,6 +899,9 @@ fn detect_ball_in_mask(
                         for lx in 0..bw {
                             if local_mask[src_row + lx] == 1 {
                                 mask[dst_row + lx] = 1;
+                                // Part of this blob now: the scan must not
+                                // start a phantom blob from a filled hole.
+                                visited[dst_row + lx] = 1;
                             }
                         }
                     }

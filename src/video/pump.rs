@@ -64,6 +64,9 @@ impl Frame {
     /// (`0` on overflow): `yuv420p` holds one and a half bytes per pixel,
     /// RGB all three.
     pub(crate) fn store_byte_len(width: u32, height: u32, yuv: bool) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
         Self::checked_byte_len(width, height).map(|len| if yuv { len / 2 } else { len })
     }
 
@@ -106,13 +109,18 @@ impl Frame {
             return true;
         }
         let started = std::time::Instant::now();
-        out.resize(self.raw_len(), 0);
+        let raw_len = self.raw_len();
+        if raw_len == 0 {
+            return false;
+        }
+        out.resize(raw_len, 0);
         let result = match lz4_flex::decompress_into(&self.rgb, out) {
-            Ok(_) => {
+            // Only a buffer that came out whole is the frame.
+            Ok(n) if n == raw_len => {
                 delta_decode_pixels(out, self.width, self.height, self.yuv.is_some());
                 true
             }
-            Err(_) => false,
+            _ => false,
         };
         if result {
             let millis = started.elapsed().as_nanos() as u64;
@@ -205,13 +213,28 @@ pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: 
     let w = width as usize;
     let h = height as usize;
     out.clear();
-    out.reserve(w * h * 3);
-    if w == 0 || h == 0 || yuv.len() < w * h * 3 / 2 {
+    // The chroma planes need at least one sample each: a 1-pixel side has none.
+    if w < 2 || h < 2 {
         return;
     }
     let cw = w / 2;
     let ch = h / 2;
-    let (u_at, v_at) = (w * h, w * h + cw * ch);
+    let Some(px) = w.checked_mul(h) else {
+        return;
+    };
+    let Some(rgb_len) = px.checked_mul(3) else {
+        return;
+    };
+    let needed = cw
+        .checked_mul(ch)
+        .and_then(|c| c.checked_mul(2))
+        .and_then(|c| px.checked_add(c));
+    match needed {
+        Some(needed) if yuv.len() >= needed => {}
+        _ => return,
+    }
+    out.reserve(rgb_len);
+    let (u_at, v_at) = (px, px + cw * ch);
     // Range scaling: studio keeps 16..235 luma and 16..240 chroma.
     let (yl, cl) = if color.full {
         (1.0_f32, 1.0_f32)
@@ -225,7 +248,7 @@ pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: 
     } else {
         (1.402_f32, 0.714136_f32, 0.344136_f32, 1.772_f32)
     };
-    out.resize(w * h * 3, 0);
+    out.resize(rgb_len, 0);
     for y in 0..h {
         // Bilinear chroma rows: sample (i, j) sits over pixel (2i, 2j).
         let cy = (y as f32) * 0.5;
@@ -2449,5 +2472,41 @@ mod tests {
             );
             assert!(right_max <= 4, "{name}: max channel diff {right_max}");
         }
+    }
+
+    #[test]
+    fn zero_dims_and_tiny_frames_are_refused_not_looped_or_panicked() {
+        assert_eq!(Frame::store_byte_len(0, 4, false), None);
+        assert_eq!(Frame::store_byte_len(4, 0, true), None);
+        assert_eq!(Frame::store_byte_len(2, 2, true), Some(6));
+        let color = YuvColor {
+            full: true,
+            bt709: false,
+        };
+        let mut out = vec![1, 2, 3];
+        yuv420_to_rgb(&[128, 128, 128], 1, 1, color, &mut out);
+        assert!(out.is_empty());
+        yuv420_to_rgb(&[0; 6], 2, 2, color, &mut out);
+        assert_eq!(out.len(), 12);
+        let zero = Frame {
+            width: 0,
+            height: 4,
+            rgb: vec![1, 2, 3],
+            yuv: None,
+            compressed: true,
+            seq: 0,
+        };
+        let mut buf = Vec::new();
+        assert!(!zero.decompress_into(&mut buf));
+        // A short decompression is no frame either.
+        let short = Frame {
+            width: 2,
+            height: 2,
+            rgb: lz4_flex::compress(&[0u8; 6]),
+            yuv: None,
+            compressed: true,
+            seq: 0,
+        };
+        assert!(!short.decompress_into(&mut buf));
     }
 }

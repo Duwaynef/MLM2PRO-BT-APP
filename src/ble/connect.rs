@@ -874,7 +874,8 @@ pub async fn clear_bluez_cache(mac: &str, logger: &AppLogger) {
         return;
     }
     logger.info(format!(
-        "BLE: clearing stale BlueZ cache for {mac} and retrying (helps after firmware updates when BlueZ's cached GATT database hangs)"
+        "BLE: clearing stale BlueZ cache for {} and retrying (helps after firmware updates when BlueZ's cached GATT database hangs)",
+        crate::logger::redact_value(mac)
     ));
     super::bond_policy::on_stale_bond(mac.to_string(), logger).await;
     sleep(Duration::from_secs(1)).await;
