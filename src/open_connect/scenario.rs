@@ -455,7 +455,13 @@ impl Scenario {
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
                 concat_replies: false,
-                expected_light: vec![(Some(true), None), (Some(false), None), (Some(true), None)],
+                expected_light: vec![
+                    (Some(true), None),
+                    (Some(false), None),
+                    (Some(true), None),
+                    (Some(false), None),
+                    (Some(true), None),
+                ],
                 run: |s| Box::pin(ball_field_off_flow(s)),
             },
             Scenario {
@@ -917,16 +923,27 @@ async fn gspro_flow_without_ball_fields(script: &Script) -> Result<Vec<String>, 
         script.control.state().armed
     })
     .await?;
+    // Ball flag off: armed alone is not ready; a ball seen outside the area
+    // is not ready either; only a ball locked in the hitting area is.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    if light(&script.tester).0 == Some(true) {
+        return Err("armed with no ball must not be ready (ball flag off)".into());
+    }
+    steps.push("armed by the 201, no ball: not ready (the key is off)".into());
+
+    script.control.set_ball(BallState::Found);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    if light(&script.tester).0 == Some(true) {
+        return Err("a ball outside the hitting area must not be ready".into());
+    }
+    steps.push("ball found outside the area: still not ready".into());
+
+    script.control.set_ball(BallState::Locked);
     wait_for("the light to show ready", || {
         light(&script.tester).0 == Some(true)
     })
     .await?;
-    steps.push("armed by the 201: light green, ball unknown (the key is off)".into());
-
-    script.control.set_ball(BallState::Found);
-    script.control.set_ball(BallState::Locked);
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    steps.push("ball found and locked: the light does not change (no ball key)".into());
+    steps.push("ball locked: light green, no ball key".into());
 
     let since = timeline_len(&script.tester);
     let number = script.control.fire_shot();
@@ -939,6 +956,23 @@ async fn gspro_flow_without_ball_fields(script: &Script) -> Result<Vec<String>, 
     steps.push(format!("shot {number} sent and acknowledged"));
     // The pair's 201 arms again; let it land before the next state change.
     wait_ready_pair(script, since).await?;
+
+    // The ball left with the shot: not ready until the next one is locked.
+    script.control.set_ball(BallState::Missing);
+    wait_for("the light to go grey with no ball after the shot", || {
+        light(&script.tester) == (Some(false), None)
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    if light(&script.tester).0 == Some(true) {
+        return Err("no ball after the shot must stay not ready (ball flag off)".into());
+    }
+    steps.push("ball gone after the shot: light grey until the next lock".into());
+    script.control.set_ball(BallState::Locked);
+    wait_for("the light to show ready with the next ball", || {
+        light(&script.tester) == (Some(true), None)
+    })
+    .await?;
 
     script.control.set_processing(true);
     wait_for("the light to go grey while processing", || {

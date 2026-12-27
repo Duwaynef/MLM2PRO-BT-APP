@@ -1866,6 +1866,29 @@ impl OpenConnectManager {
         };
         let generation = self.conn_gen.load(Ordering::SeqCst);
         let now = Instant::now();
+        // Anti-flicker: a changed state must stand for HOLD first (also
+        // ahead of the keep-alive, which would carry the unsettled state).
+        if !self.status.held(generation, message.fields, now) {
+            // Still settling: the keep-alive must not starve under a state
+            // that keeps flipping, so it goes out on time carrying the LAST
+            // SENT state, never the unsettled one.
+            if self.status.keepalive_due(generation, now)
+                && self.ctx.read_ui(|ui| ui.shot_gate.open(now))
+            {
+                if let Some(json) = self
+                    .status
+                    .last_sent(generation)
+                    .and_then(|fields| status::json_for(fields, settings.open_connect.pretend_sgo))
+                {
+                    if self.send_raw_json(&json) {
+                        self.status.keepalive_sent(generation, now);
+                        self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
+                        note_status_sent(&self.ctx, now);
+                    }
+                }
+            }
+            return;
+        }
         // On a change, or the keep-alive: the current state goes out again
         // after five seconds even without one, so a lost update self-heals.
         // The gate decides as always: never during a shot's answer.

@@ -7,7 +7,7 @@
 //! never in a way that holds back or alters a shot.
 
 use super::protocol::{build_sgo_keepalive_status, build_status_message, OpenConnectApiMessage};
-use crate::launch_monitor::{simulator_fields, BallWait, StatusFields};
+use crate::launch_monitor::{shot_fields, simulator_fields, BallWait, StatusFields};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -49,17 +49,23 @@ pub fn plan(inputs: &StatusInputs<'_>) -> Option<StatusMessage> {
         inputs.wait,
         StatusFields::from_setting(inputs.include_ball_detected),
     );
-    let json = if inputs.pretend_sgo {
-        // The SquareGolf shape: same fields, its fixed message. The made-up
-        // keepalive does not go out in Tournament Mode, nor does this.
-        if inputs.tournament {
-            return None;
-        }
-        build_sgo_keepalive_status(fields.0, fields.1)
-    } else {
-        build_status_message(0, fields.0, fields.1).ok()?
-    };
+    // The made-up SquareGolf keepalive does not go out in Tournament Mode,
+    // nor does this.
+    if inputs.pretend_sgo && inputs.tournament {
+        return None;
+    }
+    let json = json_for(fields, inputs.pretend_sgo)?;
     Some(StatusMessage { fields, json })
+}
+
+/// The message text for `fields`: the SquareGolf shape (same fields, its
+/// fixed message) or the plain status message.
+pub fn json_for(fields: (bool, Option<bool>), pretend_sgo: bool) -> Option<String> {
+    if pretend_sgo {
+        Some(build_sgo_keepalive_status(fields.0, fields.1))
+    } else {
+        build_status_message(0, fields.0, fields.1).ok()
+    }
 }
 
 /// A status message never goes between a shot's send and its answer (200 or
@@ -162,7 +168,17 @@ impl ShotGate {
 #[derive(Debug, Default)]
 pub struct StatusState {
     last: Option<(u64, Instant, (bool, Option<bool>))>,
+    /// A changed state seen but not yet held for [`HOLD`]: when it was
+    /// first seen.
+    pending: Option<((bool, Option<bool>), Instant)>,
 }
+
+/// A changed ready/ball state is sent only once it has stood this long, so a
+/// brief flip (a ball jittering at the edge of the hitting area) never
+/// reaches the simulator. The last state still goes out: the backend ticks
+/// four times a second, so a held change is delivered by the first tick
+/// after the hold even when no other event arrives.
+pub const HOLD: Duration = Duration::from_millis(500);
 
 /// While OpenAPI status is on and the readiness is known, the current state
 /// goes out again after this long even without a change, so a lost update
@@ -183,6 +199,25 @@ impl StatusState {
             }
         }
     }
+    /// The state last sent on this connection (what a keep-alive repeats
+    /// while a change is still settling).
+    pub fn last_sent(&self, generation: u64) -> Option<(bool, Option<bool>)> {
+        match self.last {
+            Some((last_gen, _, fields)) if last_gen == generation => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// A keep-alive of the last sent state went out: only the clock moves;
+    /// a pending change keeps its own hold.
+    pub fn keepalive_sent(&mut self, generation: u64, now: Instant) {
+        if let Some((last_gen, at, _)) = self.last.as_mut() {
+            if *last_gen == generation {
+                *at = now;
+            }
+        }
+    }
+
     /// Whether `fields` should go now: a new connection always gets the
     /// current state; otherwise only a change, at most every [`MIN_GAP`]
     /// (a throttled change goes out on a later tick).
@@ -197,11 +232,38 @@ impl StatusState {
 
     pub fn sent(&mut self, generation: u64, fields: (bool, Option<bool>), now: Instant) {
         self.last = Some((generation, now, fields));
+        self.pending = None;
+    }
+
+    /// The anti-flicker hold, called on every tick with the current fields:
+    /// `true` when `fields` may be considered for sending (a new connection,
+    /// no change, or a change that has stood for [`HOLD`]); `false` while a
+    /// change is still settling. A different state restarts the clock, so
+    /// only a state that holds is sent, and the latest one at that.
+    pub fn held(&mut self, generation: u64, fields: (bool, Option<bool>), now: Instant) -> bool {
+        match self.last {
+            None => true,
+            Some((last_gen, _, _)) if last_gen != generation => true,
+            Some((_, _, last)) if last == fields => {
+                self.pending = None;
+                true
+            }
+            Some(_) => match self.pending {
+                Some((seen, since)) if seen == fields => {
+                    now.saturating_duration_since(since) >= HOLD
+                }
+                _ => {
+                    self.pending = Some((fields, now));
+                    false
+                }
+            },
+        }
     }
 
     /// The simulator went away or a new one is chosen.
     pub fn reset(&mut self) {
         self.last = None;
+        self.pending = None;
     }
 }
 
@@ -229,7 +291,7 @@ pub fn apply_to_shot(
     let (Some(wait), Some(options)) = (wait, msg.shot_data_options.as_mut()) else {
         return;
     };
-    let (ready, ball) = simulator_fields(wait, StatusFields::from_setting(include_ball_detected));
+    let (ready, ball) = shot_fields(wait, StatusFields::from_setting(include_ball_detected));
     options.launch_monitor_is_ready = ready;
     options.launch_monitor_ball_detected = ball;
 }

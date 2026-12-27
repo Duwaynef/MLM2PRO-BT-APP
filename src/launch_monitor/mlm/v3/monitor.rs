@@ -558,7 +558,11 @@ impl Shared {
             status_text(session)
         };
         // The ball state first, so a status change finds it in place.
-        self.ctx.set_ball_wait(ball_wait_of(session));
+        // A mode whose capabilities report a ball state (Wi-Fi, USB) has one
+        // from the start: no ball view yet means no ball, never "unknown".
+        let reports_ball =
+            mode_capabilities(self.identity.mode(&self.ctx.get_settings())).ball_status;
+        self.ctx.set_ball_wait(ball_wait_of(session, reports_ball));
         self.set_status(|status| {
             status.link = MonitorLinkState::Connected;
             status.armed = session.is_armed();
@@ -1393,15 +1397,23 @@ pub(crate) fn ball_spot(data: &Value) -> Option<Option<(i32, i32)>> {
     Some((x != 0 || y != 0).then_some((x, y)))
 }
 
-/// The session's readiness and ball state for the generic app.
-fn ball_wait_of(session: &Session) -> crate::launch_monitor::BallWait {
+/// The session's readiness and ball state for the generic app. With
+/// `reports_ball` (the mode's own `ball_status` capability) a missing first
+/// ball view counts as no ball; without it the ball stays unknown (V3 over
+/// Bluetooth carries no ball view).
+fn ball_wait_of(session: &Session, reports_ball: bool) -> crate::launch_monitor::BallWait {
     use crate::launch_monitor::{BallState, BallWait};
     BallWait {
         armed: session.is_armed(),
         processing: session.is_processing_shot() || session.is_setting_up(),
-        ball: session.ball_ready().map_or(BallState::Unknown, |locked| {
-            BallState::from_view(session.active_balls(), locked)
-        }),
+        ball: session.ball_ready().map_or(
+            if reports_ball {
+                BallState::Missing
+            } else {
+                BallState::Unknown
+            },
+            |locked| BallState::from_view(session.active_balls(), locked),
+        ),
         spot: None,
     }
 }
@@ -3071,6 +3083,21 @@ mod tests {
             f.shot().is_some(),
             "external app disconnected: forward again"
         );
+    }
+
+    /// Before the first ball view: a mode that reports a ball state (Wi-Fi,
+    /// USB) says "no ball", so the simulator is not told ready without a
+    /// locked ball; Bluetooth carries no ball view and stays unknown.
+    #[tokio::test]
+    async fn the_ball_is_missing_not_unknown_before_the_first_view_on_lan_and_usb() {
+        use crate::launch_monitor::BallState;
+        let f = Fixture::new();
+        let session = Session::new(f.monitor.shared.desired(), None);
+        assert_eq!(ball_wait_of(&session, true).ball, BallState::Missing);
+        assert_eq!(ball_wait_of(&session, false).ball, BallState::Unknown);
+        assert!(mode_capabilities(ConnectionMode::Wifi).ball_status);
+        assert!(mode_capabilities(ConnectionMode::Usb).ball_status);
+        assert!(!mode_capabilities(ConnectionMode::Bluetooth).ball_status);
     }
 
     #[tokio::test]

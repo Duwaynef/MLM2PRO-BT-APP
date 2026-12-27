@@ -80,16 +80,40 @@ impl StatusFields {
     }
 }
 
-/// `(LaunchMonitorIsReady, LaunchMonitorBallDetected)` for the simulator;
+/// `(LaunchMonitorIsReady, LaunchMonitorBallDetected)` for the simulator's
+/// STATUS messages (and the Pureplay ready byte, via [`ready_for_simulator`]);
 /// the second is `None` when the key stays out of the message.
 ///
-/// - Not ready (not armed, setting up, processing a shot, disconnected):
-///   `(false, Some(false))`.
-/// - Ready, no ball seen or not locked: `(true, Some(false))`.
-/// - Ready and locked on a ball: `(true, Some(true))`.
-/// - A unit with no ball state (FW 4.x, any driver that cannot tell), or
-///   [`StatusFields::ReadyOnly`]: the ball key is omitted.
+/// A unit with a ball state (FW 6, Square Golf) is judged by it; one without
+/// (`BallState::Unknown`: FW 4.x, any driver that cannot tell) keeps `ready =
+/// armed` and no ball key, byte for byte as before.
+/// - [`StatusFields::ReadyOnly`] (ball flag off): ready only when armed AND
+///   locked on a ball in the hitting area; no ball or a ball outside the
+///   area is not ready. No ball key.
+/// - [`StatusFields::ReadyAndBall`] (ball flag on): ready while armed, the
+///   ball key true only for a ball locked in the hitting area.
+/// - Not armed, setting up, processing a shot, disconnected: `(false,
+///   Some(false))` (`(false, None)` without a ball state).
 pub fn simulator_fields(wait: &BallWait, mode: StatusFields) -> (bool, Option<bool>) {
+    let waiting = wait.waiting();
+    let locked = wait.ball == BallState::Locked;
+    let has_ball_state = wait.ball != BallState::Unknown;
+    match mode {
+        StatusFields::ReadyOnly => (waiting && (locked || !has_ball_state), None),
+        StatusFields::ReadyAndBall => (waiting, has_ball_state.then_some(waiting && locked)),
+    }
+}
+
+/// `LaunchMonitorIsReady` regardless of the ball flag setting: what a
+/// simulator that gets no ball key (Pureplay) is told.
+pub fn ready_for_simulator(wait: &BallWait) -> bool {
+    simulator_fields(wait, StatusFields::ReadyOnly).0
+}
+
+/// The fields a SHOT carries: the unit fired, so it was ready whatever the
+/// ball view says now (the ball has just left). Unchanged by the ball rules:
+/// `ready = armed and not processing`; the ball key as [`StatusFields`] says.
+pub fn shot_fields(wait: &BallWait, mode: StatusFields) -> (bool, Option<bool>) {
     let ready = wait.waiting();
     if mode == StatusFields::ReadyOnly {
         return (ready, None);
@@ -100,6 +124,51 @@ pub fn simulator_fields(wait: &BallWait, mode: StatusFields) -> (bool, Option<bo
         BallState::Missing | BallState::Found => Some(false),
     };
     (ready, ball)
+}
+
+/// The anti-flicker hold for a plain ready flag (the Pureplay ready byte):
+/// a change is reported by [`Self::poll`] only once it has stood for
+/// [`Self::HOLD`]; polled on a timer, the last state always arrives.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadyHold {
+    sent: bool,
+    pending: Option<(bool, std::time::Instant)>,
+}
+
+impl ReadyHold {
+    pub const HOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// `sent` is the value the simulator already has.
+    pub fn new(sent: bool) -> Self {
+        Self {
+            sent,
+            pending: None,
+        }
+    }
+
+    /// The new value to send now, if `current` differs from what was sent
+    /// and has held for [`Self::HOLD`].
+    pub fn poll(&mut self, current: bool, now: std::time::Instant) -> Option<bool> {
+        if current == self.sent {
+            self.pending = None;
+            return None;
+        }
+        match self.pending {
+            Some((seen, since)) if seen == current => {
+                if now.saturating_duration_since(since) >= Self::HOLD {
+                    self.sent = current;
+                    self.pending = None;
+                    Some(current)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pending = Some((current, now));
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -190,7 +259,10 @@ mod tests {
                         spot: None,
                     };
                     let (ready, ball_field) = simulator_fields(&wait, StatusFields::ReadyOnly);
-                    assert_eq!(ready, armed && !processing);
+                    // A unit with a ball state is ready only with the ball locked in
+                    // the area; one without (FW 4.x) is ready when armed.
+                    let waiting = armed && !processing;
+                    assert_eq!(ready, waiting && matches!(ball, Locked | Unknown));
                     assert_eq!(ball_field, None);
                 }
             }
@@ -201,5 +273,99 @@ mod tests {
     fn the_setting_picks_the_mode() {
         assert_eq!(StatusFields::from_setting(true), StatusFields::ReadyAndBall);
         assert_eq!(StatusFields::from_setting(false), StatusFields::ReadyOnly);
+    }
+
+    fn wait(armed: bool, processing: bool, ball: BallState) -> BallWait {
+        BallWait {
+            armed,
+            processing,
+            ball,
+            spot: None,
+        }
+    }
+
+    /// Ball flag off: armed AND locked in the hitting area, nothing else.
+    #[test]
+    fn flag_off_is_ready_only_with_a_locked_ball() {
+        use BallState::*;
+        let f = |w: BallWait| simulator_fields(&w, StatusFields::ReadyOnly);
+        assert_eq!(f(wait(true, false, Missing)), (false, None));
+        assert_eq!(f(wait(true, false, Found)), (false, None));
+        assert_eq!(f(wait(true, false, Locked)), (true, None));
+        assert_eq!(f(wait(false, false, Locked)), (false, None));
+        assert_eq!(f(wait(true, true, Locked)), (false, None));
+        // FW 4.x: no ball state, ready when armed, exactly as before.
+        assert_eq!(f(wait(true, false, Unknown)), (true, None));
+        assert_eq!(f(wait(false, false, Unknown)), (false, None));
+    }
+
+    /// Ball flag on: ready while armed; the flag only for a locked ball.
+    #[test]
+    fn flag_on_stays_ready_while_armed_and_flags_only_a_locked_ball() {
+        use BallState::*;
+        let f = |w: BallWait| simulator_fields(&w, StatusFields::ReadyAndBall);
+        assert_eq!(f(wait(true, false, Missing)), (true, Some(false)));
+        assert_eq!(f(wait(true, false, Found)), (true, Some(false)));
+        assert_eq!(f(wait(true, false, Locked)), (true, Some(true)));
+        assert_eq!(f(wait(true, false, Unknown)), (true, None));
+        assert_eq!(f(wait(false, false, Locked)), (false, Some(false)));
+    }
+
+    /// Pureplay never gets the ball flag: its ready is the flag-off rule.
+    #[test]
+    fn pureplay_ready_needs_a_locked_ball_but_fw4_just_armed() {
+        use BallState::*;
+        assert!(!ready_for_simulator(&wait(true, false, Missing)));
+        assert!(!ready_for_simulator(&wait(true, false, Found)));
+        assert!(ready_for_simulator(&wait(true, false, Locked)));
+        assert!(!ready_for_simulator(&wait(false, false, Locked)));
+        assert!(ready_for_simulator(&wait(true, false, Unknown)));
+    }
+
+    /// A shot says what it always said: ready when armed and not busy, the
+    /// ball key as the setting says, whatever the ball view shows now.
+    #[test]
+    fn shot_fields_keep_the_old_mapping() {
+        use BallState::*;
+        for ball in [Unknown, Missing, Found, Locked] {
+            let w = wait(true, false, ball);
+            assert!(shot_fields(&w, StatusFields::ReadyOnly).0);
+            assert_eq!(shot_fields(&w, StatusFields::ReadyOnly).1, None);
+        }
+        assert_eq!(
+            shot_fields(&wait(true, false, Missing), StatusFields::ReadyAndBall),
+            (true, Some(false))
+        );
+        assert_eq!(
+            shot_fields(&wait(true, false, Locked), StatusFields::ReadyAndBall),
+            (true, Some(true))
+        );
+        assert_eq!(
+            shot_fields(&wait(true, false, Unknown), StatusFields::ReadyAndBall),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn ready_hold_suppresses_a_flip_and_delivers_the_last_state() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut hold = ReadyHold::new(false);
+        // A brief flip to ready and back: never sent.
+        assert_eq!(hold.poll(true, t0), None);
+        assert_eq!(hold.poll(true, t0 + ms(250)), None);
+        assert_eq!(hold.poll(false, t0 + ms(300)), None);
+        assert_eq!(hold.poll(false, t0 + ms(900)), None);
+        // A change that holds is delivered by a later poll, no other event.
+        assert_eq!(hold.poll(true, t0 + ms(1000)), None);
+        assert_eq!(hold.poll(true, t0 + ms(1400)), None);
+        assert_eq!(hold.poll(true, t0 + ms(1500)), Some(true));
+        assert_eq!(hold.poll(true, t0 + ms(2500)), None);
+        // The hold restarts when the value changes in between.
+        assert_eq!(hold.poll(false, t0 + ms(3000)), None);
+        assert_eq!(hold.poll(true, t0 + ms(3400)), None);
+        assert_eq!(hold.poll(false, t0 + ms(3450)), None);
+        assert_eq!(hold.poll(false, t0 + ms(3950)), Some(false));
     }
 }

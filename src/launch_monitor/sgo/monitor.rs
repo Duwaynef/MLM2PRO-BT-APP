@@ -1015,7 +1015,7 @@ mod tests {
         feed!(HOME_SHOT8_FIRE);
         assert!(!session.is_processing_shot(), "the shot went at once");
         assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(false)));
-        assert_eq!(ready(StatusFields::ReadyOnly), (true, None));
+        assert_eq!(ready(StatusFields::ReadyOnly), (false, None));
 
         // Shot #9: the same shape - locked before, ready without the ball
         // after.
@@ -1103,6 +1103,20 @@ mod tests {
     /// No club wait (the default) and no split packets: the shot goes out at
     /// once without club data; the club data that follows updates the stored
     /// shot and reaches no second packet.
+    /// A fresh Square session already has a ball state (no ball), never
+    /// "unknown": it is not ready until the ball is locked.
+    #[tokio::test]
+    async fn a_fresh_square_session_has_no_ball_not_unknown() {
+        let f = Fixture::new();
+        let session = Session::new(
+            Model::Home,
+            None,
+            f.monitor.shared.desired(),
+            Instant::now(),
+        );
+        assert_eq!(ball_wait_of(&session).ball, BallState::Missing);
+    }
+
     #[tokio::test]
     async fn without_waiting_the_shot_goes_at_once_and_late_club_stays_local() {
         let mut f = Fixture::new();

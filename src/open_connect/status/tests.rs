@@ -405,3 +405,116 @@ fn gate_reset_forgets_everything_in_flight() {
     assert!(gate.open(t0));
     assert_eq!(gate.since_shot(t0), None);
 }
+
+/// Anti-flicker: a changed state is sent only once it has held, a brief
+/// flip never goes out, and the last state arrives from a later tick even
+/// when nothing else happens.
+#[test]
+fn a_changed_state_is_sent_only_after_it_has_held_and_the_last_one_arrives() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut state = StatusState::default();
+    let off = (false, None);
+    let on = (true, None);
+    // A new connection always gets the current state at once.
+    assert!(state.held(1, off, t0));
+    state.sent(1, off, t0);
+    // A brief flip to ready and back: never due.
+    assert!(!state.held(1, on, t0 + ms(250)));
+    assert!(state.held(1, off, t0 + ms(400)), "back to what was sent");
+    assert!(!state.due(1, off, t0 + ms(400)));
+    // A change that holds: pending first, delivered by the first tick
+    // after HOLD without any other event.
+    assert!(!state.held(1, on, t0 + ms(1000)));
+    assert!(!state.held(1, on, t0 + ms(1250)));
+    assert!(state.held(1, on, t0 + ms(1000) + HOLD));
+    assert!(state.due(1, on, t0 + ms(1000) + HOLD));
+    state.sent(1, on, t0 + ms(1500));
+    // A change then another: the clock restarts for the latest state.
+    assert!(!state.held(1, off, t0 + ms(2000)));
+    assert!(!state.held(1, (true, Some(true)), t0 + ms(2400)));
+    assert!(!state.held(1, (true, Some(true)), t0 + ms(2800)));
+    assert!(state.held(1, (true, Some(true)), t0 + ms(2900)));
+    // A new connection is not held back.
+    assert!(state.held(2, off, t0 + ms(3000)));
+}
+
+/// The ball rules reach the status message itself: setting off, no ball is
+/// not ready; setting on, ready stays and the flag follows the lock.
+#[test]
+fn the_status_plan_follows_the_ball_rules() {
+    let plan_for = |include: bool, ball: BallState| {
+        let w = wait(true, false, ball);
+        let mut i = inputs(&w, false);
+        i.include_ball_detected = include;
+        plan(&i).map(|m| m.fields)
+    };
+    assert_eq!(plan_for(false, BallState::Missing), Some((false, None)));
+    assert_eq!(plan_for(false, BallState::Found), Some((false, None)));
+    assert_eq!(plan_for(false, BallState::Locked), Some((true, None)));
+    assert_eq!(plan_for(false, BallState::Unknown), Some((true, None)));
+    assert_eq!(
+        plan_for(true, BallState::Missing),
+        Some((true, Some(false)))
+    );
+    assert_eq!(plan_for(true, BallState::Locked), Some((true, Some(true))));
+    assert_eq!(plan_for(true, BallState::Unknown), Some((true, None)));
+}
+
+/// A shot is never held by the debounce and keeps its payload: ready from
+/// before the shot, even when the ball view says missing as the ball leaves.
+#[test]
+fn a_shot_is_unaffected_by_the_ball_rules() {
+    let mut msg = shot();
+    apply_to_shot(
+        &mut msg,
+        true,
+        false,
+        false,
+        Some(&wait(true, false, BallState::Missing)),
+    );
+    let options = msg.shot_data_options.as_ref().unwrap();
+    assert!(options.launch_monitor_is_ready);
+    assert_eq!(options.launch_monitor_ball_detected, None);
+}
+
+/// A state that flips faster than HOLD never sends a change, yet the
+/// keep-alive still goes out on time, carrying the LAST SENT state.
+#[test]
+fn the_keepalive_survives_a_state_that_keeps_flipping() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut state = StatusState::default();
+    let off = (false, None);
+    let on = (true, None);
+    assert!(state.held(1, off, t0));
+    state.sent(1, off, t0);
+    let mut now = t0;
+    let mut flip = on;
+    // Flip every 250 ms for six seconds: nothing is ever held.
+    while now < t0 + KEEPALIVE + ms(1000) {
+        now += ms(250);
+        if flip == on {
+            assert!(!state.held(1, flip, now), "a flipping change never holds");
+        } else {
+            // Back to the sent state: nothing to send, the pending is gone.
+            assert!(state.held(1, flip, now));
+            assert!(!state.due(1, flip, now));
+        }
+        if state.keepalive_due(1, now) {
+            // The keep-alive carries the settled state, not the flipping one.
+            assert_eq!(state.last_sent(1), Some(off));
+            state.keepalive_sent(1, now);
+            assert!(!state.keepalive_due(1, now));
+            assert!(now - t0 >= KEEPALIVE && now - t0 < KEEPALIVE + ms(250));
+            break;
+        }
+        flip = if flip == on { off } else { on };
+    }
+    assert!(now - t0 >= KEEPALIVE, "the keep-alive went out");
+    // The pending change survived the keep-alive: it still needs its hold.
+    let start = now;
+    assert!(!state.held(1, on, start));
+    assert!(!state.held(1, on, start + ms(250)));
+    assert!(state.held(1, on, start + HOLD));
+}
