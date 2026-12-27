@@ -2025,37 +2025,9 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Web/StatusApi"],
         "",
     );
-    let mut interval_ms = app.settings_draft.web.status_api_interval_ms;
-    // Greyed while the Status API or the page is off: the interval of a
-    // stream that does not run is not worth editing.
-    let status_api_active = app.settings_draft.web.status_api && live.enabled;
-    let (_, slot) = setting_row(ui, "Stream interval:", |ui| {
-        form::u64_drag_enabled(
-            ui,
-            &mut interval_ms,
-            crate::settings::STATUS_API_INTERVAL_MIN_MS
-                ..=crate::settings::STATUS_API_INTERVAL_MAX_MS,
-            " ms",
-            &mut app.settings_dirty,
-            status_api_active,
-        )
-        .on_hover_text(
-            "How often the Status API stream checks for changes. Lower values \
-             update faster, at the cost of more network and CPU use.",
-        );
-    });
-    app.settings_draft.web.status_api_interval_ms = interval_ms;
-    restore_in(
-        ui,
-        slot,
-        &app.ctx,
-        &state.settings,
-        &mut app.settings_json,
-        &mut app.settings_draft,
-        &mut app.undo,
-        &["/Web/StatusApiIntervalMs"],
-        " ms",
-    );
+    // `Web.StatusApiIntervalMs` has no row: hidden since the stream is
+    // event-driven (58c5342); it only sets the backup timer. The key stays in
+    // Settings.json, in the draft copy and in the section restore.
     note(
         ui,
         "Read-only, local to your network, and never a secret: any app there \

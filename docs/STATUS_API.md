@@ -104,7 +104,8 @@ Nothing is sent when nothing changed: a value that repeats (the unit reports
 its battery and signal every second or two) sends no event. A safety-net check
 at `Web.StatusApiIntervalMs` (`50..=1000`, default 250 ms) runs the same look
 on a timer, so nothing can stall if a wake were ever missed; it also sends
-only real differences. The setting is therefore a fallback now, not a rate.
+only real differences. The setting is therefore a fallback now, not a rate, and it has no row in the
+Settings page or the phone page; it can only be changed in `Settings.json`.
 
 ### The envelope
 

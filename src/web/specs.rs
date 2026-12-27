@@ -3678,8 +3678,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The read-only Status API's own switch: the page's access, and the
     // phone has no use for turning its own door open or shut.
     ("/Web/StatusApi", R_WEB),
-    // The stream's tick is the page's own tuning, desktop-only like the
-    // switch above.
+    // Hidden everywhere: backup timer only since the event-driven stream
+    // (58c5342); no row on the desktop or the phone, the key stays in
+    // Settings.json.
     ("/Web/StatusApiIntervalMs", R_WEB),
     // Reason 3: data the app or the driver writes itself.
     ("/Monitors/RapsodoDetected", R_DRIVER),
@@ -4437,6 +4438,23 @@ mod tests {
     /// The exclusion list carries one of the five allowed reasons, and a
     /// prefix that covers more than one leaf is allowed only for the window
     /// places the rule exempts (reason 3's dragged positions).
+    /// `Web.StatusApiIntervalMs` is hidden: no phone row (excluded), no desktop
+    /// row (the label is gone from the Settings page), key still clamps.
+    #[test]
+    fn hidden_status_api_interval_has_no_row_but_still_loads_and_clamps() {
+        assert!(EXCLUDED
+            .iter()
+            .any(|(p, _)| *p == "/Web/StatusApiIntervalMs"));
+        let src = include_str!("../ui/settings.rs");
+        let label = ["Stream ", "interval:"].concat();
+        assert!(!src.contains(&label), "desktop row must stay hidden");
+        let parsed: crate::settings::WebSettings =
+            serde_json::from_str(r#"{ "StatusApiIntervalMs": 5000 }"#).unwrap();
+        assert_eq!(parsed.status_api_interval_ms, 1000);
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert!(json.contains("StatusApiIntervalMs"));
+    }
+
     #[test]
     fn exclusions_carry_an_allowed_reason_and_no_hidden_sections() {
         let document = serde_json::to_value(AppSettings::default()).unwrap();
