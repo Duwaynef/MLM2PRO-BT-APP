@@ -266,7 +266,7 @@ impl NativeWifiManager {
                         Some(c) if c.is_complete() => {
                             self.ctx.logger.debug(format!(
                                 "Bootstrap: using cached link data for {} (offline-ready)",
-                                crate::launch_monitor::mlm::v3::trace::pseudonym(&serial)
+                                crate::launch_monitor::mlm::v3::trace::pseudonym(serial)
                             ));
                             cached_creds = Some(c);
                         }
@@ -292,7 +292,7 @@ impl NativeWifiManager {
                                     .await;
                                 self.ctx.logger.debug(format!(
                                     "Bootstrap: fetched and cached link data for {} (comm_seed={}B, exchange_blob={}B)",
-                                    crate::launch_monitor::mlm::v3::trace::pseudonym(&serial),
+                                    crate::launch_monitor::mlm::v3::trace::pseudonym(serial),
                                     creds.comm_seed.len(),
                                     creds.exchange_blob.len()
                                 ));
@@ -303,7 +303,7 @@ impl NativeWifiManager {
                                     .logger
                                     .warn(format!(
                                         "Bootstrap: link profile fetch failed for {}: {e} - connecting anyway, the RDC session retries it",
-                                        crate::launch_monitor::mlm::v3::trace::pseudonym(&serial)
+                                        crate::launch_monitor::mlm::v3::trace::pseudonym(serial)
                                     ));
                             }
                         },
