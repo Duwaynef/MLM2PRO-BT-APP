@@ -11126,6 +11126,41 @@ mod tests {
         }
     }
 
+    /// The Range HUD Home at the default 1280x720 with shots: every card the
+    /// big stats draw (hero block and every metric tile) lies inside the big
+    /// stats area, at every size.
+    #[test]
+    fn the_range_hud_big_stats_cards_stay_inside_their_area() {
+        use crate::settings::{LastShotArea, UiLayout};
+        let mut test = WindowTest::new("hud-bigstats-fit");
+        store_shots_with_carry(&mut test);
+        test.ctx
+            .update_settings(|s| s.application_settings.ui_layout = UiLayout::RangeHud);
+        for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1600.0, 900.0), (1880.0, 1000.0)] {
+            test.resize(w, h);
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            let areas = crate::ui::layouts::last_home_areas();
+            let (_, rect) = areas
+                .iter()
+                .find(|(a, _)| *a == LastShotArea::BigStats)
+                .cloned()
+                .unwrap_or_else(|| panic!("{w}x{h}: the Range HUD places Big stats"));
+            let cards = crate::ui::last_shot_window::areas::last_big_stats_rects();
+            assert!(cards.len() > 1, "{w}x{h}: hero and tiles draw: {cards:?}");
+            for c in &cards {
+                assert!(
+                    c.max.y <= rect.max.y + 0.5 && c.max.x <= rect.max.x + 0.5,
+                    "{w}x{h}: card {c:?} sticks out of the big stats area {rect:?}"
+                );
+            }
+            // Every tile keeps room for its label and its number.
+            for c in &cards[1..] {
+                assert!(c.height() >= 44.0, "{w}x{h}: tile {c:?} is squeezed");
+            }
+        }
+    }
+
     /// Customize on a layout's Home changes that layout's arrangement only:
     /// not the Last Shot window's, not another layout's; Reset goes back to
     /// that layout's own default.

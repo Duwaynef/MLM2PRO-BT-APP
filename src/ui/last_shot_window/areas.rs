@@ -25,6 +25,11 @@ pub(in crate::ui) fn last_big_stats_rects() -> Vec<egui::Rect> {
     BIG_STATS_RECTS.with(|r| r.borrow().clone())
 }
 
+/// The room one row of metric tiles needs under the heroes.
+const TILE_ROW_MIN_H: f32 = 56.0;
+/// The smallest the hero block shrinks to in a short area.
+const MIN_HERO_H: f32 = 56.0;
+
 /// The big stats area, drawn from the layout's own Values list — the very
 /// list the Values area next to it picks: the "Big"-marked values as the
 /// hero numbers on top (with none marked, the first two of the list stand
@@ -56,10 +61,17 @@ pub fn big_stats(
         ui.weak("No shots yet -- connect and swing!");
         return;
     };
-    let hero_h = match size {
+    let nominal_h: f32 = match size {
         HeroSize::Giant => 230.0,
         HeroSize::Hero => 120.0,
         HeroSize::Tile => 100.0,
+    };
+    // The tiles keep one row (the smallest tile plus the gaps) in a short
+    // area; the hero block gives way, never the tiles past the area's edge.
+    let hero_h = if rest.is_empty() {
+        nominal_h
+    } else {
+        nominal_h.min((rect.height() - 6.0 - TILE_ROW_MIN_H).max(MIN_HERO_H))
     };
     let inner_w = (width - 12.0).max(40.0);
     let (hero_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, hero_h), egui::Sense::hover());
