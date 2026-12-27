@@ -137,10 +137,11 @@ fn video_popup_open(ctx: &egui::Context) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a user close keeps holding after this frame: it ends when the
-/// unit starts waiting for a ball again (the next ARM).
-fn still_dismissed(dismissed: bool, was_waiting: bool, waiting: bool) -> bool {
-    dismissed && !(waiting && !was_waiting)
+/// Whether a user close keeps holding: it ends only when a new ARM was asked
+/// for (`UiState::arm_requests` moved since the close), by the user or the
+/// simulator. The unit's own re-arm after a shot is not counted there.
+fn still_dismissed(dismissed: bool, requests_at_close: u32, requests_now: u32) -> bool {
+    dismissed && requests_at_close == requests_now
 }
 
 /// What decides whether the floating pill shows.
@@ -171,9 +172,11 @@ pub(crate) fn visible_pill(wants: &PillWants) -> Option<(&'static str, PillTone)
 #[derive(Default)]
 pub struct BallPill {
     window: Option<PlacedWindow>,
-    /// The user closed the window: it stays shut until the next ARM.
+    /// The user closed the window: it stays shut until they (or the
+    /// simulator) ask for an ARM again.
     dismissed: bool,
-    was_waiting: bool,
+    /// `UiState::arm_requests` when it was closed.
+    requests_at_close: u32,
     /// The level the open window was given: below the ball video popup.
     below_video: bool,
 }
@@ -207,9 +210,8 @@ impl BallPill {
                 cx.ctx.update_settings(|s| s.video.ball_pill_window = place);
             }
         };
-        let waiting = wants.wait.waiting();
-        self.dismissed = still_dismissed(self.dismissed, self.was_waiting, waiting);
-        self.was_waiting = waiting;
+        self.dismissed =
+            still_dismissed(self.dismissed, self.requests_at_close, state.arm_requests);
         let shown = visible_pill(&wants).filter(|_| !self.dismissed);
         let Some((text, tone)) = shown else {
             if let Some(mut old) = self.window.take() {
@@ -272,6 +274,7 @@ impl BallPill {
             // Closed by the user (OS close, Alt+F4): stay closed until the
             // next ARM. The saved setting is not touched.
             self.dismissed = true;
+            self.requests_at_close = state.arm_requests;
             if let Some(mut closed) = self.window.take() {
                 save(closed.close());
             }
@@ -329,14 +332,15 @@ mod tests {
 
     #[test]
     fn a_user_close_holds_until_the_next_arm() {
-        // Closed while waiting: still shut while the same wait goes on.
-        assert!(still_dismissed(true, true, true));
-        // The wait ends (disarm or shot): still shut.
-        assert!(still_dismissed(true, true, false));
-        assert!(still_dismissed(true, false, false));
-        // The next ARM starts a new wait: it may show again.
-        assert!(!still_dismissed(true, false, true));
-        assert!(!still_dismissed(false, false, false));
+        // Closed after 3 ARM requests. A shot and the unit's own re-arm do
+        // not count as a request: still shut, however often it toggles.
+        assert!(still_dismissed(true, 3, 3));
+        // Disarm (not counted), then the user's ARM: it may show again.
+        assert!(still_dismissed(true, 3, 3));
+        assert!(!still_dismissed(true, 3, 4));
+        // A simulator-ready trigger counts the same way (wrapping too).
+        assert!(!still_dismissed(true, u32::MAX, 0));
+        assert!(!still_dismissed(false, 3, 3));
     }
 
     #[test]

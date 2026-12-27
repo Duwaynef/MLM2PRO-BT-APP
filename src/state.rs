@@ -494,6 +494,10 @@ pub struct UiState {
     /// the simulator armed is disarmed after the grace period; a manual
     /// ARM is never overridden.
     pub simulator_armed: bool,
+    /// How many ARM requests the user or the simulator made (never the unit's
+    /// own re-arm after a shot). Only ever counts up; the floating ball pill
+    /// reads it to know a new ARM was asked for.
+    pub arm_requests: u32,
     /// The relay is on while Tournament Mode is active: other programs can
     /// send shots the connector cannot verify. Warning flag for the UI.
     pub relay_unverified: bool,
@@ -573,6 +577,7 @@ impl UiState {
             pureplay_target: false,
             pureplay_markerless: false,
             simulator_armed: false,
+            arm_requests: 0,
             relay_unverified: settings.open_connect.enable_api_relay
                 && settings.open_connect.tournament_mode,
             settings: Arc::new(settings),

@@ -102,6 +102,16 @@ async fn start_io(mut io: MonitorFuture) -> Option<JoinHandle<()>> {
     first.is_pending().then(|| tokio::spawn(io))
 }
 
+/// Counts an ARM the user or the simulator asked for (`UiState::arm_requests`).
+fn count_arm_request(ctx: &SharedContext, command: &MonitorCommand) {
+    if matches!(
+        command,
+        MonitorCommand::Arm(ArmIntent::User | ArmIntent::Simulator)
+    ) {
+        ctx.update_ui(|ui| ui.arm_requests = ui.arm_requests.wrapping_add(1));
+    }
+}
+
 fn execute(
     ctx: &SharedContext,
     monitor: &MonitorHandle,
@@ -730,6 +740,7 @@ pub(crate) async fn run_with_registry(
                 inflight_disconnect = start_io(monitor.disconnect()).await;
             }
             BackendCommand::Monitor(command) => {
+                count_arm_request(&ctx, &command);
                 // A manual ARM or a disarm ends the simulator's hold on the
                 // arm: the simulator-gone grace must never override it.
                 if matches!(
@@ -743,6 +754,7 @@ pub(crate) async fn run_with_registry(
                 }
             }
             BackendCommand::MonitorDelayed(command) => {
+                count_arm_request(&ctx, &command);
                 if matches!(
                     command,
                     MonitorCommand::Arm(ArmIntent::User) | MonitorCommand::Disarm
