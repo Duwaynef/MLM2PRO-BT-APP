@@ -483,6 +483,7 @@ fn spawn_spoof_keepalive(
             let keepalive: String = {
                 let settings = ctx_spoof.get_settings();
                 let plan = status::plan(&status::StatusInputs {
+                    policy: status::StatusPolicy::Setting,
                     open_api_status: settings.open_connect.open_api_status,
                     include_ball_detected: settings.open_connect.open_api_include_ball_detected,
                     pretend_sgo: true,
@@ -537,6 +538,16 @@ fn simulator_acks_status(ctx: &SharedContext) -> bool {
             Some(FoundSimulator::GsPro)
         )
     })
+}
+
+/// The full status decision runs this often (a pending second packet: every call).
+const STATUS_PACE: Duration = Duration::from_millis(200);
+
+/// The status policy of the connected simulator.
+fn status_policy(ctx: &SharedContext, pretend_sgo: bool) -> status::StatusPolicy {
+    let detected = ctx.read_ui(|ui| ui.simulator.as_ref().map(|t| t.simulator));
+    let chosen = ctx.get_settings().open_connect.simulator;
+    status::StatusPolicy::for_simulator(chosen, detected, pretend_sgo)
 }
 
 /// Records a status message on the gate (when its answer is expected).
@@ -1456,6 +1467,8 @@ pub struct OpenConnectManager {
     last_sent_shot: Option<(i32, u64)>,
     /// What the last OpenAPI status message said, see [`status`].
     status: status::StatusState,
+    /// When `status_tick` last ran its full decision.
+    last_status_run: Option<Instant>,
     /// The search's worker. Tests inject their own; the real one reads the
     /// OS listener table.
     pub(crate) scanner: Scanner,
@@ -1530,6 +1543,7 @@ impl OpenConnectManager {
             relay_applied: None,
             last_sent_shot: None,
             status: status::StatusState::default(),
+            last_status_run: None,
             scanner: Arc::new(crate::open_connect::discovery::scan),
             stopped: false,
             last_target: Arc::new(Mutex::new(None)),
@@ -1840,9 +1854,20 @@ impl OpenConnectManager {
     /// simulator that is not connected over OpenConnect, or with the setting
     /// off; a throttled change goes out on a later call.
     pub fn status_tick(&mut self) {
+        // The backend calls this often so a staged second packet goes on
+        // time; the rest of the decision runs at the old pace.
+        let tick_now = Instant::now();
+        if !self.status.second_owed()
+            && self
+                .last_status_run
+                .is_some_and(|at| tick_now.saturating_duration_since(at) < STATUS_PACE)
+        {
+            return;
+        }
+        self.last_status_run = Some(tick_now);
         if !self.is_connected() || self.wire_protocol() != Wire::OpenConnect {
             self.status.reset();
-            // Only when set: this runs four times a second while disconnected.
+            // Only when set: this runs every 200 ms while disconnected.
             if self.ctx.read_ui(|ui| ui.status_sent_at).is_some() {
                 self.ctx.update_ui(|ui| ui.status_sent_at = None);
             }
@@ -1850,10 +1875,13 @@ impl OpenConnectManager {
         }
         let settings = self.ctx.get_settings();
         let wait = self.ctx.simulator_readiness();
+        let pretend_sgo = settings.open_connect.pretend_sgo;
+        let policy = status_policy(&self.ctx, pretend_sgo);
         let Some(message) = status::plan(&status::StatusInputs {
+            policy,
             open_api_status: settings.open_connect.open_api_status,
             include_ball_detected: settings.open_connect.open_api_include_ball_detected,
-            pretend_sgo: settings.open_connect.pretend_sgo,
+            pretend_sgo,
             tournament: self.ctx.tournament_active(),
             pureplay: self.ctx.pureplay_simulator_active(),
             // A driver that never reports readiness gets no status messages:
@@ -1866,51 +1894,38 @@ impl OpenConnectManager {
         };
         let generation = self.conn_gen.load(Ordering::SeqCst);
         let now = Instant::now();
-        // Anti-flicker: a changed state must stand for HOLD first (also
-        // ahead of the keep-alive, which would carry the unsettled state).
-        if !self.status.held(generation, message.fields, now) {
-            // Still settling: the keep-alive must not starve under a state
-            // that keeps flipping, so it goes out on time carrying the LAST
-            // SENT state, never the unsettled one.
-            if self.status.keepalive_due(generation, now)
-                && self.ctx.read_ui(|ui| ui.shot_gate.open(now))
-            {
-                if let Some(json) = self
-                    .status
-                    .last_sent(generation)
-                    .and_then(|fields| status::json_for(fields, settings.open_connect.pretend_sgo))
-                {
-                    if self.send_raw_json(&json) {
-                        self.status.keepalive_sent(generation, now);
-                        self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
-                        note_status_sent(&self.ctx, now);
-                    }
-                }
-            }
+        let (gate_open, second_gate_open) = self
+            .ctx
+            .read_ui(|ui| (ui.shot_gate.open(now), ui.shot_gate.open_for_second(now)));
+        let Some(packet) = status::decide(
+            &mut self.status,
+            policy,
+            generation,
+            message.fields,
+            gate_open,
+            second_gate_open,
+            now,
+        ) else {
             return;
-        }
-        // On a change, or the keep-alive: the current state goes out again
-        // after five seconds even without one, so a lost update self-heals.
-        // The gate decides as always: never during a shot's answer.
-        if (!self.status.due(generation, message.fields, now)
-            && !self.status.keepalive_due(generation, now))
-            || !self.ctx.read_ui(|ui| ui.shot_gate.open(now))
-        {
+        };
+        let Some(json) = status::json_for(packet.fields, pretend_sgo, packet.heartbeat) else {
             return;
-        }
-        if self.send_raw_json(&message.json) {
-            self.status.sent(generation, message.fields, now);
+        };
+        if self.send_raw_json(&json) {
+            status::commit(&mut self.status, &packet, generation, now);
             self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
             // In line with the answers: a 200 answering this must not stand
             // in for a shot's answer.
             note_status_sent(&self.ctx, now);
             self.ctx.logger.debug(format!(
-                "OpenConnectTCPClient: status sent (ready={}, ball={})",
-                message.fields.0,
-                message
+                "OpenConnectTCPClient: status sent ({:?}, ready={}, ball={}, heartbeat={})",
+                packet.kind,
+                packet.fields.0,
+                packet
                     .fields
                     .1
-                    .map_or("omitted".to_string(), |b| b.to_string())
+                    .map_or("omitted".to_string(), |b| b.to_string()),
+                packet.heartbeat
             ));
         }
     }
@@ -1925,7 +1940,7 @@ impl OpenConnectManager {
         let json = if pretend {
             build_sgo_keepalive_status(ready, ball_detected)
         } else {
-            match build_status_message(0, ready, ball_detected) {
+            match build_status_message(0, ready, ball_detected, true) {
                 Ok(json) => json,
                 Err(_) => return,
             }
@@ -2320,6 +2335,7 @@ impl OpenConnectManager {
                 &mut msg,
                 settings.open_connect.open_api_status,
                 settings.open_connect.open_api_include_ball_detected,
+                status_policy(&self.ctx, settings.open_connect.pretend_sgo),
                 self.ctx.pureplay_simulator_active(),
                 self.ctx.shot_readiness().as_ref(),
             );

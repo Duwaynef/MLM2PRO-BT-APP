@@ -13416,6 +13416,7 @@ mod tests {
         let has_ball_key = |test: &WindowTest| {
             let oc = test.ctx.get_settings().open_connect.clone();
             let message = plan(&StatusInputs {
+                policy: crate::open_connect::status::StatusPolicy::Setting,
                 open_api_status: oc.open_api_status,
                 include_ball_detected: oc.open_api_include_ball_detected,
                 pretend_sgo: false,
@@ -13457,6 +13458,56 @@ mod tests {
                 .open_connect
                 .open_api_include_ball_detected
         );
+    }
+
+    /// The "Include ball detected" row is hidden for GSPro, Muni Golf and
+    /// MaxBogey and shown for Auto and the rest; the stored value stays.
+    #[test]
+    fn include_ball_detected_row_hides_for_gspro_muni_and_maxbogey() {
+        use crate::settings::Simulator;
+        assert!(!settings::include_ball_row_visible(Simulator::GsPro));
+        assert!(!settings::include_ball_row_visible(Simulator::MuniGolf));
+        assert!(!settings::include_ball_row_visible(Simulator::MaxBogey));
+        for sim in [
+            Simulator::Auto,
+            Simulator::InfiniteTees,
+            Simulator::PureplayConnect,
+            Simulator::PureplayOpenConnect,
+            Simulator::Custom,
+        ] {
+            assert!(settings::include_ball_row_visible(sim), "{sim:?}");
+        }
+        let mut test = WindowTest::new("include-ball-row-hidden");
+        test.app.page = ActivePage::Settings;
+        settings::show_page(&test.egui_ctx, settings::Page::Simulator);
+        test.resize(1400.0, 3600.0);
+        let shown = |test: &WindowTest| {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts.iter().any(|d| d.text == "Include ball detected")
+        };
+        assert!(shown(&test), "Auto keeps the row");
+        test.app
+            .settings_draft
+            .open_connect
+            .open_api_include_ball_detected = true;
+        for sim in [Simulator::GsPro, Simulator::MuniGolf, Simulator::MaxBogey] {
+            test.app.settings_draft.open_connect.simulator = sim;
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            assert!(!shown(&test), "{sim:?} hides the row");
+            assert!(
+                test.app
+                    .settings_draft
+                    .open_connect
+                    .open_api_include_ball_detected,
+                "the stored value stays"
+            );
+        }
+        test.app.settings_draft.open_connect.simulator = Simulator::InfiniteTees;
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        assert!(shown(&test), "Infinite Tees shows the row");
     }
 
     /// The "Keep the unit's shot zip files" checkbox sits on the

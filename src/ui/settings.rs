@@ -3051,6 +3051,16 @@ fn split_packets_row(
     );
 }
 
+/// Whether the "Include ball detected" row shows for the chosen simulator:
+/// not for GSPro, Muni Golf and MaxBogey, whose status policy ignores the
+/// setting (`status::StatusPolicy`). Auto and the others keep it.
+pub(crate) fn include_ball_row_visible(simulator: Simulator) -> bool {
+    !matches!(
+        simulator,
+        Simulator::GsPro | Simulator::MuniGolf | Simulator::MaxBogey
+    )
+}
+
 /// The club-data wait, under the split rows. It only does something for a
 /// simulator that does not split: a choice whose governing switch is on
 /// definitely splits, and the row is disabled with the reason. Auto and
@@ -3082,6 +3092,11 @@ fn open_api_status_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState
         &["/OpenConnect/OpenApiStatus"],
         "",
     );
+    // GSPro, Muni Golf and MaxBogey have their own fixed rules (the stored
+    // value stays, only the row goes); Auto and the rest keep it.
+    if !include_ball_row_visible(app.settings_draft.open_connect.simulator) {
+        return;
+    }
     // Indented under it; greyed while the status is off.
     let (_, slot) = check_row(right, |ui| {
         ui.add_space(18.0);
