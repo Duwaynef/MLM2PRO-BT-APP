@@ -616,13 +616,15 @@ pub fn build_sgo_keepalive_status(ready: bool, ball_detected: Option<bool>) -> S
 }
 
 /// A status-only message for any OpenConnect simulator: no ball or club data,
-/// `IsHeartBeat` true, and the readiness (OpenAPI status). The ball key is
+/// `IsHeartBeat` as given (true everywhere but a state change to Muni Golf or
+/// MaxBogey, see `status::StatusPolicy`), and the readiness (OpenAPI status). The ball key is
 /// left out when `ball_detected` is `None`. Values from
 /// [`crate::launch_monitor::simulator_fields`].
 pub fn build_status_message(
     shot_number: i32,
     ready: bool,
     ball_detected: Option<bool>,
+    heartbeat: bool,
 ) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
@@ -645,7 +647,7 @@ pub fn build_status_message(
             contains_club_data: false,
             launch_monitor_is_ready: ready,
             launch_monitor_ball_detected: ball_detected,
-            is_heart_beat: true,
+            is_heart_beat: heartbeat,
         },
     })
 }

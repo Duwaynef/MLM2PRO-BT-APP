@@ -539,8 +539,9 @@ pub(crate) async fn run_with_registry(
         std::collections::HashMap::new();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetworkSearchEvent>();
 
-    // OpenAPI status: the manager checks the readiness this often.
-    let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    // OpenAPI status: the manager is called this often; it runs its full
+    // check every 200 ms, and every call while a staged second packet is owed.
+    let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(25));
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {

@@ -494,15 +494,85 @@ fn platform_os_name() -> String {
 #[cfg(windows)]
 fn platform_os_name() -> String {
     const BASE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-    let mut line = win::read_string(BASE, "ProductName").unwrap_or_else(|| "Windows".to_string());
-    if let Some(version) = win::read_string(BASE, "DisplayVersion") {
+    windows_os_line(
+        win::read_string(BASE, "ProductName"),
+        win::read_string(BASE, "DisplayVersion"),
+        win::read_string(BASE, "CurrentBuild"),
+    )
+}
+
+/// First build number of Windows 11.
+#[cfg(any(windows, test))]
+const WINDOWS_11_FIRST_BUILD: u32 = 22000;
+
+/// Builds the Windows OS line from the registry values. Windows 11 still
+/// stores "Windows 10 ..." as `ProductName`, so the build number decides.
+#[cfg(any(windows, test))]
+fn windows_os_line(
+    product: Option<String>,
+    display: Option<String>,
+    build: Option<String>,
+) -> String {
+    let mut line = product.unwrap_or_else(|| "Windows".to_string());
+    let is_11 = build
+        .as_deref()
+        .and_then(|b| b.trim().parse::<u32>().ok())
+        .is_some_and(|b| b >= WINDOWS_11_FIRST_BUILD);
+    if is_11 {
+        if let Some(rest) = line.strip_prefix("Windows 10") {
+            line = format!("Windows 11{rest}");
+        }
+    }
+    if let Some(version) = display {
         line.push(' ');
         line.push_str(&version);
     }
-    if let Some(build) = win::read_string(BASE, "CurrentBuild") {
+    if let Some(build) = build {
         line.push_str(&format!(" (build {build})"));
     }
     line
+}
+
+#[cfg(test)]
+mod windows_os_line_tests {
+    use super::windows_os_line;
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn windows_11_builds_are_named_windows_11() {
+        assert_eq!(
+            windows_os_line(s("Windows 10 Home"), s("26H2"), s("26300")),
+            "Windows 11 Home 26H2 (build 26300)"
+        );
+        assert_eq!(
+            windows_os_line(s("Windows 10 Pro"), s("21H2"), s("22000")),
+            "Windows 11 Pro 21H2 (build 22000)"
+        );
+    }
+
+    #[test]
+    fn windows_10_builds_stay_windows_10() {
+        assert_eq!(
+            windows_os_line(s("Windows 10 Pro"), s("22H2"), s("19045")),
+            "Windows 10 Pro 22H2 (build 19045)"
+        );
+    }
+
+    #[test]
+    fn missing_or_odd_values_do_not_rename() {
+        assert_eq!(windows_os_line(None, None, None), "Windows");
+        assert_eq!(
+            windows_os_line(s("Windows 10 Home"), None, s("x")),
+            "Windows 10 Home (build x)"
+        );
+        assert_eq!(
+            windows_os_line(s("Windows 11 Home"), None, s("26100")),
+            "Windows 11 Home (build 26100)"
+        );
+    }
 }
 
 /// The CPU's own name, e.g. "Intel(R) Core(TM) i7-..." — never a serial.

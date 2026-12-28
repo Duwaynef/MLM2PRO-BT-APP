@@ -11,7 +11,9 @@
 //! measured or derived leave the app in a tournament round.
 
 use super::wire::{self, Decoded, FrameDecoder};
-use crate::launch_monitor::{MonitorCommand, MonitorLinkState, MonitorStatus};
+use crate::launch_monitor::{
+    ready_for_simulator, MonitorCommand, MonitorLinkState, MonitorStatus, ReadyHold,
+};
 use crate::open_connect::discovery::SimulatorTarget;
 use crate::open_connect::incoming::Incoming;
 use crate::open_connect::protocol::{
@@ -430,12 +432,30 @@ pub fn encode_late_club(
     club_frame(msg, shot_id, tournament)
 }
 
-/// Whether the launch monitor is connected and armed: the only time the
-/// device reports itself ready.
+/// Whether the launch monitor is connected and armed, and for a unit with a
+/// ball state (FW 6, Square Golf) locked on a ball in the hitting area: the
+/// only time the device reports itself ready. Pureplay never gets the ball
+/// flag, so the ball rule applies whatever the "Include ball detected"
+/// setting says; a unit without a ball state (FW 4.x) is ready when armed.
 fn monitor_ready(ctx: &SharedContext) -> bool {
-    ctx.monitor_status().is_some_and(|status: MonitorStatus| {
+    let connected_armed = ctx.monitor_status().is_some_and(|status: MonitorStatus| {
         status.link == MonitorLinkState::Connected && status.armed
-    })
+    });
+    ready_byte_state(connected_armed, ctx.simulator_readiness())
+}
+
+/// The pure part of [`monitor_ready`]: connected and armed, and a unit with a
+/// ball state needs its ball locked in the hitting area and no shot being
+/// processed. A unit without a ball state (FW 4.x) keeps the old rule,
+/// connected and armed only: its `processing` was never looked at here.
+fn ready_byte_state(connected_armed: bool, wait: crate::launch_monitor::BallWait) -> bool {
+    let processing = wait.processing && wait.ball != crate::launch_monitor::BallState::Unknown;
+    connected_armed
+        && ready_for_simulator(&crate::launch_monitor::BallWait {
+            armed: true,
+            processing,
+            ..wait
+        })
 }
 
 /// Everything the session needs besides the socket.
@@ -586,7 +606,9 @@ pub async fn run(
     let mut club = String::new();
     let mut handed = String::new();
     let mut end = End::Closed;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // 250 ms: the ready flag is held 500 ms before a change is sent.
+    let mut ready_hold = ReadyHold::new(ready);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     'session: loop {
@@ -756,9 +778,10 @@ pub async fn run(
             }
             _ = tick.tick() => {
                 // Ready only while the launch monitor is connected and armed;
-                // there is no notification to wait for, so check once a second.
-                let now_ready = monitor_ready(&ctx);
-                if now_ready != ready {
+                // there is no notification to wait for, so check four times a
+                // second; a change is sent once it has held (the last state
+                // always arrives from a later tick).
+                if let Some(now_ready) = ready_hold.poll(monitor_ready(&ctx), Instant::now()) {
                     ready = now_ready;
                     if !try_send(&tx, wire::encode(&wire::Message::ReadyState(ready_byte(ready)))) {
                         break;
@@ -817,6 +840,30 @@ fn try_send(tx: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> bool {
 mod tests {
     use super::*;
     use crate::open_connect::protocol::{BallData, ClubData};
+
+    #[test]
+    fn pureplay_ready_follows_the_ball_rule_whatever_the_ball_flag_setting() {
+        use crate::launch_monitor::{BallState, BallWait};
+        let wait = |ball| BallWait {
+            armed: true,
+            ball,
+            ..Default::default()
+        };
+        assert!(!ready_byte_state(true, wait(BallState::Missing)));
+        assert!(!ready_byte_state(true, wait(BallState::Found)));
+        assert!(ready_byte_state(true, wait(BallState::Locked)));
+        // FW 4.x has no ball state: armed is enough, as before.
+        assert!(ready_byte_state(true, wait(BallState::Unknown)));
+        assert!(!ready_byte_state(false, wait(BallState::Locked)));
+        // A shot being processed is not ready on a unit with a ball state;
+        // FW 4.x (Unknown) never looked at it.
+        let busy = |ball| BallWait {
+            processing: true,
+            ..wait(ball)
+        };
+        assert!(!ready_byte_state(true, busy(BallState::Locked)));
+        assert!(ready_byte_state(true, busy(BallState::Unknown)));
+    }
 
     fn shot(provenance: ShotProvenance) -> OpenConnectApiMessage {
         OpenConnectApiMessage::new_shot(

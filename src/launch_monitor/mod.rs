@@ -17,7 +17,10 @@ mod registry;
 pub mod sgo;
 mod ui_panel;
 
-pub use ball_wait::{simulator_fields, BallState, BallWait, StatusFields};
+pub use ball_wait::{
+    ready_for_simulator, shot_fields, simulator_fields, BallState, BallWait, ReadyHold,
+    StatusFields,
+};
 pub use capabilities::{MonitorCapabilities, TransportKind};
 pub use device_state::MonitorStateSlot;
 pub use events::{ArmIntent, MonitorCommand, MonitorEvent, MonitorExtension, WifiJoinInput};
