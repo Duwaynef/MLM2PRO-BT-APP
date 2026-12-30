@@ -29,6 +29,8 @@ pub struct Request {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Which kind of format to prefer; see [`ranked`].
+    pub format: crate::putting_tracker::CameraFormat,
 }
 
 /// The frame rate above which a putting camera is quick: the choice prefers
@@ -98,6 +100,18 @@ pub fn ranked(modes: &[Mode], request: Request) -> Vec<usize> {
             .collect();
         if !sized.is_empty() {
             candidates = sized;
+        }
+    }
+    // The chosen kind of format, when the camera has any; else nothing is lost.
+    {
+        use crate::putting_tracker::CameraFormat;
+        let wanted = |i: &usize| match request.format {
+            CameraFormat::Auto => true,
+            CameraFormat::Mjpeg => modes[*i].subtype == Subtype::Mjpg,
+            CameraFormat::Uncompressed => modes[*i].subtype != Subtype::Mjpg,
+        };
+        if candidates.iter().any(wanted) {
+            candidates.retain(wanted);
         }
     }
     if request.fps == crate::putting_tracker::UNLIMITED_FPS {
@@ -513,6 +527,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: crate::putting_tracker::UNLIMITED_FPS,
+            ..Request::default()
         };
         assert_eq!(pick(&modes, request), Some(0));
         let any = Request {
@@ -542,6 +557,7 @@ mod tests {
             width: 800,
             height: 600,
             fps: 0,
+            ..Request::default()
         };
         assert_eq!(pick(&modes, request), Some(3));
         // The requested rate counts when it is offered.
@@ -549,6 +565,7 @@ mod tests {
             width: 800,
             height: 600,
             fps: 30,
+            ..Request::default()
         };
         assert_eq!(pick(&modes, request), Some(1));
     }
@@ -596,6 +613,7 @@ mod tests {
             width: 800,
             height: 600,
             fps: 120,
+            ..Request::default()
         };
         assert_eq!(pick(&modes, request), Some(0));
     }
@@ -812,6 +830,7 @@ mod tests {
             width: 640,
             height: 480,
             fps: 60,
+            ..Request::default()
         };
         let m = modes[pick(&modes, asked).unwrap()];
         assert_eq!((m.width, m.height), (640, 480));
@@ -821,6 +840,7 @@ mod tests {
             width: 1000,
             height: 700,
             fps: 0,
+            ..Request::default()
         };
         let m = modes[pick(&modes, odd).unwrap()];
         assert_eq!((m.width, m.height), (1920, 1080));
@@ -982,6 +1002,7 @@ mod tests {
             width: 320,
             height: 240,
             fps: 0,
+            ..Request::default()
         });
         assert_eq!((small.width, small.height), (320, 240));
         assert_eq!(interval_to_fps(small.frame_interval), 125);
@@ -990,6 +1011,7 @@ mod tests {
             width: 640,
             height: 480,
             fps: 0,
+            ..Request::default()
         });
         assert_eq!((other.width, other.height), (1920, 1080));
         // A rate that is not offered narrows nothing either.
@@ -1063,5 +1085,40 @@ mod tests {
         assert_eq!(fixed, [0, 1, 2]);
         // Already plain first: unchanged.
         assert_eq!(prefer_plain_header(&[0, 1, 2], &modes, &plain), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_chosen_format_kind_filters_and_falls_back() {
+        use crate::putting_tracker::CameraFormat;
+        let modes = [
+            mode(1280, 720, Subtype::Mjpg, 120),
+            mode(1280, 720, Subtype::Yuy2, 30),
+        ];
+        let by = |format| {
+            pick(
+                &modes,
+                Request {
+                    format,
+                    ..Request::default()
+                },
+            )
+        };
+        assert_eq!(by(CameraFormat::Auto), Some(0));
+        assert_eq!(by(CameraFormat::Mjpeg), Some(0));
+        assert_eq!(by(CameraFormat::Uncompressed), Some(1));
+        // Nothing of the kind: the other kind still runs.
+        let only_raw = [mode(640, 480, Subtype::Yuy2, 30)];
+        let only_mjpg = [mode(640, 480, Subtype::Mjpg, 30)];
+        let ask = |modes: &[Mode], format| {
+            pick(
+                modes,
+                Request {
+                    format,
+                    ..Request::default()
+                },
+            )
+        };
+        assert_eq!(ask(&only_raw, CameraFormat::Mjpeg), Some(0));
+        assert_eq!(ask(&only_mjpg, CameraFormat::Uncompressed), Some(0));
     }
 }

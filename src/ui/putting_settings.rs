@@ -3,8 +3,8 @@
 
 use crate::putting_tracker::calib::{auto_pixels_per_meter, CalibMode, CalibState, CalibUnit};
 use crate::putting_tracker::{
-    choose_mode, suggested_radius, CameraMode, NativePuttingConfig, PuttingReplayQuality,
-    TrackerSnapshot, PROCESSING_FPS_RANGE, UNLIMITED_FPS,
+    choose_mode, suggested_radius, CameraBackend, CameraFormat, CameraMode, NativePuttingConfig,
+    PuttingReplayQuality, TrackerSnapshot, PROCESSING_FPS_RANGE, UNLIMITED_FPS,
 };
 use crate::state::SharedContext;
 use crate::ui::ball_picker::{ball_label, BallPicker};
@@ -237,6 +237,25 @@ fn camera(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
             });
         });
 
+        let backend_hover = if cfg!(target_os = "windows") {
+            "The Windows camera interface. Automatic uses Media Foundation, and DirectShow \
+             when the camera only offers a high frame rate there. A different choice \
+             reopens the camera."
+        } else {
+            "Only Windows has more than one camera interface; here the choice changes nothing."
+        };
+        let current = cfg.camera_backend.label();
+        Row::new("Backend").hover(backend_hover).combo(
+            ui,
+            "putting_backend_combo",
+            current,
+            |ui| {
+                for backend in CameraBackend::ALL {
+                    ui.selectable_value(&mut cfg.camera_backend, backend, backend.label());
+                }
+            },
+        );
+
         let modes = known_modes(cfg, snap);
         let mut size = (cfg.camera_width, cfg.camera_height);
         let current = size_label(size, modes);
@@ -259,6 +278,18 @@ fn camera(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
                 ui.selectable_value(&mut cfg.camera_fps, fps, rate_label(fps));
             }
         });
+        let current = cfg.camera_format.label();
+        Row::new("Format")
+            .hover(
+                "MJPEG is compressed and usually the only way to reach high frame rates. \
+                 Uncompressed is sharper but needs more USB bandwidth. A different choice \
+                 reopens the camera.",
+            )
+            .combo(ui, "putting_format_combo", current, |ui| {
+                for format in CameraFormat::ALL {
+                    ui.selectable_value(&mut cfg.camera_format, format, format.label());
+                }
+            });
         processing_limit(ui, cfg);
         panel::note(ui, rates_line(snap, cfg));
         if cfg!(target_os = "linux") {

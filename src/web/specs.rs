@@ -3855,6 +3855,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Monitors/SquareGolf/AlignmentWindow/Size", R_DRIVER),
     // Reason 5: picking needs the PC itself.
     ("/Putting/NativePutting/my_balls", R_PC),
+    ("/Putting/NativePutting/camera_backend", R_PC),
+    ("/Putting/NativePutting/camera_format", R_PC),
     ("/Putting/NativePutting/camera_profiles", R_PC),
     ("/Monitors/SquareGolf/BallWindow/Screen", R_PC),
     // The ball position video's window place is a PC setting;

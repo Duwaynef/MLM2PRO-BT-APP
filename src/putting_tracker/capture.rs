@@ -97,6 +97,28 @@ pub fn choose_mode(modes: &[CameraMode], size: (u32, u32), fps: u32) -> Option<C
         .copied()
 }
 
+/// The formats of the kind the user chose, and whether the camera has any. A
+/// camera with none of that kind keeps all its formats, so nothing is stranded.
+fn formats_of_kind(
+    formats: &[CameraFormat],
+    choice: super::CameraFormat,
+) -> (Vec<CameraFormat>, bool) {
+    let wanted = |f: &&CameraFormat| match choice {
+        super::CameraFormat::Auto => true,
+        super::CameraFormat::Mjpeg => f.format() == FrameFormat::MJPEG,
+        super::CameraFormat::Uncompressed => f.format() != FrameFormat::MJPEG,
+    };
+    let kept: Vec<CameraFormat> = formats.iter().filter(wanted).copied().collect();
+    if kept
+        .iter()
+        .any(|f| RgbFormat::FORMATS.contains(&f.format()))
+    {
+        (kept, true)
+    } else {
+        (formats.to_vec(), false)
+    }
+}
+
 /// The camera's format for `mode`. MJPEG if possible: USB is too slow for most
 /// large raw formats, and the replay buffer would need far more memory.
 fn format_for(formats: &[CameraFormat], mode: CameraMode) -> Option<CameraFormat> {
@@ -268,6 +290,56 @@ fn wants_directshow_rate(fps: u32) -> bool {
     fps == UNLIMITED_FPS || fps > 60
 }
 
+/// Which API opens a merged-list entry.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    MediaFoundation,
+    /// `optional`: Media Foundation takes over if DirectShow fails.
+    DirectShow {
+        path: String,
+        optional: bool,
+    },
+    Refused(String),
+}
+
+/// The API for `entry` under the user's `backend` choice. Automatic keeps the
+/// rule of [`open_direct_show`]; a forced API that the camera does not have is
+/// refused with a message instead of silently using the other one.
+#[cfg(any(target_os = "windows", test))]
+fn route(
+    entry: &super::dshow::merge::MergedCamera,
+    backend: super::CameraBackend,
+    fps: u32,
+) -> Route {
+    use super::dshow::merge::Source;
+    use super::CameraBackend;
+    match (backend, &entry.source, &entry.dshow_path) {
+        (CameraBackend::MediaFoundation, Source::DirectShow { .. }, _) => Route::Refused(format!(
+            "{} is only offered by DirectShow; set Backend to Automatic or DirectShow",
+            entry.name
+        )),
+        (CameraBackend::MediaFoundation, _, _) => Route::MediaFoundation,
+        (_, Source::DirectShow { path }, _) => Route::DirectShow {
+            path: path.clone(),
+            optional: false,
+        },
+        (CameraBackend::DirectShow, _, Some(path)) => Route::DirectShow {
+            path: path.clone(),
+            optional: false,
+        },
+        (CameraBackend::DirectShow, _, None) => Route::Refused(format!(
+            "{} has no DirectShow counterpart; set Backend to Automatic or Media Foundation",
+            entry.name
+        )),
+        (CameraBackend::Auto, _, Some(path)) if wants_directshow_rate(fps) => Route::DirectShow {
+            path: path.clone(),
+            optional: true,
+        },
+        (CameraBackend::Auto, _, _) => Route::MediaFoundation,
+    }
+}
+
 /// Opens `cfg.camera_index` through DirectShow when the merged list says it is
 /// a camera only DirectShow sees, or when it is a Media Foundation camera with
 /// a DirectShow twin and the request needs a rate Media Foundation tends not
@@ -301,12 +373,10 @@ fn open_direct_show(
     let Some(entry) = list.get(cfg.camera_index as usize) else {
         return Ok(None);
     };
-    let (path, optional) = match (&entry.source, &entry.dshow_path) {
-        (Source::DirectShow { path }, _) => (path, false),
-        (Source::MediaFoundation, Some(path)) if wants_directshow_rate(cfg.camera_fps) => {
-            (path, true)
-        }
-        _ => return Ok(None),
+    let (path, optional) = match route(entry, cfg.camera_backend, cfg.camera_fps) {
+        Route::MediaFoundation => return Ok(None),
+        Route::DirectShow { path, optional } => (path, optional),
+        Route::Refused(reason) => return Err(NokhwaError::GeneralError(reason)),
     };
     let opened = open_dshow_entry(cfg, &entry.name, path, logger);
     match opened {
@@ -340,6 +410,7 @@ fn open_dshow_entry(
         width: cfg.camera_width,
         height: cfg.camera_height,
         fps: cfg.camera_fps,
+        format: cfg.camera_format,
     };
     let session = super::dshow::graph::DshowCamera::open(&device, request, logger)
         .map_err(NokhwaError::GeneralError)?;
@@ -415,7 +486,17 @@ impl OpenCamera {
                 Camera::new(index(), request(any))
             })?;
 
-        let formats = camera.compatible_camera_formats().unwrap_or_default();
+        let all_formats = camera.compatible_camera_formats().unwrap_or_default();
+        let (formats, kind_met) = formats_of_kind(&all_formats, cfg.camera_format);
+        if !kind_met {
+            if let Some(logger) = logger {
+                logger.info(format!(
+                    "Putting: camera {} (Media Foundation): no {} format offered; using what it has",
+                    cfg.camera_index,
+                    cfg.camera_format.label()
+                ));
+            }
+        }
         let modes = offered_modes(&formats);
         let size = (cfg.camera_width, cfg.camera_height);
         let mode = choose_mode(&modes, size, cfg.camera_fps);
@@ -676,6 +757,62 @@ pub(super) mod tests {
             );
         }
         assert_eq!(choose_mode(&[], (0, 0), UNLIMITED_FPS), None);
+    }
+
+    #[test]
+    fn the_format_kind_filters_media_foundation_formats() {
+        use crate::putting_tracker::CameraFormat as Kind;
+        let formats = [
+            format(1280, 720, FrameFormat::MJPEG, 120),
+            format(1280, 720, FrameFormat::YUYV, 30),
+        ];
+        let (all, met) = formats_of_kind(&formats, Kind::Auto);
+        assert!(met && all.len() == 2);
+        let (mjpeg, met) = formats_of_kind(&formats, Kind::Mjpeg);
+        assert!(met && mjpeg.len() == 1 && mjpeg[0].format() == FrameFormat::MJPEG);
+        let (raw, met) = formats_of_kind(&formats, Kind::Uncompressed);
+        assert!(met && raw.len() == 1 && raw[0].format() == FrameFormat::YUYV);
+        // Nothing of the kind: everything stays, and the miss is reported.
+        let only_mjpeg = [format(640, 480, FrameFormat::MJPEG, 30)];
+        let (kept, met) = formats_of_kind(&only_mjpeg, Kind::Uncompressed);
+        assert!(!met && kept.len() == 1);
+    }
+
+    #[test]
+    fn the_backend_choice_routes_the_camera() {
+        use super::super::dshow::merge::{MergedCamera, Source};
+        use crate::putting_tracker::CameraBackend as B;
+        let entry = |source, dshow_path: Option<&str>| MergedCamera {
+            name: "Cam".into(),
+            source,
+            dshow_path: dshow_path.map(str::to_string),
+        };
+        let twin = entry(Source::MediaFoundation, Some("p"));
+        let mf_only = entry(Source::MediaFoundation, None);
+        let ds_only = entry(Source::DirectShow { path: "d".into() }, None);
+        let ds = |path: &str, optional| Route::DirectShow {
+            path: path.into(),
+            optional,
+        };
+        assert_eq!(route(&twin, B::Auto, 60), Route::MediaFoundation);
+        assert_eq!(route(&twin, B::Auto, 120), ds("p", true));
+        assert_eq!(route(&twin, B::Auto, UNLIMITED_FPS), ds("p", true));
+        assert_eq!(
+            route(&twin, B::MediaFoundation, 120),
+            Route::MediaFoundation
+        );
+        assert_eq!(route(&twin, B::DirectShow, 30), ds("p", false));
+        assert_eq!(route(&mf_only, B::Auto, 120), Route::MediaFoundation);
+        assert!(matches!(
+            route(&mf_only, B::DirectShow, 0),
+            Route::Refused(_)
+        ));
+        assert_eq!(route(&ds_only, B::Auto, 0), ds("d", false));
+        assert_eq!(route(&ds_only, B::DirectShow, 0), ds("d", false));
+        assert!(matches!(
+            route(&ds_only, B::MediaFoundation, 0),
+            Route::Refused(_)
+        ));
     }
 
     #[test]

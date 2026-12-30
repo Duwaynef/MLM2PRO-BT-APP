@@ -5989,6 +5989,8 @@ mod tests {
             "/Putting/NativePutting/camera_width",
             "/Putting/NativePutting/camera_height",
             "/Putting/NativePutting/camera_fps",
+            "/Putting/NativePutting/camera_backend",
+            "/Putting/NativePutting/camera_format",
             "/Putting/NativePutting/limit_processing_fps",
             "/Putting/NativePutting/processing_fps_limit",
             "/Putting/NativePutting/keep_frame_rate",
@@ -6237,6 +6239,8 @@ mod tests {
                     camera_width: 0,
                     camera_height: 0,
                     camera_fps: 0,
+                    camera_backend: Default::default(),
+                    camera_format: Default::default(),
                     limit_processing_fps: false,
                     processing_fps_limit: 60,
                     keep_frame_rate: false,
@@ -6369,6 +6373,8 @@ mod tests {
             native_putting.remove("my_balls"),
             Some(serde_json::json!([]))
         );
+        assert_eq!(native_putting.remove("camera_backend"), Some("Auto".into()));
+        assert_eq!(native_putting.remove("camera_format"), Some("Auto".into()));
         assert_eq!(
             native_putting.remove("keep_frame_rate"),
             Some(Value::Bool(false))

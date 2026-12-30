@@ -133,6 +133,51 @@ impl PuttingReplayQuality {
     }
 }
 
+/// Which Windows camera API opens the camera. Other systems have one API, and
+/// the choice does nothing there.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraBackend {
+    /// Media Foundation, or DirectShow when the camera needs it for the rate.
+    #[default]
+    Auto,
+    MediaFoundation,
+    DirectShow,
+}
+
+impl CameraBackend {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::MediaFoundation, Self::DirectShow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::MediaFoundation => "Media Foundation",
+            Self::DirectShow => "DirectShow",
+        }
+    }
+}
+
+/// The kind of video format the camera sends.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraFormat {
+    /// MJPEG when the camera offers it (as before).
+    #[default]
+    Auto,
+    Mjpeg,
+    Uncompressed,
+}
+
+impl CameraFormat {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Mjpeg, Self::Uncompressed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Mjpeg => "MJPEG",
+            Self::Uncompressed => "Uncompressed",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct NativePuttingConfig {
@@ -144,6 +189,9 @@ pub struct NativePuttingConfig {
     /// [`UNLIMITED_FPS`] for the highest rate the camera offers, else exactly
     /// that rate.
     pub camera_fps: u32,
+    /// The camera API (Windows) and the video format to ask for.
+    pub camera_backend: CameraBackend,
+    pub camera_format: CameraFormat,
     /// Process at most [`Self::processing_fps_limit`] frames a second, however
     /// fast the camera runs. Does not change the camera.
     pub limit_processing_fps: bool,
@@ -193,6 +241,8 @@ impl Default for NativePuttingConfig {
             camera_width: 0,
             camera_height: 0,
             camera_fps: 0,
+            camera_backend: CameraBackend::Auto,
+            camera_format: CameraFormat::Auto,
             limit_processing_fps: false,
             processing_fps_limit: DEFAULT_PROCESSING_FPS,
             keep_frame_rate: false,
@@ -253,13 +303,15 @@ impl NativePuttingConfig {
     }
 
     /// Everything the camera has to be reopened for.
-    fn camera_settings(&self) -> (u32, u32, u32, u32, bool) {
+    fn camera_settings(&self) -> (u32, u32, u32, u32, bool, CameraBackend, CameraFormat) {
         (
             self.camera_index,
             self.camera_width,
             self.camera_height,
             self.camera_fps,
             self.keep_frame_rate,
+            self.camera_backend,
+            self.camera_format,
         )
     }
 
@@ -314,6 +366,42 @@ mod tests {
         cfg.limit_processing_fps = true;
         cfg.processing_fps_limit = 45;
         assert_eq!(cfg.camera_settings(), before);
+    }
+
+    #[test]
+    fn backend_and_format_default_to_automatic_and_round_trip() {
+        let old: NativePuttingConfig = serde_json::from_str(r#"{"camera_fps": 60}"#).unwrap();
+        assert_eq!(old.camera_backend, CameraBackend::Auto);
+        assert_eq!(old.camera_format, CameraFormat::Auto);
+        for backend in CameraBackend::ALL {
+            for format in CameraFormat::ALL {
+                let cfg = NativePuttingConfig {
+                    camera_backend: backend,
+                    camera_format: format,
+                    ..Default::default()
+                };
+                let back: NativePuttingConfig =
+                    serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+                assert_eq!(back, cfg);
+            }
+        }
+        assert_eq!(CameraBackend::MediaFoundation.label(), "Media Foundation");
+        assert_eq!(CameraFormat::Uncompressed.label(), "Uncompressed");
+    }
+
+    #[test]
+    fn changing_backend_or_format_reopens_the_camera() {
+        let base = NativePuttingConfig::default();
+        let backend = NativePuttingConfig {
+            camera_backend: CameraBackend::DirectShow,
+            ..base.clone()
+        };
+        let format = NativePuttingConfig {
+            camera_format: CameraFormat::Mjpeg,
+            ..base.clone()
+        };
+        assert_ne!(base.camera_settings(), backend.camera_settings());
+        assert_ne!(base.camera_settings(), format.camera_settings());
     }
 
     #[test]
