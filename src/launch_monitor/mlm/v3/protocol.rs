@@ -560,6 +560,9 @@ pub fn error_text(code: i32) -> &'static str {
         IN_SESSION => "already in a session",
         14 => "invalid seed",
         16 => "not supported",
+        18 => "wrong Wi-Fi password",
+        19 => "Wi-Fi network not found",
+        20 => "could not associate with the Wi-Fi network",
         100 => "transport timeout",
         101 => "not connected",
         103 => "unknown command",
@@ -905,6 +908,14 @@ mod tests {
     use super::*;
     use crate::transform::scramble_with_offset;
     use serde_json::json;
+
+    #[test]
+    fn join_error_codes_have_names() {
+        assert_eq!(error_text(18), "wrong Wi-Fi password");
+        assert_eq!(error_text(19), "Wi-Fi network not found");
+        assert_eq!(error_text(20), "could not associate with the Wi-Fi network");
+        assert_eq!(error_text(9999), "failed");
+    }
 
     #[test]
     fn a_zero_numbered_result_matches_only_its_own_command() {

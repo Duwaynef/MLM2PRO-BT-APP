@@ -217,6 +217,34 @@ impl std::fmt::Display for WifiNotConfigured {
 
 impl std::error::Error for WifiNotConfigured {}
 
+/// Returned by `provision_and_connect` when the unit refused the Wi-Fi join.
+/// The caller shows [`WifiJoinRefused::advice`] as the status and a snackbar.
+#[derive(Debug)]
+struct WifiJoinRefused {
+    code: i32,
+}
+
+impl WifiJoinRefused {
+    /// What the user is told: the app's advice for the unit's code.
+    fn advice(&self) -> &'static str {
+        wifi::JoinOutcome::advice(self.code)
+    }
+}
+
+impl std::fmt::Display for WifiJoinRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the unit refused the Wi-Fi join (code {}: {}). {}",
+            self.code,
+            protocol::error_text(self.code),
+            self.advice()
+        )
+    }
+}
+
+impl std::error::Error for WifiJoinRefused {}
+
 /// The remembered address a Wi-Fi attempt may reuse — only one that came
 /// over Wi-Fi itself. The address the USB link serves is the cable's peer
 /// (192.168.36.1), never the unit on the home network: the 2026-12-22 log
@@ -1761,6 +1789,10 @@ impl V3Monitor {
             trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
             let text = if e.downcast_ref::<WifiNotConfigured>().is_some() {
                 super::super::wifi_prompt::WIFI_SETUP_NEEDED_STATUS
+            } else if let Some(refused) = e.downcast_ref::<WifiJoinRefused>() {
+                // Shown until the next attempt, and once as a snackbar.
+                self.shared.ctx.show_snackbar(refused.advice(), 8);
+                refused.advice()
             } else {
                 "DISCONNECTED"
             };
@@ -1837,11 +1869,7 @@ impl V3Monitor {
             wifi::JoinOutcome::JoinedNoIp => None,
             wifi::JoinOutcome::Refused(code) => {
                 self.shared.lock().stay_connected = false;
-                anyhow::bail!(
-                    "the unit refused the Wi-Fi join (code {code}: {}). {}",
-                    protocol::error_text(code),
-                    wifi::JoinOutcome::advice(code)
-                );
+                return Err(WifiJoinRefused { code }.into());
             }
         };
         // The join verification — GetNetworkStatus (1055) — goes out inside
@@ -2741,6 +2769,17 @@ mod tests {
     use super::*;
     use crate::open_connect::OpenConnectApiMessage;
     use serde_json::json;
+
+    #[test]
+    fn a_refused_join_carries_the_advice_and_the_log_text() {
+        let refused = WifiJoinRefused { code: 18 };
+        assert_eq!(refused.advice(), "The Wi-Fi password is wrong.");
+        let err: anyhow::Error = refused.into();
+        assert!(err.downcast_ref::<WifiNotConfigured>().is_none());
+        let text = format!("{err:#}");
+        assert!(text.contains("code 18: wrong Wi-Fi password"), "{text}");
+        assert!(text.contains("The Wi-Fi password is wrong."), "{text}");
+    }
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
