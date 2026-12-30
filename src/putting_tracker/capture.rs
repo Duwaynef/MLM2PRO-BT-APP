@@ -351,7 +351,7 @@ fn open_direct_show(
     cfg: &NativePuttingConfig,
     logger: Option<&AppLogger>,
 ) -> Result<Option<OpenCamera>, NokhwaError> {
-    use super::dshow::merge::{merge, Source};
+    use super::dshow::merge::merge;
     let (mf, dshow_list) = known_cameras();
     let list = merge(&mf, &dshow_list);
     // The list once per distinct shape: the retry loop and the UI rescan call
@@ -378,7 +378,7 @@ fn open_direct_show(
         Route::DirectShow { path, optional } => (path, optional),
         Route::Refused(reason) => return Err(NokhwaError::GeneralError(reason)),
     };
-    let opened = open_dshow_entry(cfg, &entry.name, path, logger);
+    let opened = open_dshow_entry(cfg, &entry.name, &path, logger);
     match opened {
         Err(e) if optional => {
             if let Some(logger) = logger {
