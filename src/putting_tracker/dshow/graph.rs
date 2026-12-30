@@ -392,74 +392,70 @@ impl DshowCamera {
         if order.is_empty() {
             return Err(modes::describe_no_mode(&device.name, &summaries));
         }
-        let (index, mode) = settle_mode(
-            &config,
-            &offered,
-            &mut caps,
-            &expanded,
-            &order,
-            &device.name,
-            logger,
-        )?;
-
-        // The Sample Grabber and the null renderer the stream ends in.
-        let grabber_filter: IBaseFilter =
-            unsafe { CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| {
-                    format!("the Sample Grabber cannot be created (is qedit.dll available?): {e}")
-                })?;
-        unsafe { graph.AddFilter(&grabber_filter, w!("Sample Grabber")) }
-            .map_err(|e| format!("the Sample Grabber cannot join the graph: {e}"))?;
-        let grabber = grabber_filter
-            .cast::<ISampleGrabber>()
-            .map_err(|e| format!("the Sample Grabber offers no ISampleGrabber: {e}"))?;
-        unsafe { grabber.SetOneShot(0) }
-            .ok()
-            .map_err(|e| format!("the grabber refuses one-shot: {e}"))?;
-        // The grabber's preferred type: the driver's exact subtype, no format
-        // block, and GUID_NULL formattype so VideoInfo2 streams connect too.
-        let preferred = AM_MEDIA_TYPE {
-            majortype: MEDIATYPE_Video,
-            subtype: caps[index].0.subtype,
-            formattype: GUID::zeroed(),
-            ..Default::default()
-        };
-        unsafe { grabber.SetMediaType(&preferred as *const AM_MEDIA_TYPE) }
-            .ok()
-            .map_err(|e| format!("the grabber refuses the format: {e}"))?;
-        unsafe { grabber.SetBufferSamples(1) }
-            .ok()
-            .map_err(|e| format!("the grabber refuses buffered samples: {e}"))?;
-        let null_renderer: IBaseFilter =
-            unsafe { CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER) }.map_err(
-                |e| format!("the null renderer cannot be created (is qedit.dll available?): {e}"),
-            )?;
-        unsafe { graph.AddFilter(&null_renderer, w!("null renderer")) }
-            .map_err(|e| format!("the null renderer cannot join the graph: {e}"))?;
-
-        // Capture pin -> grabber -> null renderer. Some cameras keep the
-        // streaming pin in the preview category.
-        let rendered = unsafe {
-            builder.RenderStream(
-                Some(&PIN_CATEGORY_CAPTURE),
-                &MEDIATYPE_Video,
-                &source,
-                &grabber_filter,
-                &null_renderer,
-            )
-        };
-        if rendered.is_err() {
-            unsafe {
-                builder.RenderStream(
-                    Some(&PIN_CATEGORY_PREVIEW),
-                    &MEDIATYPE_Video,
-                    &source,
-                    &grabber_filter,
-                    &null_renderer,
-                )
+        // VideoInfo before VideoInfo2 for the very same mode.
+        let plain: Vec<bool> = caps
+            .iter()
+            .map(|c| c.0.formattype == FORMAT_VideoInfo)
+            .collect();
+        let order = modes::prefer_plain_header(&order, &offered, &plain);
+        // Set a mode, then connect the graph with it. A mode the pins cannot
+        // connect (RenderStream fails) is logged and the next-best one is
+        // tried, a few times at most.
+        let mut start = 0;
+        let mut last_error = String::new();
+        let mut connected = None;
+        for _ in 0..MAX_CONNECT_TRIES {
+            if start >= order.len() {
+                break;
             }
-            .map_err(|e| format!("the graph cannot be connected: {e}"))?;
+            let (index, mode) = match settle_mode(
+                &config,
+                &offered,
+                &mut caps,
+                &expanded,
+                &order[start..],
+                &device.name,
+                logger,
+            ) {
+                Ok(settled) => settled,
+                Err(e) => {
+                    last_error = e;
+                    break;
+                }
+            };
+            match connect_stream(
+                &graph,
+                &builder,
+                &source,
+                &caps[index],
+                &device.name,
+                logger,
+            ) {
+                Ok(parts) => {
+                    connected = Some((mode, parts));
+                    break;
+                }
+                Err(e) => {
+                    let wanted = offered[index];
+                    if let Some(logger) = logger {
+                        logger.info(format!(
+                            "Putting: DirectShow camera {}: mode {} {}x{} @ {} fps cannot be \
+                             connected ({e}); trying the next best",
+                            device.name,
+                            wanted.subtype.label(),
+                            wanted.width,
+                            wanted.height,
+                            modes::interval_to_fps(wanted.frame_interval),
+                        ));
+                    }
+                    last_error = e;
+                    start += order[start..].iter().position(|&i| i == index).unwrap_or(0) + 1;
+                }
+            }
         }
+        let Some((mode, (grabber_filter, grabber, null_renderer))) = connected else {
+            return Err(last_error);
+        };
 
         // What the graph connected decides the conversion: the grabber knows
         // the real geometry (orientation, stride); the mode only the request.
@@ -594,6 +590,118 @@ fn layout_of(mode: Mode) -> Layout {
         height: i32::try_from(mode.height).unwrap_or(i32::MAX),
         stride: 0, // derived from the width
     }
+}
+
+/// How many ranked modes [`DshowCamera::open`] tries to connect.
+const MAX_CONNECT_TRIES: usize = 3;
+
+/// Adds a fresh Sample Grabber and null renderer to `graph` and renders the
+/// capture pin through them, for the mode whose driver media type is `media`.
+/// On any failure the filters it added are removed again, so the next mode
+/// starts from a clean graph.
+fn connect_stream(
+    graph: &IGraphBuilder,
+    builder: &ICaptureGraphBuilder2,
+    source: &IBaseFilter,
+    media: &OwnedMediaType,
+    name: &str,
+    logger: Option<&AppLogger>,
+) -> Result<(IBaseFilter, ISampleGrabber, IBaseFilter), String> {
+    let grabber_filter: IBaseFilter =
+        unsafe { CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER) }.map_err(
+            |e| format!("the Sample Grabber cannot be created (is qedit.dll available?): {e}"),
+        )?;
+    unsafe { graph.AddFilter(&grabber_filter, w!("Sample Grabber")) }
+        .map_err(|e| format!("the Sample Grabber cannot join the graph: {e}"))?;
+    let mut added = vec![grabber_filter.clone()];
+    let result = (|| {
+        let grabber = grabber_filter
+            .cast::<ISampleGrabber>()
+            .map_err(|e| format!("the Sample Grabber offers no ISampleGrabber: {e}"))?;
+        unsafe { grabber.SetOneShot(0) }
+            .ok()
+            .map_err(|e| format!("the grabber refuses one-shot: {e}"))?;
+        set_grabber_type(&grabber, media, name, logger)?;
+        unsafe { grabber.SetBufferSamples(1) }
+            .ok()
+            .map_err(|e| format!("the grabber refuses buffered samples: {e}"))?;
+        let null_renderer: IBaseFilter =
+            unsafe { CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| format!("the null renderer cannot be created (is qedit.dll available?): {e}"),
+            )?;
+        unsafe { graph.AddFilter(&null_renderer, w!("null renderer")) }
+            .map_err(|e| format!("the null renderer cannot join the graph: {e}"))?;
+        added.push(null_renderer.clone());
+
+        // Capture pin -> grabber -> null renderer. Some cameras keep the
+        // streaming pin in the preview category.
+        let render = |category: &GUID| unsafe {
+            builder.RenderStream(
+                Some(category),
+                &MEDIATYPE_Video,
+                source,
+                &grabber_filter,
+                &null_renderer,
+            )
+        };
+        if let Err(capture_error) = render(&PIN_CATEGORY_CAPTURE) {
+            if let Err(preview_error) = render(&PIN_CATEGORY_PREVIEW) {
+                return Err(format!(
+                    "the graph cannot be connected: capture pin: {capture_error}; \
+                     preview pin: {preview_error}"
+                ));
+            }
+        }
+        Ok((grabber_filter.clone(), grabber, null_renderer))
+    })();
+    if result.is_err() {
+        for filter in added {
+            let _ = unsafe { graph.RemoveFilter(&filter) };
+        }
+    }
+    result
+}
+
+/// Tells the grabber which media type to accept: the settled mode's subtype
+/// with its own format type and format block, so the grabber's pin matches
+/// what the capture pin offers (`VideoInfo` or `VideoInfo2`). If the grabber
+/// refuses that, the subtype alone with no format type is set, as before.
+fn set_grabber_type(
+    grabber: &ISampleGrabber,
+    media: &OwnedMediaType,
+    name: &str,
+    logger: Option<&AppLogger>,
+) -> Result<(), String> {
+    // A shallow view: `pbFormat` still belongs to `media`, which outlives the
+    // call; SetMediaType copies what it needs and never frees it. `pUnk` stays
+    // empty so nothing is released twice.
+    let full = AM_MEDIA_TYPE {
+        majortype: MEDIATYPE_Video,
+        subtype: media.0.subtype,
+        formattype: media.0.formattype,
+        cbFormat: media.0.cbFormat,
+        pbFormat: media.0.pbFormat,
+        ..Default::default()
+    };
+    let with_block = unsafe { grabber.SetMediaType(&full as *const AM_MEDIA_TYPE) }.ok();
+    let Err(e) = with_block else {
+        return Ok(());
+    };
+    if let Some(logger) = logger {
+        logger.info(format!(
+            "Putting: DirectShow camera {name}: the grabber refuses the full media type ({e}); \
+             using the subtype alone"
+        ));
+    }
+    let preferred = AM_MEDIA_TYPE {
+        majortype: MEDIATYPE_Video,
+        subtype: media.0.subtype,
+        formattype: GUID::zeroed(),
+        ..Default::default()
+    };
+    unsafe { grabber.SetMediaType(&preferred as *const AM_MEDIA_TYPE) }
+        .ok()
+        .map_err(|e| format!("the grabber refuses the format: {e}"))
 }
 
 /// The geometry of the frames the grabber actually delivers, from the connected

@@ -34,6 +34,12 @@ pub struct MergedCamera {
     /// What the UI shows.
     pub name: String,
     pub source: Source,
+    /// For a Media Foundation entry whose DirectShow twin was merged into it:
+    /// the twin's `DevicePath` (empty when it reports none). Media Foundation
+    /// stops at 60 fps on many UVC cameras whose DirectShow pin offers 120, so
+    /// capture can still open the twin through DirectShow when the request
+    /// needs it. `None` when there is no twin.
+    pub dshow_path: Option<String>,
 }
 
 /// Merges the two lists into the camera list the UI shows and the indices
@@ -49,17 +55,24 @@ pub fn merge(mf: &[KnownCamera], dshow: &[KnownCamera]) -> Vec<MergedCamera> {
         .map(|camera| MergedCamera {
             name: camera.name.clone(),
             source: Source::MediaFoundation,
+            dshow_path: None,
         })
         .collect();
     for device in dshow {
-        let listed = mf.iter().any(|camera| same_device(camera, device));
-        if !listed {
-            out.push(MergedCamera {
+        match mf.iter().position(|camera| same_device(camera, device)) {
+            Some(i) => {
+                // Listed once, but the DirectShow route stays reachable.
+                if out[i].dshow_path.is_none() {
+                    out[i].dshow_path = Some(device.path.clone().unwrap_or_default());
+                }
+            }
+            None => out.push(MergedCamera {
                 name: device.name.clone(),
                 source: Source::DirectShow {
                     path: device.path.clone().unwrap_or_default(),
                 },
-            });
+                dshow_path: None,
+            }),
         }
     }
     out
@@ -69,7 +82,7 @@ pub fn merge(mf: &[KnownCamera], dshow: &[KnownCamera]) -> Vec<MergedCamera> {
 /// know it, else the friendly name.
 fn same_device(mf: &KnownCamera, dshow: &KnownCamera) -> bool {
     match (&mf.path, &dshow.path) {
-        (Some(a), Some(b)) => normalize(a) == normalize(b),
+        (Some(a), Some(b)) => normalize_path(a) == normalize_path(b),
         _ => normalize(&mf.name) == normalize(&dshow.name),
     }
 }
@@ -80,6 +93,27 @@ fn normalize(s: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_lowercase()
+}
+
+/// [`normalize`], without a trailing interface-GUID suffix: Media Foundation
+/// symbolic links end in `#{...}` (the device interface class) where the
+/// DirectShow `DevicePath` of the same device may not, or carries another one.
+fn normalize_path(s: &str) -> String {
+    let n = normalize(s);
+    if let Some(start) = n.rfind("#{") {
+        let guid = &n[start + 2..];
+        let looks_like_guid = guid.strip_suffix('}').is_some_and(|g| {
+            g.len() == 36
+                && g.char_indices().all(|(i, c)| match i {
+                    8 | 13 | 18 | 23 => c == '-',
+                    _ => c.is_ascii_hexdigit(),
+                })
+        });
+        if looks_like_guid {
+            return n[..start].to_string();
+        }
+    }
+    n
 }
 
 #[cfg(test)]
@@ -187,5 +221,55 @@ mod tests {
         assert!(merge(&[], &[]).is_empty());
         assert_eq!(merge(&mf, &[]).len(), 2);
         assert_eq!(merge(&[], &dshow).len(), 1);
+    }
+
+    #[test]
+    fn an_interface_guid_suffix_does_not_split_one_device() {
+        let mf = [camera(
+            "HD USB Camera",
+            Some("\\\\?\\usb#vid_1234&pid_5678&mi_00#6&abc&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\\global"),
+        )];
+        let dshow = [camera(
+            "HD USB Camera",
+            Some("\\\\?\\usb#vid_1234&pid_5678&mi_00#6&abc&0&0000#{65E8773D-8F56-11D0-A3B9-00A0C9223196}\\global"),
+        )];
+        // Only a trailing suffix is stripped; this one is followed by text, so
+        // the two stay different devices.
+        assert_eq!(merge(&mf, &dshow).len(), 2);
+        let mf = [camera(
+            "HD USB Camera",
+            Some(
+                "\\\\?\\usb#vid_1234&pid_5678#6&abc&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}",
+            ),
+        )];
+        let dshow = [camera(
+            "HD USB Camera",
+            Some("\\\\?\\USB#VID_1234&PID_5678#6&ABC&0&0000"),
+        )];
+        let merged = merge(&mf, &dshow);
+        assert_eq!(merged.len(), 1, "the trailing GUID is ignored");
+        assert_eq!(merged[0].source, Source::MediaFoundation);
+    }
+
+    #[test]
+    fn a_merged_twin_keeps_its_directshow_path() {
+        let mf = [camera(
+            "Cam",
+            Some("\\\\?\\usb#vid_1#{e5323777-f976-4f5b-9b55-b94699c46e44}"),
+        )];
+        let dshow = [camera("Cam", Some("\\\\?\\usb#vid_1"))];
+        let merged = merge(&mf, &dshow);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].dshow_path.as_deref(), Some("\\\\?\\usb#vid_1"));
+        let none = merge(&mf, &[]);
+        assert_eq!(none[0].dshow_path, None);
+    }
+
+    #[test]
+    fn a_non_guid_hash_suffix_is_kept() {
+        assert_eq!(
+            normalize_path("\\\\?\\usb#vid_1#{notaguid}"),
+            "\\\\?\\usb#vid_1#{notaguid}"
+        );
     }
 }

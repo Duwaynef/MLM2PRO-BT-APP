@@ -44,6 +44,34 @@ fn offered_modes(formats: &[CameraFormat]) -> Vec<CameraMode> {
     modes
 }
 
+/// The offered modes as one short line: each size once with its rates,
+/// largest first, e.g. `1920x1080 @ 60/30, 1280x720 @ 60/30`.
+fn modes_summary(modes: &[CameraMode]) -> String {
+    let mut sizes: Vec<((u32, u32), Vec<u32>)> = Vec::new();
+    for m in modes {
+        match sizes.iter_mut().find(|(size, _)| *size == m.size()) {
+            Some((_, rates)) => {
+                if !rates.contains(&m.fps) {
+                    rates.push(m.fps);
+                }
+            }
+            None => sizes.push((m.size(), vec![m.fps])),
+        }
+    }
+    if sizes.is_empty() {
+        return "none".to_string();
+    }
+    sizes
+        .into_iter()
+        .map(|((w, h), mut rates)| {
+            rates.sort_unstable_by(|a, b| b.cmp(a));
+            let rates: Vec<String> = rates.iter().map(u32::to_string).collect();
+            format!("{w}x{h} @ {}", rates.join("/"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The mode to run the camera in. `size` and `fps` are the user's choice, 0 for
 /// automatic or [`UNLIMITED_FPS`] for the highest rate; what the camera does
 /// not offer counts as automatic too.
@@ -88,30 +116,46 @@ pub fn init_backend() {
     }
 }
 
-/// Logs `lines` at info the first time this exact set of lines appears: the
+/// Logs `lines` at info the first time this exact set of lines appears under
+/// its topic (the first line's text up to the first `:` after "Putting"): the
 /// opening thread retries every 300 ms and the UI rescans the camera list on
-/// demand, and a dump repeated every retry would bury the log. A set that
-/// changes (a different camera, different capabilities) is logged again.
-#[cfg(target_os = "windows")]
+/// demand, and a dump repeated every retry would bury the log. Each topic
+/// remembers its own last set, so two dumps taking turns (the camera list and
+/// the capability list) do not defeat each other. A set that changes (a
+/// different camera, different capabilities) is logged again.
 pub(super) fn log_distinct(logger: Option<&AppLogger>, lines: Vec<String>) {
     let Some(logger) = logger else {
         return;
     };
-    if lines.is_empty() {
+    let Some(first) = lines.first() else {
         return;
-    }
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    };
+    let topic = distinct_topic(first);
+    static LAST: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
     let key = lines.join("\n");
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_deref() == Some(key.as_str()) {
-            return;
+        match last.iter_mut().find(|(t, _)| *t == topic) {
+            Some((_, seen)) if *seen == key => return,
+            Some((_, seen)) => *seen = key,
+            None => last.push((topic, key)),
         }
-        *last = Some(key);
     }
     for line in lines {
         logger.info(line);
     }
+}
+
+/// The dedup topic of a log set: the first two `: `-separated parts of its
+/// first line, the second cut at any `(`. `Putting: cameras (2): ...` is
+/// `Putting: cameras`; `Putting camera X: capability 3: ...` is
+/// `Putting camera X: capability 3`.
+fn distinct_topic(first: &str) -> String {
+    let mut parts = first.split(": ");
+    let head = parts.next().unwrap_or_default();
+    let second = parts.next().unwrap_or_default();
+    let kind = second.split('(').next().unwrap_or_default().trim();
+    format!("{head}: {kind}")
 }
 
 /// The merged list's name for where a camera comes from.
@@ -135,13 +179,16 @@ pub(super) fn camera_where(index: u32) -> String {
     format!("camera {index}")
 }
 
-/// The camera list on Windows: the nokhwa (Media Foundation) cameras first —
-/// their indices do not move — then the DirectShow-only ones, merged without
-/// duplicates. The indices the settings store refer to this list, and
+/// The two camera lists on Windows, as each backend reports them: the nokhwa
+/// (Media Foundation) cameras and the DirectShow ones. [`merged_camera_list`]
+/// merges them; the indices the settings store refer to the merged list, and
 /// [`OpenCamera::open`] opens each entry through the backend it came from.
 #[cfg(target_os = "windows")]
-pub(super) fn merged_camera_list() -> Vec<super::dshow::merge::MergedCamera> {
-    use super::dshow::merge::{merge, KnownCamera};
+fn known_cameras() -> (
+    Vec<super::dshow::merge::KnownCamera>,
+    Vec<super::dshow::merge::KnownCamera>,
+) {
+    use super::dshow::merge::KnownCamera;
     init_backend();
     // On Windows nokhwa lists Media Foundation sources; its `misc` is the
     // source's symbolic link, the same form as DirectShow's `DevicePath`.
@@ -166,7 +213,34 @@ pub(super) fn merged_camera_list() -> Vec<super::dshow::merge::MergedCamera> {
             path: (!device.path.is_empty()).then_some(device.path),
         })
         .collect();
-    merge(&mf, &dshow)
+    (mf, dshow)
+}
+
+/// The merged camera list; see [`known_cameras`] for its two inputs.
+#[cfg(target_os = "windows")]
+pub(super) fn merged_camera_list() -> Vec<super::dshow::merge::MergedCamera> {
+    let (mf, dshow) = known_cameras();
+    super::dshow::merge::merge(&mf, &dshow)
+}
+
+/// One line per backend with each camera's name and path, for the log: the
+/// paths decide whether the two lists name one device.
+#[cfg(target_os = "windows")]
+fn paths_line(
+    mf: &[super::dshow::merge::KnownCamera],
+    dshow: &[super::dshow::merge::KnownCamera],
+) -> String {
+    let describe = |list: &[super::dshow::merge::KnownCamera]| {
+        list.iter()
+            .map(|c| format!("{} [{}]", c.name, c.path.as_deref().unwrap_or("no path")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    format!(
+        "Putting: camera paths: Media Foundation: {}; DirectShow: {}",
+        describe(mf),
+        describe(dshow)
+    )
 }
 
 /// Matches a listed DirectShow device against the selected merged entry: when
@@ -186,16 +260,28 @@ fn dshow_entry_matches(
     }
 }
 
+/// Whether `fps` is a request Media Foundation often cannot meet but
+/// DirectShow can: UVC cameras commonly offer 120 fps only on the DirectShow
+/// pin. Automatic (0) and rates up to 60 stay on Media Foundation.
+#[cfg(any(target_os = "windows", test))]
+fn wants_directshow_rate(fps: u32) -> bool {
+    fps == UNLIMITED_FPS || fps > 60
+}
+
 /// Opens `cfg.camera_index` through DirectShow when the merged list says it is
-/// a camera only DirectShow sees; `Ok(None)` when it is a nokhwa camera (or
-/// not in the list at all), which [`OpenCamera::open`] then tries itself.
+/// a camera only DirectShow sees, or when it is a Media Foundation camera with
+/// a DirectShow twin and the request needs a rate Media Foundation tends not
+/// to offer ([`wants_directshow_rate`]); a failure of that second route is
+/// logged and falls back to Media Foundation. `Ok(None)` when Media Foundation
+/// should open it (which [`OpenCamera::open`] then does itself).
 #[cfg(target_os = "windows")]
 fn open_direct_show(
     cfg: &NativePuttingConfig,
     logger: Option<&AppLogger>,
 ) -> Result<Option<OpenCamera>, NokhwaError> {
-    use super::dshow::merge::Source;
-    let list = merged_camera_list();
+    use super::dshow::merge::{merge, Source};
+    let (mf, dshow_list) = known_cameras();
+    let list = merge(&mf, &dshow_list);
     // The list once per distinct shape: the retry loop and the UI rescan call
     // this often, and the tester's log should show what the dropdown held.
     let entries: Vec<String> = list
@@ -211,19 +297,45 @@ fn open_direct_show(
             entries.join(", ")
         )],
     );
+    log_distinct(logger, vec![paths_line(&mf, &dshow_list)]);
     let Some(entry) = list.get(cfg.camera_index as usize) else {
         return Ok(None);
     };
-    let Source::DirectShow { path } = &entry.source else {
-        return Ok(None);
+    let (path, optional) = match (&entry.source, &entry.dshow_path) {
+        (Source::DirectShow { path }, _) => (path, false),
+        (Source::MediaFoundation, Some(path)) if wants_directshow_rate(cfg.camera_fps) => {
+            (path, true)
+        }
+        _ => return Ok(None),
     };
+    let opened = open_dshow_entry(cfg, &entry.name, path, logger);
+    match opened {
+        Err(e) if optional => {
+            if let Some(logger) = logger {
+                logger.info(format!(
+                    "Putting: camera {}: DirectShow route failed ({e}); using Media Foundation",
+                    entry.name
+                ));
+            }
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
+/// Opens the DirectShow device `name`/`path` in the mode `cfg` asks for.
+#[cfg(target_os = "windows")]
+fn open_dshow_entry(
+    cfg: &NativePuttingConfig,
+    name: &str,
+    path: &str,
+    logger: Option<&AppLogger>,
+) -> Result<OpenCamera, NokhwaError> {
     let device = super::dshow::graph::enumerate()
         .map_err(NokhwaError::GeneralError)?
         .into_iter()
-        .find(|device| dshow_entry_matches(&device.name, &device.path, &entry.name, path))
-        .ok_or_else(|| {
-            NokhwaError::GeneralError(format!("{} is no longer connected", entry.name))
-        })?;
+        .find(|device| dshow_entry_matches(&device.name, &device.path, name, path))
+        .ok_or_else(|| NokhwaError::GeneralError(format!("{name} is no longer connected")))?;
     let request = super::dshow::modes::Request {
         width: cfg.camera_width,
         height: cfg.camera_height,
@@ -233,14 +345,14 @@ fn open_direct_show(
         .map_err(NokhwaError::GeneralError)?;
     let modes = session.modes().to_vec();
     let mode = session.mode();
-    Ok(Some(OpenCamera {
+    Ok(OpenCamera {
         source: CameraSource::DirectShow(session),
         modes,
         mode,
         // The DirectShow camera controls (Linux V4L2 and the Kiyo) do not
         // apply; the graph path leaves its picture settings alone.
         slow_in_low_light: None,
-    }))
+    })
 }
 
 /// An open camera. Dropping it stops the camera.
@@ -317,6 +429,14 @@ impl OpenCamera {
                 cfg.camera_index,
                 modes.len(),
             ));
+            log_distinct(
+                Some(logger),
+                vec![format!(
+                    "Putting: camera {} (Media Foundation) offers: {}",
+                    cfg.camera_index,
+                    modes_summary(&modes)
+                )],
+            );
         }
         if let Some(format) = mode.and_then(|mode| format_for(&formats, mode)) {
             // If it refuses, the format it was opened with still works.
@@ -556,6 +676,46 @@ pub(super) mod tests {
             );
         }
         assert_eq!(choose_mode(&[], (0, 0), UNLIMITED_FPS), None);
+    }
+
+    #[test]
+    fn the_offered_modes_summary_groups_rates_by_size() {
+        let modes = [
+            mode(1920, 1080, 60),
+            mode(1920, 1080, 30),
+            mode(1280, 720, 60),
+            mode(1280, 720, 120),
+            mode(1920, 1080, 60),
+        ];
+        assert_eq!(
+            modes_summary(&modes),
+            "1920x1080 @ 60/30, 1280x720 @ 120/60"
+        );
+        assert_eq!(modes_summary(&[]), "none");
+    }
+
+    #[test]
+    fn log_topics_keep_alternating_dumps_apart() {
+        let cameras = distinct_topic("Putting: cameras (2): 0: A (Media Foundation)");
+        let paths = distinct_topic("Putting: camera paths: Media Foundation: A [x]");
+        let mf = distinct_topic("Putting: camera 1 (Media Foundation) offers: 1280x720 @ 60");
+        let cap0 = distinct_topic("Putting camera HD: capability 0: MJPG");
+        let cap1 = distinct_topic("Putting camera HD: capability 1: MJPG");
+        assert_eq!(cameras, distinct_topic("Putting: cameras (3): other"));
+        let all = [&cameras, &paths, &mf, &cap0, &cap1];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn only_fast_requests_try_directshow_for_a_merged_camera() {
+        assert!(wants_directshow_rate(UNLIMITED_FPS));
+        assert!(wants_directshow_rate(120));
+        assert!(!wants_directshow_rate(60));
+        assert!(!wants_directshow_rate(0));
     }
 
     fn mode(width: u32, height: u32, fps: u32) -> CameraMode {

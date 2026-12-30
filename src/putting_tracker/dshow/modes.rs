@@ -131,6 +131,35 @@ pub fn ranked(modes: &[Mode], request: Request) -> Vec<usize> {
     candidates
 }
 
+/// Reorders `order` (from [`ranked`]) so that, among entries describing the
+/// very same [`Mode`], one whose media type uses the plain `FORMAT_VideoInfo`
+/// header comes before its `FORMAT_VideoInfo2` twin: [`ranked`] puts the later
+/// list entry first and drivers list `VideoInfo2` after `VideoInfo`, but
+/// `VideoInfo` is the header every graph filter accepts. `plain[i]` says whether
+/// mode `i` is a `VideoInfo` one. Nothing else moves.
+#[must_use]
+pub fn prefer_plain_header(order: &[usize], modes: &[Mode], plain: &[bool]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(order.len());
+    let mut placed = vec![false; order.len()];
+    for pos in 0..order.len() {
+        if placed[pos] {
+            continue;
+        }
+        let i = order[pos];
+        if !plain[i] {
+            let twin = (pos + 1..order.len())
+                .find(|&q| !placed[q] && plain[order[q]] && modes[order[q]] == modes[i]);
+            if let Some(q) = twin {
+                placed[q] = true;
+                out.push(order[q]);
+            }
+        }
+        placed[pos] = true;
+        out.push(i);
+    }
+    out
+}
+
 /// Why a capability the camera reported did not become a usable mode.
 /// There is no reason for the frame period: a period the driver does not
 /// really report is accepted at the assumed 30 fps ([`effective_interval`]),
@@ -1015,5 +1044,24 @@ mod tests {
             mode(640, 480, Subtype::Rgb24, 60),
         ];
         assert_eq!(pick(&faster, Request::default()), Some(1));
+    }
+
+    #[test]
+    fn a_plain_header_twin_goes_before_its_videoinfo2_entry() {
+        let m = |interval| Mode {
+            width: 1280,
+            height: 720,
+            subtype: Subtype::of_fourcc(u32::from_le_bytes(*b"MJPG")).unwrap(),
+            frame_interval: interval,
+        };
+        // Entries 0 (VideoInfo) and 1 (VideoInfo2) are the same mode; 2 differs.
+        let modes = [m(83_333), m(83_333), m(166_666)];
+        let plain = [true, false, true];
+        let order = ranked(&modes, Request::default());
+        assert_eq!(order[0], 1, "the later entry wins the plain tie-break");
+        let fixed = prefer_plain_header(&order, &modes, &plain);
+        assert_eq!(fixed, [0, 1, 2]);
+        // Already plain first: unchanged.
+        assert_eq!(prefer_plain_header(&[0, 1, 2], &modes, &plain), [0, 1, 2]);
     }
 }

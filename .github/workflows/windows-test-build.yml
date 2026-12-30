@@ -1,0 +1,186 @@
+name: Windows Test Build
+
+on:
+  push:
+    tags:
+      - 'win-test-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (optional)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Run unit tests (Windows)
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build release binary (Windows)
+        env:
+          MLM2PRO_RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Download bundled FFmpeg (Windows, LGPL static)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Repository variable; empty (unset) fails closed. Set to 1 only to allow
+          # the unpinned `latest`/API fallbacks.
+          ALLOW_UNPINNED_FFMPEG: ${{ vars.ALLOW_UNPINNED_FFMPEG }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
+          # master N-129410, g7deb6639f9), the same non-shared LGPL flavour as before.
+          # Upstream retention keeps the last build of each month for two years (plus
+          # the last 14 daily builds), so a month-end pin outlives the daily builds.
+          # The floating `latest` tag was removed upstream — every asset under it 404s
+          # and release run 51599626246 died here. The build fails closed if the pinned
+          # download fails; only with the repository variable ALLOW_UNPINNED_FFMPEG=1
+          # are `latest`, then the newest release's win64 LGPL (non-shared) asset
+          # from the API, tried as unpinned fallbacks. The repo moved from BtbN/FFmpeg-
+          # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
+          $pinned = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-win64-lgpl.zip"
+          $latest = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          # SHA-256 of the pinned archive (computed from the pinned URL's download;
+          # trust-on-first-use). Only the pinned archive is verified: `latest` and the
+          # API fallback float, so they cannot have a fixed hash and are warned about.
+          # TODO: when re-pinning, update this together with $pinned. If left empty,
+          # verification is skipped with a loud warning.
+          $pinnedSha256 = "b63089a6e0f4f5d15f5e7f84b230277dedbe1d5db23f0ab0b21200589ce58237"
+          $downloaded = $false
+          $allowUnpinned = ($env:ALLOW_UNPINNED_FFMPEG -eq "1")
+          $urls = if ($allowUnpinned) { @($pinned, $latest) } else { @($pinned) }
+          foreach ($url in $urls) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
+                if ($url -eq $pinned) {
+                  if ($pinnedSha256) {
+                    $actual = (Get-FileHash -Algorithm SHA256 ffmpeg-lgpl.zip).Hash.ToLower()
+                    if ($actual -ne $pinnedSha256) { throw "SHA-256 mismatch for the pinned FFmpeg archive: $actual" }
+                  } else {
+                    Write-Host "::warning::pinnedSha256 is not set: the pinned FFmpeg archive is NOT verified"
+                  }
+                } else {
+                  Write-Host "::warning::floating FFmpeg archive used (no pinned hash): $url"
+                }
+                $downloaded = $true
+                break
+              } catch {
+                if ("$_" -like "SHA-256 mismatch*") { throw }
+                Write-Host "FFmpeg download attempt $attempt of 3 failed for $url"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+              }
+            }
+            if ($downloaded) { break }
+          }
+          if (-not $downloaded) {
+            if (-not $allowUnpinned) {
+              throw "Pinned FFmpeg download failed; refusing unpinned fallback unless ALLOW_UNPINNED_FFMPEG=1"
+            }
+            $newest = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1"
+            Write-Host "::warning::FFmpeg fallback to the newest release (unpinned, no hash)"
+            $asset = $newest[0].assets | Where-Object { $_.name -like "*-win64-lgpl.zip" } | Select-Object -First 1
+            if (-not $asset) { throw "the newest FFmpeg-Builds release has no win64 LGPL (non-shared) asset" }
+            Write-Host "falling back to the newest release: $($newest[0].tag_name): $($asset.name)"
+            $fallbackOk = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
+                $fallbackOk = $true
+                break
+              } catch {
+                Write-Host "FFmpeg fallback download attempt $attempt of 3 failed"
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+              }
+            }
+            if (-not $fallbackOk) { throw "FFmpeg fallback download failed after 3 attempts" }
+          }
+          Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-lgpl -Force
+          $ffmpeg = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found in the BtbN LGPL archive" }
+          New-Item -ItemType Directory -Force -Path dist/ffmpeg-bundle | Out-Null
+          Copy-Item $ffmpeg.FullName dist/ffmpeg-bundle/ffmpeg.exe
+          $license = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter LICENSE.txt | Select-Object -First 1
+          if (-not $license) { throw "LICENSE.txt not found in the BtbN LGPL archive" }
+          Copy-Item $license.FullName dist/ffmpeg-bundle/FFMPEG-COPYING.txt
+          $encoders = & dist/ffmpeg-bundle/ffmpeg.exe -hide_banner -encoders | Out-String
+          if ($encoders -notmatch 'libopenh264') { throw "the bundled ffmpeg has no libopenh264" }
+
+      - name: Generate the third-party licence list
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python .github/scripts/generate-third-party-licenses.py THIRD_PARTY_LICENSES
+          else
+            python3 .github/scripts/generate-third-party-licenses.py THIRD_PARTY_LICENSES
+          fi
+
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/mlm2pro-bt-app-windows-x86_64
+          Copy-Item target/x86_64-pc-windows-msvc/release/mlm2pro-bt-app.exe dist/mlm2pro-bt-app-windows-x86_64/MLM2PRO-BT-APP.exe
+          Copy-Item README.md, LICENSE.txt dist/mlm2pro-bt-app-windows-x86_64/
+          # Third-party licenses and notices go in their own folder; LICENSE.txt stays at the root.
+          New-Item -ItemType Directory -Force -Path dist/mlm2pro-bt-app-windows-x86_64/licenses | Out-Null
+          Copy-Item licenses/FFMPEG-LICENSE.txt, licenses/THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES dist/mlm2pro-bt-app-windows-x86_64/licenses/
+          # The raw help files, exactly the ones the in-app Help shows.
+          New-Item -ItemType Directory -Force -Path dist/mlm2pro-bt-app-windows-x86_64/docs | Out-Null
+          Copy-Item docs/install-windows.md, docs/install-macos.md, docs/install-linux.md, docs/launch-monitor.md, docs/simulator-setup.md, docs/putting-setup.md, docs/api-relay.md, docs/video-and-alignment.md, docs/shot-history.md, docs/tablet-page.md, docs/fair-play.md, docs/troubleshooting.md, docs/shot-optimizer.md, docs/update-from-phone.md, docs/STATUS_API.md, docs/contrast.md dist/mlm2pro-bt-app-windows-x86_64/docs/
+          Copy-Item dist/ffmpeg-bundle/ffmpeg.exe dist/mlm2pro-bt-app-windows-x86_64/
+          Copy-Item dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/mlm2pro-bt-app-windows-x86_64/licenses/
+
+      - name: Create Windows zip and SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path dist/mlm2pro-bt-app-windows-x86_64/* -DestinationPath artifacts/mlm2pro-bt-app-windows-x86_64.zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 artifacts/mlm2pro-bt-app-windows-x86_64.zip).Hash.ToLower()
+          "$hash  mlm2pro-bt-app-windows-x86_64.zip" | Set-Content -Path artifacts/SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload Windows test artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-windows-x86_64
+          path: |
+            artifacts/mlm2pro-bt-app-windows-x86_64.zip
+            artifacts/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/win-test-')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Windows Test Build — ${{ github.ref_name }} (DirectShow 120 fps)"
+          prerelease: true
+          draft: false
+          files: artifacts/*
+          body: |
+            Windows-only test build based on v2.0.3 for testing built-in putting camera 120 fps DirectShow connection.
+
+            Includes path dedup (preserving DirectShow reachability for >60 fps / Unlimited), both RenderStream errors, MF mode logging, and cap-dump log dedup.
+
+            Note: users who had `camera_index: 1` saved should reselect camera 0.
